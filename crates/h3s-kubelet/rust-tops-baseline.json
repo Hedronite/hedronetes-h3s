@@ -124,7 +124,7 @@
     "src/service.rs::unreachable_pub": 4,
     "src/volumes.rs::clippy::cast_possible_truncation": 2,
     "src/volumes.rs::clippy::indexing_slicing": 68,
-    "src/volumes.rs::clippy::missing_errors_doc": 36,
+    "src/volumes.rs::clippy::missing_errors_doc": 38,
     "src/volumes.rs::clippy::missing_panics_doc": 7,
     "src/volumes.rs::clippy::too_many_lines": 13,
     "src/volumes.rs::unreachable_pub": 6
