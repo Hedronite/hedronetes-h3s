@@ -2,7 +2,7 @@
   "version": 2,
   "crate": "h3s-controllers",
   "functions": {
-    "src/lib.rs::collect_terminating_namespace": 16.068745594307007,
+    "src/lib.rs::collect_terminating_namespace": 16.23,
     "src/lib.rs::gc_namespaced": 6.085333333333334,
     "src/lib.rs::reconcile_namespace": 15.518380945344145,
     "src/node_cidrs.rs::node_cidrs_once": 19.092398629057737,
@@ -33,8 +33,8 @@
     "src/workload/replicaset.rs::sync": 28.05671296296296
   },
   "coverage": {
-    "crate_line": 79.27406628090479,
-    "crate_region": 78.76245411641321,
+    "crate_line": 79.22,
+    "crate_region": 78.74,
     "files": {
       "src/node_cidrs.rs": 83.11688311688312,
       "src/servicelb.rs": 38.04347826086956,
