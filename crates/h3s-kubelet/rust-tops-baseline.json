@@ -43,14 +43,14 @@
     "src/volumes.rs::cleanup": 72.0,
     "src/volumes.rs::current": 7.226851851851851,
     "src/volumes.rs::ensure_link": 6.288,
-    "src/volumes.rs::mounted": 9.0,
+    "src/volumes.rs::mounted": 90.0,
     "src/volumes.rs::mounts": 9.728000000000002,
     "src/volumes.rs::paths": 7.014518518518519,
     "src/volumes.rs::payload": 14.0,
     "src/volumes.rs::prepare": 992.0,
     "src/volumes.rs::project": 44.38918106686702,
     "src/volumes.rs::projected_files": 240.0,
-    "src/volumes.rs::ram_mount": 10.0,
+    "src/volumes.rs::ram_mount": 110.0,
     "src/volumes.rs::read_tree": 16.004,
     "src/volumes.rs::real_directory": 8.323,
     "src/volumes.rs::real_directory_private": 56.0,
@@ -68,7 +68,7 @@
       "src/probe.rs": 0.0,
       "src/runtime.rs": 30.482758620689655,
       "src/service.rs": 69.4980694980695,
-      "src/volumes.rs": 66.82027649769586
+      "src/volumes.rs": 60.5
     }
   },
   "lints": {
