@@ -8,7 +8,7 @@
     "src/node.rs::node_allows": 19.01644497084548
   },
   "coverage": {
-    "crate_line": 94.27609427609427,
+    "crate_line": 94.27609427609428,
     "files": {
       "src/bootstrap.rs": 81.25
     }

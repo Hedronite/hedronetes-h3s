@@ -60,7 +60,7 @@
   },
   "coverage": {
     "crate_line": 58.634274458305974,
-    "crate_region": 58.91930577920916,
+    "crate_region": 58.90141349078547,
     "files": {
       "src/capacity.rs": 52.27272727272727,
       "src/inputs.rs": 35.333333333333336,

@@ -21,7 +21,7 @@
     "src/private.rs::write": 15.0
   },
   "coverage": {
-    "crate_line": 90.21739130434783,
+    "crate_line": 90.21739130434784,
     "crate_region": 83.21623731459798,
     "files": {
       "src/private.rs": 86.20689655172414
