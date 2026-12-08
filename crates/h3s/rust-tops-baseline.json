@@ -1,0 +1,53 @@
+{
+  "version": 2,
+  "crate": "h3s",
+  "functions": {
+    "src/main.rs::client_for": 12.0,
+    "src/main.rs::configured_args": 16.07585185185185,
+    "src/main.rs::copy_regular": 12.365138993238167,
+    "src/main.rs::copy_tree": 13.275188276002442,
+    "src/main.rs::fetch_server_ca": 9.273375,
+    "src/main.rs::fetch_server_ca_blocking": 19.705078125,
+    "src/main.rs::local_node": 25.638361556439374,
+    "src/main.rs::observe_connection": 240.0,
+    "src/main.rs::read_config": 14.571428571428571,
+    "src/main.rs::read_token": 15.178061607813673,
+    "src/main.rs::restore": 9.13189497252188,
+    "src/main.rs::rotate_token": 8.087791495198903,
+    "src/main.rs::run_server": 2060.1575314689308,
+    "src/main.rs::runtime_info": 20.0,
+    "src/main.rs::serve_observability": 20.0,
+    "src/main.rs::server_authority": 16.512026239067055,
+    "src/main.rs::write_kubeconfig": 272.0
+  },
+  "coverage": {
+    "crate_line": 67.5632911392405,
+    "crate_region": 63.450422409959984,
+    "files": {
+      "src/main.rs": 67.5632911392405
+    }
+  },
+  "lints": {
+    "src/main.rs::clippy::clone_on_ref_ptr": 7,
+    "src/main.rs::clippy::implicit_clone": 2,
+    "src/main.rs::clippy::indexing_slicing": 8,
+    "src/main.rs::clippy::let_underscore_must_use": 6,
+    "src/main.rs::clippy::needless_pass_by_value": 6,
+    "src/main.rs::clippy::panic": 3,
+    "src/main.rs::clippy::redundant_clone": 2,
+    "src/main.rs::clippy::too_many_lines": 8,
+    "tests/durability.rs::clippy::indexing_slicing": 2,
+    "tests/durability.rs::clippy::let_underscore_must_use": 1,
+    "tests/durability.rs::clippy::too_many_lines": 1,
+    "tests/durability.rs::clippy::unwrap_used": 14,
+    "tests/maintenance.rs::clippy::let_underscore_must_use": 2,
+    "tests/maintenance.rs::clippy::panic": 1,
+    "tests/maintenance.rs::clippy::unwrap_used": 14,
+    "tests/server_agent.rs::clippy::indexing_slicing": 7,
+    "tests/server_agent.rs::clippy::missing_assert_message": 2,
+    "tests/server_agent.rs::clippy::panic": 2,
+    "tests/server_agent.rs::clippy::too_many_lines": 3,
+    "tests/server_agent.rs::clippy::unwrap_used": 18
+  },
+  "suppressions": {}
+}

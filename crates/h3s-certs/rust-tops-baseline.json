@@ -1,0 +1,55 @@
+{
+  "version": 2,
+  "crate": "h3s-certs",
+  "functions": {
+    "src/lib.rs::ClusterPki::client_config": 7.0,
+    "src/lib.rs::ClusterPki::generate": 8.037037037037038,
+    "src/lib.rs::ClusterPki::load": 9.236151603498543,
+    "src/lib.rs::ClusterPki::open_or_create": 20.78125,
+    "src/lib.rs::ClusterPki::persist": 8.0,
+    "src/lib.rs::ClusterPki::renew_serving_certificate_if_expiring": 12.06554392353209,
+    "src/lib.rs::ClusterPki::repair_legacy_serving_certificate": 20.08645779616889,
+    "src/lib.rs::ClusterPki::server_config": 6.0087890625,
+    "src/lib.rs::ClusterPki::sign_kubelet_csr": 7.079788316710768,
+    "src/lib.rs::ClusterPki::sign_node_csr": 7.079788316710768,
+    "src/lib.rs::ClusterPki::validate": 19.06189986282579,
+    "src/lib.rs::bundle_lock": 6.085333333333334,
+    "src/lib.rs::kubelet_server_config": 10.0064,
+    "src/lib.rs::node_client_config": 14.008036409856905,
+    "src/lib.rs::parameters": 7.0,
+    "src/lib.rs::private_directory": 6.013119533527696,
+    "src/private.rs::write": 15.0
+  },
+  "coverage": {
+    "crate_line": 90.21739130434783,
+    "crate_region": 83.21623731459798,
+    "files": {
+      "src/private.rs": 86.20689655172414
+    }
+  },
+  "lints": {
+    "src/lib.rs::clippy::clone_on_ref_ptr": 2,
+    "src/lib.rs::clippy::exhaustive_enums": 2,
+    "src/lib.rs::clippy::indexing_slicing": 6,
+    "src/lib.rs::clippy::missing_errors_doc": 66,
+    "src/lib.rs::clippy::missing_panics_doc": 5,
+    "src/lib.rs::clippy::too_many_lines": 3,
+    "src/lib.rs::clippy::unwrap_used": 4,
+    "src/lib.rs::elided_lifetimes_in_paths": 4,
+    "src/lib.rs::missing_debug_implementations": 4,
+    "src/lib.rs::missing_docs": 38,
+    "src/private.rs::clippy::missing_errors_doc": 10,
+    "src/private.rs::missing_docs": 6,
+    "tests/pki.rs::clippy::indexing_slicing": 45,
+    "tests/pki.rs::clippy::missing_assert_message": 2,
+    "tests/pki.rs::clippy::missing_panics_doc": 11,
+    "tests/pki.rs::clippy::needless_collect": 1,
+    "tests/pki.rs::clippy::too_many_lines": 3,
+    "tests/pki.rs::clippy::unwrap_used": 5,
+    "tests/pki.rs::missing_docs": 1
+  },
+  "suppressions": {
+    "src/lib.rs::expect(clippy::expect_used)": 1,
+    "tests/pki.rs::expect(clippy::expect_used)": 1
+  }
+}

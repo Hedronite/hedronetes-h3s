@@ -1,0 +1,28 @@
+{
+  "version": 2,
+  "crate": "h3s-cri",
+  "functions": {
+    "build.rs::main": 12.0
+  },
+  "lints": {
+    "build.rs::missing_docs": 1,
+    "examples/runtime-probe.rs::clippy::indexing_slicing": 5,
+    "examples/runtime-probe.rs::clippy::missing_errors_doc": 4,
+    "examples/runtime-probe.rs::clippy::print_stderr": 1,
+    "examples/runtime-probe.rs::clippy::print_stdout": 6,
+    "examples/runtime-probe.rs::clippy::too_many_lines": 2,
+    "examples/runtime-probe.rs::clippy::wildcard_imports": 1,
+    "src/lib.rs::clippy::allow_attributes": 2,
+    "src/lib.rs::clippy::allow_attributes_without_reason": 2,
+    "src/lib.rs::clippy::clone_on_ref_ptr": 1,
+    "src/lib.rs::clippy::exhaustive_enums": 2,
+    "src/lib.rs::clippy::indexing_slicing": 1,
+    "src/lib.rs::clippy::missing_errors_doc": 8,
+    "src/lib.rs::clippy::missing_panics_doc": 5,
+    "src/lib.rs::missing_debug_implementations": 4,
+    "src/lib.rs::missing_docs": 28
+  },
+  "suppressions": {
+    "src/lib.rs::allow(clippy::doc_lazy_continuation)": 1
+  }
+}

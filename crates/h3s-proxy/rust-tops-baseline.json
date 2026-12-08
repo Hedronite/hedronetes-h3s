@@ -1,0 +1,61 @@
+{
+  "version": 2,
+  "crate": "h3s-proxy",
+  "functions": {
+    "src/api.rs::Pages::push": 12.0,
+    "src/api.rs::changed": 30.0,
+    "src/api.rs::list": 156.0,
+    "src/api.rs::origin": 8.0,
+    "src/api.rs::snapshot": 12.0,
+    "src/lib.rs::run": 380.0,
+    "src/nft.rs::Backend::command": 56.0,
+    "src/nft.rs::Backend::inspect": 90.0,
+    "src/nft.rs::Backend::new": 42.0,
+    "src/nft.rs::Backend::reconcile": 90.0,
+    "src/nft.rs::normalize": 7.0,
+    "src/plan.rs::Plan::render": 18.17270447949776,
+    "src/plan.rs::ip": 9.0,
+    "src/plan.rs::plan": 75.80843051506316
+  },
+  "coverage": {
+    "crate_line": 70.27804410354746,
+    "crate_region": 72.99229922992299,
+    "files": {
+      "src/api.rs": 57.95454545454545,
+      "src/lib.rs": 0.0,
+      "src/nft.rs": 25.806451612903224
+    }
+  },
+  "lints": {
+    "examples/fixture.rs::clippy::print_stdout": 1,
+    "examples/fixture.rs::clippy::unwrap_used": 2,
+    "src/api.rs::clippy::indexing_slicing": 10,
+    "src/api.rs::clippy::missing_errors_doc": 10,
+    "src/api.rs::clippy::missing_panics_doc": 4,
+    "src/api.rs::clippy::needless_pass_by_value": 2,
+    "src/api.rs::clippy::unwrap_used": 2,
+    "src/lib.rs::clippy::exhaustive_enums": 2,
+    "src/lib.rs::clippy::let_underscore_must_use": 2,
+    "src/lib.rs::clippy::missing_errors_doc": 2,
+    "src/lib.rs::clippy::missing_panics_doc": 2,
+    "src/lib.rs::clippy::print_stderr": 12,
+    "src/lib.rs::clippy::too_many_lines": 2,
+    "src/lib.rs::missing_debug_implementations": 2,
+    "src/lib.rs::missing_docs": 32,
+    "src/nft.rs::clippy::indexing_slicing": 32,
+    "src/nft.rs::clippy::missing_errors_doc": 12,
+    "src/nft.rs::clippy::missing_panics_doc": 4,
+    "src/nft.rs::clippy::unwrap_used": 6,
+    "src/nft.rs::unreachable_pub": 4,
+    "src/plan.rs::clippy::cast_possible_truncation": 4,
+    "src/plan.rs::clippy::indexing_slicing": 108,
+    "src/plan.rs::clippy::missing_errors_doc": 14,
+    "src/plan.rs::clippy::missing_panics_doc": 10,
+    "src/plan.rs::clippy::too_many_lines": 6,
+    "src/plan.rs::clippy::unwrap_used": 42,
+    "src/plan.rs::missing_docs": 4
+  },
+  "suppressions": {
+    "src/lib.rs::expect(clippy::expect_used)": 1
+  }
+}
