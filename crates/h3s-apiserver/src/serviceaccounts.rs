@@ -1,3 +1,7 @@
+#![expect(
+    clippy::expect_used,
+    reason = "API object lookups are validated by the request path before this module unwraps them"
+)]
 //! Pod ServiceAccount admission: the account must exist and permit what the
 //! Pod references. No token is projected: until TokenRequest and bearer
 //! authentication exist the API would only refuse it, and the runtime profile

@@ -1,3 +1,7 @@
+#![expect(
+    clippy::expect_used,
+    reason = "API object lookups are validated by the request path before this module unwraps them"
+)]
 //! Kubernetes Protobuf envelope decoding from pinned upstream descriptors.
 //! Kubernetes JSON differs from protobuf JSON for Time, Quantity, IntOrString,
 //! raw JSON fields, and 64-bit integers; translate those before typed validation.

@@ -1,3 +1,7 @@
+#![expect(
+    clippy::expect_used,
+    reason = "proxy setup unwraps listeners it just created"
+)]
 //! Native Service reconciliation with node-scoped API credentials and owned nftables.
 mod api;
 mod nft;

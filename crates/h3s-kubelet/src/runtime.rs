@@ -1,3 +1,7 @@
+#![expect(
+    clippy::expect_used,
+    reason = "kubelet state is validated by the pod/volume lifecycle before this module unwraps it"
+)]
 //! Desired Pods are fetched through the node-authorized API; CRI is authoritative
 //! for observed processes. A failed/incomplete LIST never triggers orphan GC.
 use crate::{dns, inputs, invalid, now, pod, probe, volumes, Agent, Error, Result};

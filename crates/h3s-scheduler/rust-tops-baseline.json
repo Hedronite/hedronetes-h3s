@@ -1,0 +1,35 @@
+{
+  "version": 2,
+  "crate": "h3s-scheduler",
+  "functions": {
+    "src/lib.rs::condition": 8.009330806239976,
+    "src/lib.rs::reconcile_once": 28.453703703703702,
+    "src/lib.rs::run": 30.0,
+    "src/placement.rs::affinity": 9.166350779997083,
+    "src/placement.rs::capacity": 9.0,
+    "src/placement.rs::requests": 16.008593199288377,
+    "src/placement.rs::requirement": 11.05507510241238,
+    "src/placement.rs::select": 13.916266065188635
+  },
+  "coverage": {
+    "files": {
+      "src/lib.rs": 88.8157894736842
+    }
+  },
+  "lints": {
+    "src/lib.rs::clippy::exhaustive_enums": 2,
+    "src/lib.rs::clippy::indexing_slicing": 56,
+    "src/lib.rs::clippy::missing_errors_doc": 6,
+    "src/lib.rs::clippy::missing_panics_doc": 1,
+    "src/lib.rs::clippy::print_stderr": 4,
+    "src/lib.rs::clippy::too_many_lines": 2,
+    "src/lib.rs::missing_docs": 12,
+    "src/placement.rs::clippy::indexing_slicing": 99,
+    "src/placement.rs::clippy::missing_errors_doc": 2,
+    "src/placement.rs::clippy::missing_panics_doc": 4,
+    "src/placement.rs::clippy::redundant_clone": 2,
+    "src/placement.rs::clippy::too_many_lines": 4,
+    "src/placement.rs::unreachable_pub": 4
+  },
+  "suppressions": {}
+}

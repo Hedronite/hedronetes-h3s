@@ -1,3 +1,7 @@
+#![expect(
+    clippy::expect_used,
+    reason = "API object lookups are validated by the request path before this module unwraps them"
+)]
 //! Native allocator: all reads and mutations use its scoped authenticated client.
 use crate::Error;
 use h3s_api::network::{NodeCidrAllocations, NODE_CIDR_PATH};

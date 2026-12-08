@@ -1,3 +1,7 @@
+#![expect(
+    clippy::expect_used,
+    reason = "test fixtures operate on known-good certificates"
+)]
 use h3s_certs::ClusterPki;
 use rustls::pki_types::ServerName;
 use std::{fs, sync::Arc, time::Duration};

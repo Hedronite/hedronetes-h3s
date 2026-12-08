@@ -1,3 +1,7 @@
+#![expect(
+    clippy::expect_used,
+    reason = "kubelet state is validated by the pod/volume lifecycle before this module unwraps it"
+)]
 use crate::{invalid, pod, Result};
 use h3s_cri::{v1::ExecSyncRequest, Cri};
 use serde_json::Value;

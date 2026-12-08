@@ -1,3 +1,7 @@
+#![expect(
+    clippy::expect_used,
+    reason = "API object lookups are validated by the request path before this module unwraps them"
+)]
 //! Minimal OpenAPI v2 so stock Helm can validate ConfigMap/Secret/Namespace.
 use axum::{
     body::Body,

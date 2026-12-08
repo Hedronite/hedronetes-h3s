@@ -1,3 +1,7 @@
+#![expect(
+    clippy::expect_used,
+    reason = "API object lookups are validated by the request path before this module unwraps them"
+)]
 //! The write pipeline: decode → concurrency → prepare → admit → persist.
 //! Delete and Pod binding decode their own option objects and commit under
 //! the same admission lock, but never run the resource strategy.

@@ -10,10 +10,10 @@ rust-version.workspace = true
 
 [dependencies]
 http-body-util = "0.1"
-h3s-supervisor = { path = "../h3s-supervisor" }
+h3s-supervisor = { path = "../h3s-supervisor", version = "0.11.1" }
 tokio-util = { version = "0.7", features = ["rt"] }
-h3s-api = { path = "../h3s-api" }
-h3s-certs = { path = "../h3s-certs" }
+h3s-api = { path = "../h3s-api", version = "0.11.1" }
+h3s-certs = { path = "../h3s-certs", version = "0.11.1" }
 axum = { version = "0.8.9", features = ["http2", "ws"] }
 tokio.workspace = true
 rustls.workspace = true
@@ -30,8 +30,8 @@ base64 = "0.22"
 uuid = { version = "1", features = ["v4"] }
 time = { version = "0.3", features = ["formatting"] }
 k8s-openapi.workspace = true
-h3s-auth = { path = "../h3s-auth" }
-h3s-storage = { path = "../h3s-storage" }
+h3s-auth = { path = "../h3s-auth", version = "0.11.1" }
+h3s-storage = { path = "../h3s-storage", version = "0.11.1" }
 
 prost-reflect = "0.16.5"
 prost = "0.14"
@@ -40,12 +40,59 @@ ipnet = "2"
 percent-encoding = "2.3.2"
 
 [dev-dependencies]
-h3s-scheduler = { path = "../h3s-scheduler" }
+h3s-scheduler = { path = "../h3s-scheduler", version = "0.11.1" }
 tokio-tungstenite = { version = "0.29.0", default-features = false, features = ["connect", "rustls-tls-webpki-roots"] }
-h3s-kubelet = { path = "../h3s-kubelet" }
+h3s-kubelet = { path = "../h3s-kubelet", version = "0.11.1" }
 rcgen = { version = "0.14.10", default-features = false, features = ["aws_lc_rs", "pem", "x509-parser"] }
 tempfile = "3"
 # tests/ncl_profile.rs posts examples/supported-pod.yaml as written; already in the lock via kube.
 serde_yaml = "0.9"
-h3s-controllers = { path = "../h3s-controllers" }
+h3s-controllers = { path = "../h3s-controllers", version = "0.11.1" }
 kube.workspace = true
+
+[lints]
+
+[lints.rust]
+unsafe_op_in_unsafe_fn = "warn"
+missing_debug_implementations = "warn"
+missing_docs = "warn"
+unreachable_pub = "warn"
+rust_2018_idioms = { level = "warn", priority = -1 }
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+needless_pass_by_value = "warn"
+implicit_clone = "warn"
+missing_errors_doc = "warn"
+unwrap_used = "warn"
+expect_used = "deny"
+panic_in_result_fn = "warn"
+indexing_slicing = "warn"
+let_underscore_must_use = "warn"
+needless_collect = "warn"
+panic = "warn"
+missing_panics_doc = "warn"
+missing_assert_message = "warn"
+allow_attributes = "warn"
+allow_attributes_without_reason = "warn"
+undocumented_unsafe_blocks = "warn"
+multiple_unsafe_ops_per_block = "warn"
+fn_params_excessive_bools = "warn"
+struct_excessive_bools = "warn"
+clone_on_ref_ptr = "warn"
+redundant_clone = "warn"
+rc_buffer = "warn"
+exhaustive_enums = "warn"
+string_add = "warn"
+wildcard_imports = "warn"
+dbg_macro = "warn"
+todo = "warn"
+print_stdout = "warn"
+print_stderr = "warn"
+cast_possible_truncation = "warn"
+cast_sign_loss = "warn"
+too_many_lines = "warn"
+module_name_repetitions = "allow"
+must_use_candidate = "allow"
+module_inception = "allow"
+enum_glob_use = "allow"

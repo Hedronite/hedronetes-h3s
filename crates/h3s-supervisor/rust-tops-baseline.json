@@ -1,0 +1,46 @@
+{
+  "version": 2,
+  "crate": "h3s-supervisor",
+  "functions": {
+    "src/lib.rs::Hub::open_kubelet": 13.231824417009603,
+    "src/lib.rs::Registration::serve": 6.33590902463916,
+    "src/socket.rs::bridge": 16.557638571355994,
+    "src/worker.rs::forward": 13.492711370262391,
+    "src/worker.rs::run_worker": 9.995448338643603
+  },
+  "coverage": {
+    "crate_line": 84.5959595959596,
+    "files": {
+      "src/lib.rs": 86.82634730538922,
+      "src/socket.rs": 87.1559633027523,
+      "src/worker.rs": 79.16666666666667
+    }
+  },
+  "lints": {
+    "src/lib.rs::clippy::clone_on_ref_ptr": 4,
+    "src/lib.rs::clippy::exhaustive_enums": 2,
+    "src/lib.rs::clippy::let_underscore_must_use": 2,
+    "src/lib.rs::clippy::missing_errors_doc": 6,
+    "src/lib.rs::clippy::missing_panics_doc": 8,
+    "src/lib.rs::clippy::print_stderr": 4,
+    "src/lib.rs::clippy::too_many_lines": 4,
+    "src/lib.rs::missing_debug_implementations": 4,
+    "src/lib.rs::missing_docs": 24,
+    "src/socket.rs::clippy::clone_on_ref_ptr": 3,
+    "src/socket.rs::clippy::exhaustive_enums": 2,
+    "src/socket.rs::clippy::indexing_slicing": 2,
+    "src/socket.rs::clippy::missing_errors_doc": 2,
+    "src/socket.rs::clippy::missing_panics_doc": 1,
+    "src/socket.rs::clippy::too_many_lines": 2,
+    "src/socket.rs::missing_debug_implementations": 2,
+    "src/socket.rs::missing_docs": 16,
+    "src/worker.rs::clippy::missing_errors_doc": 6,
+    "src/worker.rs::clippy::missing_panics_doc": 2,
+    "src/worker.rs::clippy::print_stderr": 2,
+    "src/worker.rs::clippy::too_many_lines": 2
+  },
+  "suppressions": {
+    "src/lib.rs::expect(clippy::expect_used)": 1,
+    "src/worker.rs::expect(clippy::expect_used)": 1
+  }
+}

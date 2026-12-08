@@ -1,3 +1,7 @@
+#![expect(
+    clippy::expect_used,
+    reason = "API object lookups are validated by the request path before this module unwraps them"
+)]
 //! Native strategic merge using pinned Kubernetes field strategies, not JSON
 //! merge's array replacement. All edits are private until API admission/CAS.
 use super::super::{resources::Resource, Failure, Result};

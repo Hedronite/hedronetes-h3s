@@ -1,0 +1,32 @@
+{
+  "version": 2,
+  "crate": "h3s-auth",
+  "functions": {
+    "src/lib.rs::Rbac::allows": 18.01741034545296,
+    "src/lib.rs::User::from_verified_certificate": 13.363062669933871,
+    "src/lib.rs::rule_allows": 10.0,
+    "src/node.rs::node_allows": 19.01644497084548
+  },
+  "coverage": {
+    "crate_line": 94.27609427609428,
+    "files": {
+      "src/bootstrap.rs": 81.25
+    }
+  },
+  "lints": {
+    "src/bootstrap.rs::clippy::missing_errors_doc": 2,
+    "src/bootstrap.rs::missing_docs": 12,
+    "src/lib.rs::clippy::exhaustive_enums": 2,
+    "src/lib.rs::clippy::indexing_slicing": 2,
+    "src/lib.rs::clippy::missing_errors_doc": 2,
+    "src/lib.rs::clippy::too_many_lines": 4,
+    "src/lib.rs::missing_debug_implementations": 2,
+    "src/lib.rs::missing_docs": 48,
+    "src/node.rs::clippy::too_many_lines": 2,
+    "tests/rbac.rs::clippy::indexing_slicing": 6,
+    "tests/rbac.rs::clippy::missing_panics_doc": 8,
+    "tests/rbac.rs::clippy::unwrap_used": 2,
+    "tests/rbac.rs::missing_docs": 1
+  },
+  "suppressions": {}
+}

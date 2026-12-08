@@ -1,3 +1,7 @@
+#![expect(
+    clippy::expect_used,
+    reason = "test fixtures operate on known-good API objects"
+)]
 #![allow(dead_code)]
 use axum::body::Bytes;
 use h3s_apiserver::Api;

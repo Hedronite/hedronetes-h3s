@@ -1,3 +1,7 @@
+#![expect(
+    clippy::expect_used,
+    reason = "pool/connection lookups are validated by the storage open path"
+)]
 //! Postgres registry: the same MVCC contract as the SQLite backend, written
 //! against a real server so more than one h3s server can share one registry.
 //!

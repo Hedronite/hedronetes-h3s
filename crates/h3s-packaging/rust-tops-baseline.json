@@ -1,0 +1,13 @@
+{
+  "version": 2,
+  "crate": "h3s-packaging",
+  "functions": {
+    "src/lib.rs::nixos_module_encodes_persistence": 12.0
+  },
+  "lints": {
+    "src/lib.rs::missing_docs": 4,
+    "tests/nixos.rs::clippy::missing_panics_doc": 2,
+    "tests/nixos.rs::missing_docs": 1
+  },
+  "suppressions": {}
+}

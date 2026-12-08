@@ -1,3 +1,7 @@
+#![expect(
+    clippy::expect_used,
+    reason = "API object lookups are validated by the request path before this module unwraps them"
+)]
 //! Authorization: the RBAC snapshot, then node-scoped grants for resource
 //! requests that RBAC alone does not allow.
 use crate::{key, nodes, object, resources::Target, selectors::Selection, Api, Failure, Result};

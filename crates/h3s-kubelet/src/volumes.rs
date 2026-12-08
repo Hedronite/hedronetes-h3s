@@ -1,3 +1,7 @@
+#![expect(
+    clippy::expect_used,
+    reason = "kubelet state is validated by the pod/volume lifecycle before this module unwraps it"
+)]
 //! ConfigMap/Secret directory projections. Only the root-owned agent writes here;
 //! containers receive read-only bind mounts. Payloads never enter errors or logs.
 //! Which volumes and mounts are legal is decided by the runtime profile before

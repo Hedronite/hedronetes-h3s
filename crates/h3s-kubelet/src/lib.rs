@@ -1,3 +1,7 @@
+#![expect(
+    clippy::expect_used,
+    reason = "kubelet state is validated by the pod/volume lifecycle before this module unwraps it"
+)]
 //! Native enrollment, Node/Lease lifecycle and assigned-Pod CRI reconciliation.
 mod capacity;
 mod dns;

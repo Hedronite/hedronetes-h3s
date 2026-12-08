@@ -1,3 +1,7 @@
+#![expect(
+    clippy::expect_used,
+    reason = "schema/connection invariants are established before the query runs"
+)]
 use std::{
     path::Path,
     sync::{Arc, Mutex},

@@ -16,25 +16,65 @@ path = "src/main.rs"
 clap.workspace = true
 rustls.workspace = true
 tokio.workspace = true
-h3s-apiserver = { path = "../h3s-apiserver" }
-h3s-certs = { path = "../h3s-certs" }
-h3s-storage = { path = "../h3s-storage" }
+h3s-apiserver = { path = "../h3s-apiserver", version = "0.11.1" }
+h3s-certs = { path = "../h3s-certs", version = "0.11.1" }
+h3s-storage = { path = "../h3s-storage", version = "0.11.1" }
 tempfile = "3"
-h3s-controllers = { path = "../h3s-controllers" }
+h3s-controllers = { path = "../h3s-controllers", version = "0.11.1" }
 
-h3s-auth = { path = "../h3s-auth" }
-h3s-kubelet = { path = "../h3s-kubelet" }
-h3s-proxy = { path = "../h3s-proxy" }
-h3s-cri = { path = "../h3s-cri" }
+h3s-auth = { path = "../h3s-auth", version = "0.11.1" }
+h3s-kubelet = { path = "../h3s-kubelet", version = "0.11.1" }
+h3s-proxy = { path = "../h3s-proxy", version = "0.11.1" }
+h3s-cri = { path = "../h3s-cri", version = "0.11.1" }
 serde_json = "1"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
-h3s-scheduler = { path = "../h3s-scheduler" }
+h3s-scheduler = { path = "../h3s-scheduler", version = "0.11.1" }
 hostname = "0.4"
-h3s-api = { path = "../h3s-api" }
+h3s-api = { path = "../h3s-api", version = "0.11.1" }
 kube.workspace = true
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["test-util"] }
 k8s-openapi.workspace = true
 http = "1"
+
+[lints]
+
+[lints.rust]
+unsafe_op_in_unsafe_fn = "warn"
+missing_debug_implementations = "warn"
+unreachable_pub = "warn"
+rust_2018_idioms = { level = "warn", priority = -1 }
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+needless_pass_by_value = "warn"
+implicit_clone = "warn"
+unwrap_used = "warn"
+panic_in_result_fn = "warn"
+indexing_slicing = "warn"
+let_underscore_must_use = "warn"
+needless_collect = "warn"
+panic = "warn"
+missing_assert_message = "warn"
+allow_attributes = "warn"
+allow_attributes_without_reason = "warn"
+undocumented_unsafe_blocks = "warn"
+multiple_unsafe_ops_per_block = "warn"
+fn_params_excessive_bools = "warn"
+struct_excessive_bools = "warn"
+clone_on_ref_ptr = "warn"
+redundant_clone = "warn"
+rc_buffer = "warn"
+string_add = "warn"
+wildcard_imports = "warn"
+dbg_macro = "warn"
+todo = "warn"
+cast_possible_truncation = "warn"
+cast_sign_loss = "warn"
+too_many_lines = "warn"
+module_name_repetitions = "allow"
+must_use_candidate = "allow"
+module_inception = "allow"
+enum_glob_use = "allow"
