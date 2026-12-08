@@ -11,7 +11,7 @@ agent:
     - "crap"
     - "mutants-diff"
 crate:
-  class: "library-core"
+  class: "library-util"
   edition: "2021"
   hot_paths: []
   msrv: "1.88"
@@ -33,12 +33,12 @@ enforce: "ratchet"
 exemptions:
   - path: "**"
     layer: "property"
-    reason: "class library-core does not require the property layer; of the 235 test(s) adopt listed in the workspace, none has a name segment starting with `property`"
+    reason: "class library-util does not require the property layer; of the 235 test(s) adopt listed in the workspace, none has a name segment starting with `property`"
     owner: "hedronite-team"
     expires: "2027-03-08"
   - path: "**"
     layer: "acceptance"
-    reason: "class library-core does not require the acceptance layer; of the 235 test(s) adopt listed in the workspace, none has a name segment starting with `acceptance`"
+    reason: "class library-util does not require the acceptance layer; of the 235 test(s) adopt listed in the workspace, none has a name segment starting with `acceptance`"
     owner: "hedronite-team"
     expires: "2027-03-08"
 gates:
@@ -58,8 +58,8 @@ gates:
     fail_on: "any-over-threshold"
     formula: "CC^2 * (1 - cov)^3 + CC"
     scar_guard: true
-    threshold_agent: 8
-    threshold_human: 6
+    threshold_agent: 6
+    threshold_human: 4
     threshold_production: 6
     tool: "cargo-crap"
   formal:
