@@ -21,3 +21,9 @@ exclusive-fs = { max-threads = 1 }
 # [[profile.ci.overrides]]
 # filter = 'test(exclusive_fs)'
 # group = "exclusive-fs"
+
+# These two integration servers bind loopback ports and can collide under
+# coverage/parallel load; retry the whole binary in ci only.
+[[profile.ci.overrides]]
+filter = "binary(server_side_apply) | binary(server_agent)"
+retries = 2
