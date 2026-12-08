@@ -5,6 +5,8 @@
     "src/backup.rs::backup": 9.0368684569868,
     "src/backup.rs::members": 7.095703125,
     "src/geode.rs::GeodeSealer::create": 72.0,
+    "src/geode.rs::GeodeSealer::geode": 20.0,
+    "src/geode.rs::GeodeSealer::seal": 20.0,
     "src/postgres.rs::PostgresStore::changes": 306.0,
     "src/postgres.rs::PostgresStore::compact": 110.0,
     "src/postgres.rs::PostgresStore::get": 30.0,
@@ -19,9 +21,7 @@
     "src/postgres.rs::db": 12.0,
     "src/postgres.rs::head": 20.0,
     "src/postgres.rs::kind_number": 30.0,
-    "src/postgres.rs::validate_revision": 12.0,
-    "src/geode.rs::GeodeSealer::geode": 20.0,
-    "src/geode.rs::GeodeSealer::seal": 20.0
+    "src/postgres.rs::validate_revision": 12.0
   },
   "coverage": {
     "crate_line": 53.05,
