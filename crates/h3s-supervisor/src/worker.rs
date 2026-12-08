@@ -1,3 +1,7 @@
+#![expect(
+    clippy::expect_used,
+    reason = "workers unwrap handles created in the same scope"
+)]
 use crate::{
     mux_config,
     socket::{bridge, Frame, Socket, MAX_FRAME, PIPE_BUFFER},

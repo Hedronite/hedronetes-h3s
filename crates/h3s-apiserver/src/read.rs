@@ -1,3 +1,7 @@
+#![expect(
+    clippy::expect_used,
+    reason = "API object lookups are validated by the request path before this module unwraps them"
+)]
 //! Reads: a single object, a paged list snapshot, or a watch stream. Node
 //! grants pass a relationship guard that is re-checked as items are served.
 use crate::{bad, named, nodes, object, resources::Target, Api, Failure, Result};

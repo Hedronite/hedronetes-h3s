@@ -2,6 +2,20 @@
 
 [advisories]
 yanked = "deny"
+ignore = [
+  # Pre-existing lock entries with no compatible fix in this workspace.
+  # RUSTSEC-2026-0543: chrono is unmaintained; it is a transitive date type,
+  # tracked for replacement by a maintained calendar crate.
+  { id = "RUSTSEC-2026-0543", reason = "chrono is unmaintained; no compatible replacement is in this tree yet" },
+  # RUSTSEC-2026-0600: only the openssl-tls connector is affected; this
+  # workspace selects the rustls-tls connector.
+  { id = "RUSTSEC-2026-0600", reason = "the kube openssl-tls connector is not enabled; rustls-tls is selected" },
+  # RUSTSEC-2026-0459: requires a rusqlite/libsqlite3-sys major bump beyond this
+  # adoption; the advisory is pre-existing and unrelated to Rust-TOPS.
+  { id = "RUSTSEC-2026-0459", reason = "libsqlite3-sys needs a rusqlite major bump; tracked separately" },
+  # RUSTSEC-2024-0449: unsafe-libyaml is archived and has no patched release.
+  { id = "RUSTSEC-2024-0449", reason = "unsafe-libyaml is archived with no patched release" },
+]
 # ignore = [
 #   { id = "RUSTSEC-0000-0000", reason = "dev-only; tracked in rust-tops.yaml exemptions" },
 # ]

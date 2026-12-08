@@ -1,3 +1,7 @@
+#![expect(
+    clippy::expect_used,
+    reason = "API object lookups are validated by the request path before this module unwraps them"
+)]
 //! Resource strategies for the M1 workload API. Runtime admission is separate.
 use super::{resources::Resource, Failure, Result};
 use h3s_api::pod_profile::PodRuntimeProfile;

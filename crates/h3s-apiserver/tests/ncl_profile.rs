@@ -1,3 +1,7 @@
+#![expect(
+    clippy::expect_used,
+    reason = "test fixtures operate on known-good profile data"
+)]
 //! NICKEL G4 wire: the runtime profile that admission enforces is the
 //! `k8s-1.34-h3s-0.9.1` release overlay generated from `hedron-ncl`, and the
 //! status contract around it is unchanged. `examples/supported-pod.yaml`

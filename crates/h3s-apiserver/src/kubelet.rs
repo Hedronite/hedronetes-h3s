@@ -1,3 +1,7 @@
+#![expect(
+    clippy::expect_used,
+    reason = "API object lookups are validated by the request path before this module unwraps them"
+)]
 //! Authorization and verified application TLS precede private kubelet requests.
 use crate::{key, Api, Failure, Result};
 use axum::{

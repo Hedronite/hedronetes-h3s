@@ -1,3 +1,7 @@
+#![expect(
+    clippy::expect_used,
+    reason = "test fixtures operate on known-good API objects"
+)]
 mod common;
 use common::{Server, JOIN_TOKEN};
 use h3s_kubelet::{Agent, Config};

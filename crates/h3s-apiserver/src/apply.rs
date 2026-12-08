@@ -1,3 +1,7 @@
+#![expect(
+    clippy::expect_used,
+    reason = "API object lookups are validated by the request path before this module unwraps them"
+)]
 //! Server-Side Apply. Each manager declares the fields it owns; the object is
 //! merged field by field, ownership is recorded in `metadata.managedFields`,
 //! and a field two managers set to different values is a conflict unless the

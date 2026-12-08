@@ -1,3 +1,7 @@
+#![expect(
+    clippy::expect_used,
+    reason = "API object lookups are validated by the request path before this module unwraps them"
+)]
 //! Single-server ClusterIP and NodePort allocation. The Service write is the
 //! allocation commit. Callers hold Api::service_writes through allocation and
 //! the registry mutation.

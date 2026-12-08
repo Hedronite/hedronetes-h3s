@@ -1,3 +1,7 @@
+#![expect(
+    clippy::expect_used,
+    reason = "test fixtures and validated state unwrap known-good values"
+)]
 mod common;
 use common::Server;
 use serde_json::{json, Value};

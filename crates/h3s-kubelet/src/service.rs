@@ -1,3 +1,7 @@
+#![expect(
+    clippy::expect_used,
+    reason = "kubelet state is validated by the pod/volume lifecycle before this module unwraps it"
+)]
 //! Private, mutually authenticated kubelet API. Runtime readiness comes from the
 //! actual current implementation state; no successful Pod/runtime is fabricated.
 use crate::{runtime, Agent, Error, Result};

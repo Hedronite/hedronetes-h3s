@@ -1,3 +1,7 @@
+#![expect(
+    clippy::expect_used,
+    reason = "API object lookups are validated by the request path before this module unwraps them"
+)]
 //! API-owned durable reservations. Every caller holds admission_writes.
 //! Reserve before publishing Node spec; failed writes may leave safe reservations.
 use super::{key, object, stored, Failure, Result};

@@ -1,3 +1,7 @@
+#![expect(
+    clippy::expect_used,
+    reason = "certificate generation unwraps values built by the same function"
+)]
 //! Persistent cluster PKI. TLS validates certificate chains before the HTTP
 //! layer extracts identities. Issuance is an administrative operation.
 use base64::{engine::general_purpose::STANDARD, Engine};

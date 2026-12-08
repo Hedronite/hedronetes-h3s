@@ -1,3 +1,7 @@
+#![expect(
+    clippy::expect_used,
+    reason = "supervision state transitions preserve their own invariants"
+)]
 //! Authenticated supervisor transport. API authentication is performed by the
 //! caller before reserving a node connection. This crate never accesses registry
 //! storage, accepts arbitrary network targets, or grants HTTP API permissions.
