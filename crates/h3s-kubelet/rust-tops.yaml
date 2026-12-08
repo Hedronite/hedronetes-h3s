@@ -11,7 +11,7 @@ agent:
     - "crap"
     - "mutants-diff"
 crate:
-  class: "ffi-bridge"
+  class: "library-core"
   edition: "2021"
   hot_paths: []
   msrv: "1.88"
@@ -33,12 +33,12 @@ enforce: "ratchet"
 exemptions:
   - path: "**"
     layer: "property"
-    reason: "class ffi-bridge does not require the property layer; of the 235 test(s) adopt listed in the workspace, none has a name segment starting with `property`"
+    reason: "class library-core does not require the property layer; of the 235 test(s) adopt listed in the workspace, none has a name segment starting with `property`"
     owner: "hedronite-team"
     expires: "2027-03-08"
   - path: "**"
     layer: "acceptance"
-    reason: "class ffi-bridge does not require the acceptance layer; of the 235 test(s) adopt listed in the workspace, none has a name segment starting with `acceptance`"
+    reason: "class library-core does not require the acceptance layer; of the 235 test(s) adopt listed in the workspace, none has a name segment starting with `acceptance`"
     owner: "hedronite-team"
     expires: "2027-03-08"
 gates:
