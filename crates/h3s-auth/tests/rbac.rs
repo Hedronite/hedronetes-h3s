@@ -1,4 +1,6 @@
-use h3s_auth::{rule_allows, Rbac, Request, ResourceRequest, User};
+use h3s_auth::{
+    node_allows, node_label_allowed, rule_allows, Rbac, Request, ResourceRequest, User,
+};
 use serde_json::json;
 fn user() -> User {
     User {
@@ -178,4 +180,130 @@ fn x509_cn_and_groups_drive_admin_and_node_identity() {
     assert!(!Rbac::default().allows(&node, &req("delete", None)));
     assert!(node.groups.iter().any(|g| g == "system:authenticated"));
     assert!(User::from_verified_certificate(b"not a certificate").is_err());
+}
+
+fn node_request<'a>(
+    verb: &'a str,
+    group: &'a str,
+    resource: &'a str,
+    subresource: Option<&'a str>,
+    name: Option<&'a str>,
+) -> ResourceRequest<'a> {
+    ResourceRequest {
+        verb,
+        group,
+        resource,
+        subresource,
+        namespace: None,
+        name,
+    }
+}
+
+fn node_user(name: &str) -> User {
+    User {
+        name: format!("system:node:{name}"),
+        groups: vec!["system:nodes".into()],
+    }
+}
+fn runtimeclass_request<'a>(verb: &'a str, name: Option<&'a str>) -> ResourceRequest<'a> {
+    node_request(verb, "node.k8s.io", "runtimeclasses", None, name)
+}
+
+#[test]
+/// # Panics
+/// Panics when the node policy decision differs from the expected allow/deny.
+fn node_authorizer_grants_runtimeclass_reads_only() {
+    let node = User {
+        name: "system:node:worker".into(),
+        groups: vec!["system:nodes".into(), "system:authenticated".into()],
+    };
+    let control = user();
+    for verb in ["get", "list", "watch"] {
+        for name in [Some("kata-clh"), None] {
+            let request = runtimeclass_request(verb, name);
+            assert!(node_allows(&node, &request, None, false), "{verb} {name:?}");
+            assert!(
+                !node_allows(&control, &request, None, false),
+                "{verb} {name:?}"
+            );
+        }
+    }
+}
+
+#[test]
+/// # Panics
+/// Panics when a node RuntimeClass write or foreign shape is allowed.
+fn node_authorizer_refuses_runtimeclass_writes_and_other_shapes() {
+    let node = node_user("worker");
+    for verb in ["create", "update", "patch", "delete"] {
+        let request = runtimeclass_request(verb, Some("kata-clh"));
+        assert!(!node_allows(&node, &request, None, false), "{verb}");
+    }
+    for request in [
+        node_request("get", "", "runtimeclasses", None, Some("kata-clh")),
+        node_request(
+            "get",
+            "node.k8s.io",
+            "runtimeclasses",
+            Some("status"),
+            Some("kata-clh"),
+        ),
+        node_request("get", "node.k8s.io", "other", None, Some("kata-clh")),
+    ] {
+        assert!(!node_allows(&node, &request, None, false));
+    }
+}
+
+#[test]
+/// # Panics
+/// Panics when an own-node decision is wrong.
+fn node_authorizer_own_node_boundaries() {
+    let node = node_user("worker");
+    for (verb, name, expected) in [
+        ("get", Some("worker"), true),
+        ("get", Some("other"), false),
+        ("get", None, false),
+        ("list", Some("worker"), true),
+        ("watch", Some("worker"), true),
+        ("create", None, true),
+        ("update", None, true),
+        ("patch", None, true),
+        ("delete", Some("worker"), false),
+    ] {
+        let request = node_request(verb, "", "nodes", None, name);
+        assert_eq!(
+            node_allows(&node, &request, None, false),
+            expected,
+            "{verb} {name:?}"
+        );
+    }
+}
+
+#[test]
+/// # Panics
+/// Panics when identity or relationship boundaries are wrong.
+fn node_authorizer_identity_and_relationship_boundaries() {
+    let node = node_user("worker");
+    assert!(!node_allows(
+        &user(),
+        &node_request("get", "", "nodes", None, Some("worker")),
+        None,
+        false
+    ));
+    assert!(!node_allows(
+        &node,
+        &node_request("get", "", "pods", None, Some("owned")),
+        None,
+        false
+    ));
+    assert!(node_allows(
+        &node,
+        &node_request("get", "", "pods", None, Some("owned")),
+        None,
+        true
+    ));
+    assert!(node_label_allowed("kubernetes.io/hostname"));
+    assert!(!node_label_allowed(
+        "node-restriction.kubernetes.io/trusted"
+    ));
 }

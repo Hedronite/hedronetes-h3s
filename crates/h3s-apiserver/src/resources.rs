@@ -7,6 +7,7 @@ use k8s_openapi::api::{
     },
     discovery::v1::EndpointSlice,
     networking::v1::Ingress,
+    node::v1::RuntimeClass,
     rbac::v1::{ClusterRole, ClusterRoleBinding, Role, RoleBinding},
     storage::v1::StorageClass,
 };
@@ -19,6 +20,12 @@ pub(crate) struct Resource {
     pub plural: &'static str,
     pub kind: &'static str,
     pub namespaced: bool,
+    convert: fn(Value) -> Result<Value, serde_json::Error>,
+}
+fn convert<T: serde::de::DeserializeOwned + serde::Serialize>(
+    value: Value,
+) -> Result<Value, serde_json::Error> {
+    serde_json::to_value(serde_json::from_value::<T>(value)?)
 }
 pub(crate) const RESOURCES: &[Resource] = &[
     Resource {
@@ -27,6 +34,7 @@ pub(crate) const RESOURCES: &[Resource] = &[
         plural: "namespaces",
         kind: "Namespace",
         namespaced: false,
+        convert: convert::<Namespace>,
     },
     Resource {
         group: "",
@@ -34,6 +42,7 @@ pub(crate) const RESOURCES: &[Resource] = &[
         plural: "configmaps",
         kind: "ConfigMap",
         namespaced: true,
+        convert: convert::<ConfigMap>,
     },
     Resource {
         group: "",
@@ -41,6 +50,7 @@ pub(crate) const RESOURCES: &[Resource] = &[
         plural: "secrets",
         kind: "Secret",
         namespaced: true,
+        convert: convert::<Secret>,
     },
     Resource {
         group: "",
@@ -48,6 +58,7 @@ pub(crate) const RESOURCES: &[Resource] = &[
         plural: "pods",
         kind: "Pod",
         namespaced: true,
+        convert: convert::<Pod>,
     },
     Resource {
         group: "",
@@ -55,6 +66,7 @@ pub(crate) const RESOURCES: &[Resource] = &[
         plural: "nodes",
         kind: "Node",
         namespaced: false,
+        convert: convert::<Node>,
     },
     Resource {
         group: "",
@@ -62,6 +74,7 @@ pub(crate) const RESOURCES: &[Resource] = &[
         plural: "services",
         kind: "Service",
         namespaced: true,
+        convert: convert::<Service>,
     },
     Resource {
         group: "",
@@ -69,6 +82,7 @@ pub(crate) const RESOURCES: &[Resource] = &[
         plural: "serviceaccounts",
         kind: "ServiceAccount",
         namespaced: true,
+        convert: convert::<ServiceAccount>,
     },
     Resource {
         group: "apps",
@@ -76,6 +90,7 @@ pub(crate) const RESOURCES: &[Resource] = &[
         plural: "deployments",
         kind: "Deployment",
         namespaced: true,
+        convert: convert::<Deployment>,
     },
     Resource {
         group: "apps",
@@ -83,6 +98,7 @@ pub(crate) const RESOURCES: &[Resource] = &[
         plural: "replicasets",
         kind: "ReplicaSet",
         namespaced: true,
+        convert: convert::<ReplicaSet>,
     },
     Resource {
         group: "discovery.k8s.io",
@@ -90,6 +106,7 @@ pub(crate) const RESOURCES: &[Resource] = &[
         plural: "endpointslices",
         kind: "EndpointSlice",
         namespaced: true,
+        convert: convert::<EndpointSlice>,
     },
     Resource {
         group: "coordination.k8s.io",
@@ -97,6 +114,7 @@ pub(crate) const RESOURCES: &[Resource] = &[
         plural: "leases",
         kind: "Lease",
         namespaced: true,
+        convert: convert::<Lease>,
     },
     Resource {
         group: "rbac.authorization.k8s.io",
@@ -104,6 +122,7 @@ pub(crate) const RESOURCES: &[Resource] = &[
         plural: "roles",
         kind: "Role",
         namespaced: true,
+        convert: convert::<Role>,
     },
     Resource {
         group: "rbac.authorization.k8s.io",
@@ -111,6 +130,7 @@ pub(crate) const RESOURCES: &[Resource] = &[
         plural: "rolebindings",
         kind: "RoleBinding",
         namespaced: true,
+        convert: convert::<RoleBinding>,
     },
     Resource {
         group: "rbac.authorization.k8s.io",
@@ -118,6 +138,7 @@ pub(crate) const RESOURCES: &[Resource] = &[
         plural: "clusterroles",
         kind: "ClusterRole",
         namespaced: false,
+        convert: convert::<ClusterRole>,
     },
     Resource {
         group: "rbac.authorization.k8s.io",
@@ -125,6 +146,7 @@ pub(crate) const RESOURCES: &[Resource] = &[
         plural: "clusterrolebindings",
         kind: "ClusterRoleBinding",
         namespaced: false,
+        convert: convert::<ClusterRoleBinding>,
     },
     Resource {
         group: "",
@@ -132,6 +154,7 @@ pub(crate) const RESOURCES: &[Resource] = &[
         plural: "persistentvolumes",
         kind: "PersistentVolume",
         namespaced: false,
+        convert: convert::<PersistentVolume>,
     },
     Resource {
         group: "",
@@ -139,6 +162,7 @@ pub(crate) const RESOURCES: &[Resource] = &[
         plural: "persistentvolumeclaims",
         kind: "PersistentVolumeClaim",
         namespaced: true,
+        convert: convert::<PersistentVolumeClaim>,
     },
     Resource {
         group: "storage.k8s.io",
@@ -146,6 +170,7 @@ pub(crate) const RESOURCES: &[Resource] = &[
         plural: "storageclasses",
         kind: "StorageClass",
         namespaced: false,
+        convert: convert::<StorageClass>,
     },
     Resource {
         group: "networking.k8s.io",
@@ -153,6 +178,15 @@ pub(crate) const RESOURCES: &[Resource] = &[
         plural: "ingresses",
         kind: "Ingress",
         namespaced: true,
+        convert: convert::<Ingress>,
+    },
+    Resource {
+        group: "node.k8s.io",
+        version: "v1",
+        plural: "runtimeclasses",
+        kind: "RuntimeClass",
+        namespaced: false,
+        convert: convert::<RuntimeClass>,
     },
 ];
 impl Resource {
@@ -195,33 +229,7 @@ impl Resource {
         }
     }
     pub fn normalize(&self, value: Value) -> Result<Value, serde_json::Error> {
-        fn convert<T: serde::de::DeserializeOwned + serde::Serialize>(
-            v: Value,
-        ) -> Result<Value, serde_json::Error> {
-            serde_json::to_value(serde_json::from_value::<T>(v)?)
-        }
-        match self.kind {
-            "Pod" => convert::<Pod>(value),
-            "Node" => convert::<Node>(value),
-            "Service" => convert::<Service>(value),
-            "ServiceAccount" => convert::<ServiceAccount>(value),
-            "Deployment" => convert::<Deployment>(value),
-            "ReplicaSet" => convert::<ReplicaSet>(value),
-            "EndpointSlice" => convert::<EndpointSlice>(value),
-            "Lease" => convert::<Lease>(value),
-            "Namespace" => convert::<Namespace>(value),
-            "ConfigMap" => convert::<ConfigMap>(value),
-            "Secret" => convert::<Secret>(value),
-            "Role" => convert::<Role>(value),
-            "RoleBinding" => convert::<RoleBinding>(value),
-            "ClusterRole" => convert::<ClusterRole>(value),
-            "ClusterRoleBinding" => convert::<ClusterRoleBinding>(value),
-            "PersistentVolume" => convert::<PersistentVolume>(value),
-            "PersistentVolumeClaim" => convert::<PersistentVolumeClaim>(value),
-            "StorageClass" => convert::<StorageClass>(value),
-            "Ingress" => convert::<Ingress>(value),
-            _ => unreachable!("static resource table"),
-        }
+        (self.convert)(value)
     }
 }
 #[derive(Clone, Debug)]
@@ -304,4 +312,58 @@ pub(crate) fn valid_label_name(name: &str) -> bool {
 }
 pub(crate) fn valid_name(name: &str) -> bool {
     !name.is_empty() && name.len() <= 253 && name.split('.').all(valid_label_name)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    /// # Panics
+    /// Panics when a registered resource fails typed normalization.
+    fn assert_normalized_resource(resource: &Resource) {
+        let api_version = resource.api_version();
+        let input = json!({
+            "apiVersion": api_version,
+            "kind": resource.kind,
+            "metadata": {"name": "probe"},
+            "handler": "kata-clh",
+            "unknownField": true
+        });
+        let normalized = resource.normalize(input).unwrap();
+        assert_eq!(
+            normalized.get("apiVersion").and_then(Value::as_str),
+            Some(api_version.as_str()),
+            "{}",
+            resource.kind
+        );
+        assert_eq!(
+            normalized.get("kind").and_then(Value::as_str),
+            Some(resource.kind),
+            "{}",
+            resource.kind
+        );
+        assert!(
+            normalized.get("unknownField").is_none(),
+            "{}",
+            resource.kind
+        );
+        if resource.kind == "RuntimeClass" {
+            assert_eq!(
+                normalized.get("handler").and_then(Value::as_str),
+                Some("kata-clh")
+            );
+        }
+    }
+
+    #[test]
+    /// # Panics
+    /// Panics when a registered resource fails typed normalization or bad metadata is accepted.
+    fn normalize_converts_every_registered_resource_and_rejects_bad_metadata() {
+        for resource in RESOURCES {
+            assert_normalized_resource(resource);
+        }
+        let pod = RESOURCES.iter().find(|r| r.kind == "Pod").unwrap();
+        assert!(pod.normalize(json!({"metadata": "not-an-object"})).is_err());
+    }
 }

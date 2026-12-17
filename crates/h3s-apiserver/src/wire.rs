@@ -38,6 +38,25 @@ fn decode_message(name: &str, raw: &[u8]) -> Result<DynamicMessage> {
         .ok_or_else(|| bad("unsupported protobuf kind"))?;
     DynamicMessage::decode(descriptor, raw).map_err(|_| bad("invalid protobuf message"))
 }
+fn group_for_version(version: &str) -> Option<&'static str> {
+    match version {
+        "v1" => Some("core"),
+        "rbac.authorization.k8s.io/v1" => Some("rbac"),
+        "apps/v1" => Some("apps"),
+        "discovery.k8s.io/v1" => Some("discovery"),
+        _ => group_for_version_extended(version),
+    }
+}
+fn group_for_version_extended(version: &str) -> Option<&'static str> {
+    match version {
+        "coordination.k8s.io/v1" => Some("coordination"),
+        // `kubectl create token` speaks its request type in protobuf; it is a
+        // request object, not a registry kind.
+        "authentication.k8s.io/v1" => Some("authentication"),
+        "node.k8s.io/v1" => Some("node"),
+        _ => None,
+    }
+}
 pub(crate) fn decode(raw: &[u8], content_type: &str) -> Result<Value> {
     if raw.is_empty() {
         return Ok(json!({}));
@@ -62,17 +81,8 @@ pub(crate) fn decode(raw: &[u8], content_type: &str) -> Result<Value> {
                 if kind == "DeleteOptions" && (version == "v1" || version == "meta.k8s.io/v1") {
                     "k8s.io.apimachinery.pkg.apis.meta.v1.DeleteOptions".to_owned()
                 } else {
-                    let group = match version.as_str() {
-                        "v1" => "core",
-                        "rbac.authorization.k8s.io/v1" => "rbac",
-                        "apps/v1" => "apps",
-                        "discovery.k8s.io/v1" => "discovery",
-                        "coordination.k8s.io/v1" => "coordination",
-                        // `kubectl create token` speaks its request type in
-                        // protobuf; it is a request object, not a registry kind.
-                        "authentication.k8s.io/v1" => "authentication",
-                        _ => return Err(bad("unsupported protobuf API version")),
-                    };
+                    let group = group_for_version(&version)
+                        .ok_or_else(|| bad("unsupported protobuf API version"))?;
                     if !(kind == "Binding" && version == "v1")
                         && !(kind == "TokenRequest" && version == "authentication.k8s.io/v1")
                         && !super::resources::RESOURCES
@@ -265,5 +275,63 @@ mod tests {
         assert_eq!(value["kind"], "TokenRequest");
         assert_eq!(value["apiVersion"], "authentication.k8s.io/v1");
         assert_eq!(value["spec"]["expirationSeconds"], 600);
+    }
+    fn dynamic(name: &str) -> Option<DynamicMessage> {
+        POOL.get_message_by_name(name).map(DynamicMessage::new)
+    }
+    #[test]
+    /// # Panics
+    /// Panics when a protobuf API version maps to the wrong descriptor group.
+    fn protobuf_api_version_groups_include_node() {
+        for (version, group) in [
+            ("v1", Some("core")),
+            ("rbac.authorization.k8s.io/v1", Some("rbac")),
+            ("apps/v1", Some("apps")),
+            ("discovery.k8s.io/v1", Some("discovery")),
+            ("coordination.k8s.io/v1", Some("coordination")),
+            ("authentication.k8s.io/v1", Some("authentication")),
+            ("node.k8s.io/v1", Some("node")),
+            ("example.com/v1", None),
+        ] {
+            assert_eq!(group_for_version(version), group, "{version}");
+        }
+    }
+    #[test]
+    /// # Panics
+    /// Panics when a RuntimeClass protobuf envelope does not decode via node/v1.
+    fn protobuf_runtimeclass_decodes_through_node_group() {
+        let mut metadata = dynamic("k8s.io.apimachinery.pkg.apis.meta.v1.ObjectMeta").unwrap();
+        metadata.set_field_by_name("name", Pb::String("kata-clh".into()));
+        let mut object = dynamic("k8s.io.api.node.v1.RuntimeClass").unwrap();
+        object.set_field_by_name("handler", Pb::String("kata-clh".into()));
+        object.set_field_by_name("metadata", Pb::Message(metadata));
+        let mut meta = dynamic("k8s.io.apimachinery.pkg.runtime.TypeMeta").unwrap();
+        meta.set_field_by_name("apiVersion", Pb::String("node.k8s.io/v1".into()));
+        meta.set_field_by_name("kind", Pb::String("RuntimeClass".into()));
+        let mut envelope = dynamic("k8s.io.apimachinery.pkg.runtime.Unknown").unwrap();
+        envelope.set_field_by_name("typeMeta", Pb::Message(meta));
+        envelope.set_field_by_name("raw", Pb::Bytes(object.encode_to_vec().into()));
+        let mut wire = b"k8s\0".to_vec();
+        wire.extend(envelope.encode_to_vec());
+        let value = decode(&wire, "application/vnd.kubernetes.protobuf").unwrap();
+        assert_eq!(
+            value.get("apiVersion").and_then(Value::as_str),
+            Some("node.k8s.io/v1")
+        );
+        assert_eq!(
+            value.get("kind").and_then(Value::as_str),
+            Some("RuntimeClass")
+        );
+        assert_eq!(
+            value.get("handler").and_then(Value::as_str),
+            Some("kata-clh")
+        );
+        assert_eq!(
+            value
+                .get("metadata")
+                .and_then(|v| v.get("name"))
+                .and_then(Value::as_str),
+            Some("kata-clh")
+        );
     }
 }

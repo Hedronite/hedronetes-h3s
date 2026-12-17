@@ -11,6 +11,36 @@ use std::collections::BTreeSet;
 fn invalid(message: &str) -> Failure {
     Failure::new(422, "Invalid", message)
 }
+
+fn pod_images_only(old: &Value, new: &Value) -> bool {
+    let mut allowed = old["spec"].clone();
+    for field in ["containers", "initContainers"] {
+        keep_images(&mut allowed, field, &new["spec"]);
+    }
+    allowed == new["spec"]
+}
+
+fn keep_images(allowed: &mut Value, field: &str, new_spec: &Value) {
+    if let (Some(before), Some(after)) = (
+        allowed.get_mut(field).and_then(Value::as_array_mut),
+        new_spec[field].as_array(),
+    ) {
+        if before.len() == after.len() {
+            for (a, b) in before.iter_mut().zip(after) {
+                a["image"] = b["image"].clone();
+            }
+        }
+    }
+}
+
+fn status_default(kind: &str) -> Value {
+    match kind {
+        "Namespace" => json!({"phase":"Active"}),
+        "Pod" => json!({"phase":"Pending"}),
+        "PersistentVolumeClaim" => json!({"phase":"Pending"}),
+        _ => json!({}),
+    }
+}
 fn default(value: &mut Value, key: &str, fallback: Value) {
     if value.get(key).is_none_or(Value::is_null)
         || (fallback.is_string() && value[key].as_str() == Some(""))
@@ -73,12 +103,7 @@ pub(crate) fn prepare(
     } else if resource.has_status() {
         value["status"] = old
             .and_then(|v| v.get("status").filter(|s| !s.is_null()).cloned())
-            .unwrap_or_else(|| match resource.kind {
-                "Namespace" => json!({"phase":"Active"}),
-                "Pod" => json!({"phase":"Pending"}),
-                "PersistentVolumeClaim" => json!({"phase":"Pending"}),
-                _ => json!({}),
-            });
+            .unwrap_or_else(|| status_default(resource.kind));
     }
     if status {
         if resource.kind == "Pod" && !value["status"]["phase"].is_null() {
@@ -160,6 +185,7 @@ pub(crate) fn prepare(
         "PersistentVolumeClaim" => claim(&mut value["spec"], old.map(|o| &o["spec"]))?,
         "PersistentVolume" => volume(&mut value["spec"])?,
         "StorageClass" => storage_class(&mut value)?,
+        "RuntimeClass" => super::runtime_class::prepare(&value, old)?,
         "Node" => {
             default(&mut value, "spec", json!({}));
             if let Some(cidr) = value["spec"]["podCIDR"].as_str().filter(|s| !s.is_empty()) {
@@ -201,27 +227,12 @@ pub(crate) fn prepare(
         {
             return Err(invalid("workload selector is immutable"));
         }
-        if resource.kind == "Pod" {
-            // Scheduling uses the binding subresource. Images may be updated;
-            // other pod-spec transitions will get explicit admission strategies.
-            let mut allowed = old["spec"].clone();
-            for field in ["containers", "initContainers"] {
-                if let (Some(before), Some(after)) = (
-                    allowed.get_mut(field).and_then(Value::as_array_mut),
-                    value["spec"][field].as_array(),
-                ) {
-                    if before.len() == after.len() {
-                        for (a, b) in before.iter_mut().zip(after) {
-                            a["image"] = b["image"].clone();
-                        }
-                    }
-                }
-            }
-            if allowed != value["spec"] {
-                return Err(invalid(
-                    "this Pod update changes immutable spec fields; scheduling requires binding",
-                ));
-            }
+        // Scheduling uses the binding subresource. Images may be updated;
+        // other pod-spec transitions will get explicit admission strategies.
+        if resource.kind == "Pod" && !pod_images_only(old, &value) {
+            return Err(invalid(
+                "this Pod update changes immutable spec fields; scheduling requires binding",
+            ));
         }
         if resource.kind == "EndpointSlice" && value["addressType"] != old["addressType"] {
             return Err(invalid("addressType is immutable"));
@@ -664,4 +675,45 @@ fn endpoints(value: &mut Value) -> Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    /// # Panics
+    /// Panics when a default status value differs from the strategy contract.
+    fn default_status_for_new_resources() {
+        assert_eq!(status_default("Namespace"), json!({"phase":"Active"}));
+        assert_eq!(status_default("Pod"), json!({"phase":"Pending"}));
+        assert_eq!(
+            status_default("PersistentVolumeClaim"),
+            json!({"phase":"Pending"})
+        );
+        assert_eq!(status_default("Node"), json!({}));
+    }
+    #[test]
+    /// # Panics
+    /// Panics when an image-only Pod update or an immutable change is misclassified.
+    fn pod_images_only_allows_only_image_changes() {
+        let old = json!({"spec":{
+            "containers":[{"name":"web","image":"example.invalid/web:v1"}],
+            "initContainers":[{"name":"init","image":"example.invalid/init:v1"}]
+        }});
+        assert!(pod_images_only(&old, &old));
+        let new = json!({"spec":{
+            "containers":[{"name":"web","image":"example.invalid/web:v2"}],
+            "initContainers":[{"name":"init","image":"example.invalid/init:v2"}]
+        }});
+        assert!(pod_images_only(&old, &new));
+        let changed = json!({"spec":{
+            "containers":[{"name":"web","image":"example.invalid/web:v2","args":["x"]}],
+            "initContainers":[{"name":"init","image":"example.invalid/init:v2"}]
+        }});
+        assert!(!pod_images_only(&old, &changed));
+        let shrink = json!({"spec":{"containers":[],"initContainers":[]}});
+        assert!(!pod_images_only(&old, &shrink));
+        let missing = json!({"spec":{}});
+        assert!(!pod_images_only(&old, &missing));
+    }
 }

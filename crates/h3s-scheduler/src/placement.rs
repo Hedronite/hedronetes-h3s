@@ -251,7 +251,6 @@ pub fn select(
     if populated(&s["affinity"]["podAffinity"])
         || populated(&s["affinity"]["podAntiAffinity"])
         || populated(&s["topologySpreadConstraints"])
-        || populated(&s["runtimeClassName"])
         || array(&s["volumes"]).any(|v| {
             ![
                 "configMap",
@@ -457,5 +456,109 @@ mod tests {
         let mut bad = p.clone();
         bad["spec"]["containers"][0]["resources"]["requests"] = json!({"cpu":"2"});
         assert!(select(&bad, &[n], &[], &[l], t).is_err());
+    }
+    fn runtime_class_node(name: &str, uid: &str, labels: &Value, taints: &Value) -> Value {
+        json!({
+            "metadata": {"name": name, "uid": uid, "labels": labels},
+            "spec": {"taints": taints},
+            "status": {
+                "allocatable": {"cpu": "1", "memory": "128Mi", "pods": "2"},
+                "conditions": [{"type": "Ready", "status": "True"}]
+            }
+        })
+    }
+    fn runtime_class_lease(name: &str, uid: &str, time: DateTime<Utc>) -> Value {
+        json!({
+            "metadata": {
+                "name": name,
+                "ownerReferences": [{"apiVersion": "v1", "kind": "Node", "uid": uid}]
+            },
+            "spec": {
+                "holderIdentity": name,
+                "leaseDurationSeconds": 40,
+                "renewTime": time.to_rfc3339()
+            }
+        })
+    }
+    fn runtime_class_pod(runtime_class: &str, selector: &Value, tolerations: &Value) -> Value {
+        json!({
+            "metadata": {"uid": "pod"},
+            "spec": {
+                "runtimeClassName": runtime_class,
+                "nodeSelector": selector,
+                "tolerations": tolerations,
+                "containers": [{"resources": {"limits": {"cpu": "500m", "memory": "64Mi"}}}]
+            }
+        })
+    }
+    fn runtime_class_cluster(time: DateTime<Utc>) -> (Vec<Value>, Vec<Value>) {
+        let matching = runtime_class_node(
+            "matching",
+            "matching-node",
+            &json!({"runtime": "kata", "pool": "lab"}),
+            &json!([{"key": "dedicated", "value": "lab", "effect": "NoSchedule"}]),
+        );
+        let other = runtime_class_node(
+            "other",
+            "other-node",
+            &json!({"runtime": "kata", "pool": "other"}),
+            &json!([]),
+        );
+        let leases = vec![
+            runtime_class_lease("matching", "matching-node", time),
+            runtime_class_lease("other", "other-node", time),
+        ];
+        (vec![other, matching], leases)
+    }
+    #[test]
+    /// # Panics
+    /// Panics when the schedule result differs from the expected node or error.
+    fn runtime_class_pods_schedule_only_onto_matching_tolerated_nodes() {
+        let time = chrono::DateTime::<Utc>::from(std::time::SystemTime::now());
+        let (nodes, leases) = runtime_class_cluster(time);
+        let tolerations = json!([
+            {"key": "dedicated", "operator": "Equal", "value": "lab", "effect": "NoSchedule"}
+        ]);
+        let pod = runtime_class_pod(
+            "kata-clh",
+            &json!({"runtime": "kata", "pool": "lab"}),
+            &tolerations,
+        );
+        assert_eq!(
+            select(&pod, &nodes, &[], &leases, time),
+            Ok("matching".to_owned())
+        );
+        let no_match = runtime_class_pod("kata-clh", &json!({"runtime": "none"}), &tolerations);
+        assert_eq!(
+            select(&no_match, &nodes, &[], &leases, time),
+            Err("Unschedulable")
+        );
+        let untolerated = runtime_class_pod(
+            "kata-clh",
+            &json!({"runtime": "kata", "pool": "lab"}),
+            &json!([]),
+        );
+        assert_eq!(
+            select(&untolerated, &nodes, &[], &leases, time),
+            Err("Unschedulable")
+        );
+    }
+    #[test]
+    /// # Panics
+    /// Panics when a runtimeClassName-only Pod is not scheduled onto an untainted node.
+    fn runtime_class_without_scheduling_constraints_is_schedulable() {
+        let time = chrono::DateTime::<Utc>::from(std::time::SystemTime::now());
+        let untainted = runtime_class_node(
+            "matching",
+            "matching-node",
+            &json!({"runtime": "kata", "pool": "lab"}),
+            &json!([]),
+        );
+        let lease = runtime_class_lease("matching", "matching-node", time);
+        let plain = runtime_class_pod("kata-clh", &json!({}), &json!([]));
+        assert_eq!(
+            select(&plain, &[untainted], &[], &[lease], time),
+            Ok("matching".to_owned())
+        );
     }
 }

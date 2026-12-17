@@ -17,9 +17,7 @@ pub fn node_allows(
     let r = request;
     let read = matches!(r.verb, "get" | "list" | "watch");
     match (r.group, r.resource, r.subresource) {
-        ("", "nodes", None) => {
-            (read && r.name == Some(node)) || matches!(r.verb, "create" | "update" | "patch")
-        }
+        ("", "nodes", None) => own_node_allows(r.verb, r.name, node, read),
         ("", "nodes" | "pods", Some("status")) => matches!(r.verb, "update" | "patch"),
         ("", "pods", None) => match r.verb {
             "get" => related,
@@ -31,6 +29,7 @@ pub fn node_allows(
         },
         ("", "configmaps" | "secrets", None) => read && related,
         ("", "services", None) | ("discovery.k8s.io", "endpointslices", None) => read,
+        ("node.k8s.io", "runtimeclasses", None) => read,
         ("coordination.k8s.io", "leases", None) => {
             r.namespace == Some("kube-node-lease")
                 && (r.verb == "create"
@@ -39,6 +38,10 @@ pub fn node_allows(
         }
         _ => false,
     }
+}
+
+fn own_node_allows(verb: &str, name: Option<&str>, node: &str, read: bool) -> bool {
+    (read && name == Some(node)) || matches!(verb, "create" | "update" | "patch")
 }
 
 /// Kubernetes v1.34 kubelet label namespaces and well-known exceptions.
