@@ -2128,3 +2128,27 @@ ExtraEntry
 incomplete (R
 incomplete(
 evaluationError (	RevaluationErrorBZk8s.io/api/authorization/v1
+ý
+"k8s.io/api/node/v1/generated.protok8s.io.api.node.v1"k8s.io/api/core/v1/generated.proto4k8s.io/apimachinery/pkg/api/resource/generated.proto4k8s.io/apimachinery/pkg/apis/meta/v1/generated.proto/k8s.io/apimachinery/pkg/runtime/generated.proto6k8s.io/apimachinery/pkg/runtime/schema/generated.proto"¿
+OverheadF
+podFixed (2*.k8s.io.api.node.v1.Overhead.PodFixedEntryRpodFixedk
+PodFixedEntry
+key (	RkeyD
+value (2..k8s.io.apimachinery.pkg.api.resource.QuantityRvalue:8"ð
+RuntimeClassL
+metadata (20.k8s.io.apimachinery.pkg.apis.meta.v1.ObjectMetaRmetadata
+handler (	Rhandler8
+overhead (2.k8s.io.api.node.v1.OverheadRoverhead>
+
+scheduling (2.k8s.io.api.node.v1.SchedulingR
+scheduling"–
+RuntimeClassListJ
+metadata (2..k8s.io.apimachinery.pkg.apis.meta.v1.ListMetaRmetadata6
+items (2 .k8s.io.api.node.v1.RuntimeClassRitems"å
+
+SchedulingT
+nodeSelector (20.k8s.io.api.node.v1.Scheduling.NodeSelectorEntryRnodeSelector@
+tolerations (2.k8s.io.api.core.v1.TolerationRtolerations?
+NodeSelectorEntry
+key (	Rkey
+value (	Rvalue:8BZk8s.io/api/node/v1

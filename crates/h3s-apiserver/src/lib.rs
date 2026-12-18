@@ -24,6 +24,7 @@ mod pvc;
 mod read;
 mod resources;
 mod rest;
+mod runtime_class;
 mod seed;
 mod selectors;
 mod serviceaccounts;

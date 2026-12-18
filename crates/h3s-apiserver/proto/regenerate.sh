@@ -11,5 +11,5 @@ PY
 protoc --version
 protoc -I crates/h3s-apiserver/proto --include_imports \
     --descriptor_set_out=crates/h3s-apiserver/proto/kubernetes-v1.34.bin \
-    crates/h3s-apiserver/proto/k8s.io/api/{core,rbac,apps,discovery,coordination,authentication,authorization}/v1/generated.proto
+    crates/h3s-apiserver/proto/k8s.io/api/{core,rbac,apps,discovery,coordination,authentication,authorization,node}/v1/generated.proto
 sha256sum crates/h3s-apiserver/proto/kubernetes-v1.34.bin

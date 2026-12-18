@@ -1,6 +1,8 @@
 mod common;
 use common::Server;
 use http_body_util::BodyExt;
+use prost::Message;
+use prost_reflect::{DescriptorPool, DynamicMessage, Value as Pb};
 use serde_json::{json, Value};
 
 fn pod(name: &str) -> Value {
@@ -638,4 +640,525 @@ async fn local_path_claim_binds_provisions_and_mounts() {
     assert_eq!(code, 201, "{pending}");
     assert_eq!(pending["status"]["phase"], "Pending");
     assert!(pending["spec"]["volumeName"].is_null(), "{pending}");
+}
+
+const RC_BASE: &str = "/apis/node.k8s.io/v1/runtimeclasses";
+
+fn at<'a>(value: &'a Value, path: &[&str]) -> &'a Value {
+    static NULL: Value = Value::Null;
+    path.iter()
+        .fold(value, |current, key| current.get(*key).unwrap_or(&NULL))
+}
+
+fn runtime_class(name: &str, handler: &str) -> Value {
+    json!({
+        "apiVersion": "node.k8s.io/v1",
+        "kind": "RuntimeClass",
+        "metadata": {"name": name},
+        "handler": handler
+    })
+}
+
+fn with_rc_field(mut value: Value, field: &str, replacement: Value) -> Value {
+    if let Some(map) = value.as_object_mut() {
+        map.insert(field.into(), replacement);
+    }
+    value
+}
+
+fn with_rc_metadata(mut value: Value, key: &str, replacement: Value) -> Value {
+    if let Some(meta) = value.get_mut("metadata").and_then(Value::as_object_mut) {
+        meta.insert(key.into(), replacement);
+    }
+    value
+}
+
+async fn rc_create(s: &Server, value: Value) -> (u16, Value) {
+    s.json(s.admin(), "POST", RC_BASE, value).await
+}
+
+/// # Panics
+/// Panics when the node API group or version is missing from discovery.
+fn assert_node_group_discovery(apis: &Value, group: &Value) {
+    assert!(
+        at(apis, &["groups"]).as_array().is_some_and(|groups| {
+            groups.iter().any(|g| {
+                at(g, &["name"]) == "node.k8s.io"
+                    && at(g, &["preferredVersion", "groupVersion"]) == "node.k8s.io/v1"
+            })
+        }),
+        "{apis}"
+    );
+    assert_eq!(at(group, &["kind"]), "APIGroup", "{group}");
+    assert_eq!(
+        at(group, &["versions"]),
+        &json!([{"groupVersion":"node.k8s.io/v1","version":"v1"}]),
+        "{group}"
+    );
+}
+
+/// # Panics
+/// Panics when the runtimeclasses resource entry or its verbs are wrong.
+fn assert_runtimeclass_resource(resources: &Value) {
+    let entries = at(resources, &["resources"])
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    let entry = entries
+        .iter()
+        .find(|r| at(r, &["name"]) == "runtimeclasses");
+    assert!(entry.is_some(), "{resources}");
+    let entry = entry.unwrap_or(&Value::Null);
+    assert_eq!(at(entry, &["namespaced"]), &json!(false), "{entry}");
+    assert_eq!(at(entry, &["kind"]), "RuntimeClass", "{entry}");
+    for verb in [
+        "get", "list", "watch", "create", "update", "patch", "delete",
+    ] {
+        assert!(
+            at(entry, &["verbs"])
+                .as_array()
+                .is_some_and(|verbs| verbs.contains(&json!(verb))),
+            "{verb}: {entry}"
+        );
+    }
+    assert!(
+        !entries
+            .iter()
+            .any(|r| at(r, &["name"]) == "runtimeclasses/status"),
+        "status subresource must not be advertised"
+    );
+}
+
+#[tokio::test]
+/// # Panics
+/// Panics when discovery endpoints do not advertise node.k8s.io/v1 RuntimeClass.
+async fn runtimeclass_discovery_advertises_node_group() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = Server::start(dir.path()).await;
+    let (code, apis) = s.json(s.admin(), "GET", "/apis", json!({})).await;
+    assert_eq!(code, 200, "{apis}");
+    let (code, group) = s
+        .json(s.admin(), "GET", "/apis/node.k8s.io", json!({}))
+        .await;
+    assert_eq!(code, 200, "{group}");
+    let (code, resources) = s
+        .json(s.admin(), "GET", "/apis/node.k8s.io/v1", json!({}))
+        .await;
+    assert_eq!(code, 200, "{resources}");
+    assert_node_group_discovery(&apis, &group);
+    assert_runtimeclass_resource(&resources);
+}
+
+#[tokio::test]
+/// # Panics
+/// Panics when RuntimeClass create, get or list behaves incorrectly.
+async fn runtimeclass_crud_roundtrip_and_list() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = Server::start(dir.path()).await;
+    let value = json!({
+        "apiVersion": "node.k8s.io/v1",
+        "kind": "RuntimeClass",
+        "metadata": {"name": "kata-clh", "labels": {"runtime": "kata"}},
+        "handler": "kata-clh",
+        "scheduling": {
+            "nodeSelector": {"runtime": "kata"},
+            "tolerations": [{"key": "dedicated", "operator": "Equal", "value": "lab", "effect": "NoSchedule"}]
+        }
+    });
+    let (code, created) = rc_create(&s, value.clone()).await;
+    assert_eq!(code, 201, "{created}");
+    assert_eq!(at(&created, &["kind"]), "RuntimeClass");
+    assert_eq!(at(&created, &["handler"]), "kata-clh");
+    assert_eq!(at(&created, &["scheduling"]), at(&value, &["scheduling"]));
+    let (code, got) = s
+        .json(s.admin(), "GET", &format!("{RC_BASE}/kata-clh"), json!({}))
+        .await;
+    assert_eq!(code, 200, "{got}");
+    assert_eq!(got, created);
+    let (code, list) = s
+        .json(
+            s.admin(),
+            "GET",
+            &format!("{RC_BASE}?labelSelector=runtime%3Dkata"),
+            json!({}),
+        )
+        .await;
+    assert_eq!(code, 200, "{list}");
+    assert_eq!(at(&list, &["kind"]), "RuntimeClassList");
+    assert_eq!(
+        at(&list, &["items"])
+            .as_array()
+            .and_then(|a| a.first())
+            .map(|item| at(item, &["metadata", "name"])),
+        Some(&json!("kata-clh"))
+    );
+}
+
+#[tokio::test]
+/// # Panics
+/// Panics when deleting a RuntimeClass leaves the object readable.
+async fn runtimeclass_delete_removes_object() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = Server::start(dir.path()).await;
+    let (code, created) = rc_create(&s, runtime_class("deleted", "kata-clh")).await;
+    assert_eq!(code, 201, "{created}");
+    let path = format!("{RC_BASE}/deleted");
+    let (code, deleted) = s.json(s.admin(), "DELETE", &path, json!({})).await;
+    assert_eq!(code, 200, "{deleted}");
+    let (code, missing) = s.json(s.admin(), "GET", &path, json!({})).await;
+    assert_eq!(code, 404, "{missing}");
+}
+
+#[tokio::test]
+/// # Panics
+/// Panics when a RuntimeClass watch misses its initial ADDED event or BOOKMARK.
+async fn runtimeclass_watch_emits_initial_event_and_bookmark() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = Server::start(dir.path()).await;
+    let (code, created) = rc_create(&s, runtime_class("watched", "kata-clh")).await;
+    assert_eq!(code, 201, "{created}");
+    let (_, list) = s.json(s.admin(), "GET", RC_BASE, json!({})).await;
+    let rv = at(&list, &["metadata", "resourceVersion"])
+        .as_str()
+        .unwrap_or("");
+    let response = s
+        .raw(
+            s.admin(),
+            "GET",
+            &format!("{RC_BASE}?watch=true&sendInitialEvents=true&resourceVersionMatch=NotOlderThan&resourceVersion={rv}&allowWatchBookmarks=true&timeoutSeconds=1"),
+            json!({}),
+            &[],
+        )
+        .await;
+    assert_eq!(response.status(), 200, "watch status");
+    let bytes = response.into_body().collect().await.unwrap().to_bytes();
+    let events: Vec<Value> = String::from_utf8_lossy(&bytes)
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap_or(Value::Null))
+        .collect();
+    assert_eq!(events.len(), 2, "initial event and bookmark");
+    let first = events.first().unwrap_or(&Value::Null);
+    assert_eq!(at(first, &["type"]), "ADDED");
+    assert_eq!(at(first, &["object"]), &created);
+    let second = events.get(1).unwrap_or(&Value::Null);
+    assert_eq!(at(second, &["type"]), "BOOKMARK");
+}
+
+#[tokio::test]
+/// # Panics
+/// Panics when a RuntimeClass handler update is accepted or metadata update fails.
+async fn runtimeclass_handler_is_immutable_on_update() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = Server::start(dir.path()).await;
+    let (code, created) = rc_create(&s, runtime_class("immutable", "kata-clh")).await;
+    assert_eq!(code, 201, "{created}");
+    let updated = with_rc_metadata(created.clone(), "labels", json!({"tier": "microvm"}));
+    let (code, saved) = s
+        .json(s.admin(), "PUT", &format!("{RC_BASE}/immutable"), updated)
+        .await;
+    assert_eq!(code, 200, "{saved}");
+    assert_eq!(at(&saved, &["handler"]), "kata-clh");
+    assert_eq!(at(&saved, &["metadata", "labels", "tier"]), "microvm");
+    let changed = with_rc_field(saved.clone(), "handler", json!("changed"));
+    let (code, refused) = s
+        .json(s.admin(), "PUT", &format!("{RC_BASE}/immutable"), changed)
+        .await;
+    assert_eq!(code, 422, "{refused}");
+    assert_eq!(at(&refused, &["reason"]), "Invalid");
+    assert!(at(&refused, &["message"])
+        .as_str()
+        .is_some_and(|m| m.contains("handler")));
+    let (_, got) = s
+        .json(s.admin(), "GET", &format!("{RC_BASE}/immutable"), json!({}))
+        .await;
+    assert_eq!(at(&got, &["handler"]), "kata-clh");
+}
+
+/// # Panics
+/// Panics when a rejected RuntimeClass does not return 422 Invalid.
+async fn assert_rc_rejected(s: &Server, name: &str, value: Value) {
+    let (code, failure) = rc_create(s, value).await;
+    assert_eq!(code, 422, "{name}: {failure}");
+    assert_eq!(at(&failure, &["reason"]), "Invalid", "{name}: {failure}");
+}
+
+#[tokio::test]
+/// # Panics
+/// Panics when a missing or invalid RuntimeClass handler is persisted.
+async fn runtimeclass_rejects_missing_and_invalid_handlers() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = Server::start(dir.path()).await;
+    let no_handler = json!({
+        "apiVersion": "node.k8s.io/v1",
+        "kind": "RuntimeClass",
+        "metadata": {"name": "missing-handler"}
+    });
+    assert_rc_rejected(&s, "missing", no_handler).await;
+    for (i, handler) in [
+        "",
+        "Upper",
+        "under_score",
+        "dot.name",
+        "-leading",
+        "trailing-",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let value = runtime_class(&format!("bad-handler-{i}"), handler);
+        assert_rc_rejected(&s, handler, value).await;
+    }
+    let long = "a".repeat(64);
+    let value = runtime_class("bad-handler-long", &long);
+    assert_rc_rejected(&s, "long", value).await;
+}
+
+#[tokio::test]
+/// # Panics
+/// Panics when non-empty RuntimeClass overhead is accepted.
+async fn runtimeclass_rejects_overhead() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = Server::start(dir.path()).await;
+    for (i, overhead) in [
+        json!({}),
+        json!({"podFixed": {}}),
+        json!({"podFixed": {"cpu": "100m"}}),
+        json!({"podFixed": {"memory": "64Mi"}}),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let value = with_rc_field(
+            runtime_class(&format!("bad-overhead-{i}"), "kata-clh"),
+            "overhead",
+            overhead,
+        );
+        assert_rc_rejected(&s, "overhead", value).await;
+    }
+}
+
+fn invalid_scheduling_cases() -> Vec<Value> {
+    vec![
+        json!({"nodeSelector": {"not a valid key!!!": "nope"}}),
+        json!({"nodeSelector": {"valid": "bad value"}}),
+        json!({"nodeSelector": {"valid": 1}}),
+        json!({"nodeSelector": []}),
+        json!({"tolerations": {}}),
+        json!({"tolerations": [{"key": "not a valid key!!!", "operator": "Exists"}]}),
+        json!({"tolerations": [{"key": "", "operator": "Equal"}]}),
+        json!({"tolerations": [{}]}),
+        json!({"tolerations": [{"key": "valid", "operator": "Exists", "value": "x"}]}),
+        json!({"tolerations": [{"key": "valid", "operator": "Bogus"}]}),
+        json!({"tolerations": [{"key": "valid", "operator": "Exists", "effect": "Always"}]}),
+        json!({"tolerations": [{"key": "valid", "operator": "Equal", "tolerationSeconds": 5, "effect": "NoSchedule"}]}),
+        json!({"tolerations": [
+            {"key": "valid", "operator": "Exists", "effect": "NoExecute", "tolerationSeconds": 5},
+            {"key": "valid", "operator": "Exists", "effect": "NoExecute", "tolerationSeconds": 10}
+        ]}),
+    ]
+}
+
+#[tokio::test]
+/// # Panics
+/// Panics when invalid RuntimeClass scheduling is accepted.
+async fn runtimeclass_rejects_invalid_scheduling() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = Server::start(dir.path()).await;
+    for (i, scheduling) in invalid_scheduling_cases().into_iter().enumerate() {
+        let value = with_rc_field(
+            runtime_class(&format!("bad-scheduling-{i}"), "kata-clh"),
+            "scheduling",
+            scheduling,
+        );
+        assert_rc_rejected(&s, "scheduling", value).await;
+    }
+}
+
+#[tokio::test]
+/// # Panics
+/// Panics when valid RuntimeClass scheduling is rejected.
+async fn runtimeclass_accepts_valid_scheduling() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = Server::start(dir.path()).await;
+    for (i, scheduling) in [
+        json!({}),
+        json!({"nodeSelector": {}}),
+        json!({"nodeSelector": {"runtime": "kata", "example.com/Name_1": ""}}),
+        json!({"tolerations": []}),
+        json!({"tolerations": [{"operator": "Exists"}]}),
+        json!({"tolerations": [{"key": "valid", "value": "yes", "effect": "NoSchedule"}]}),
+        json!({"tolerations": [
+            {"key": "valid", "operator": "Equal", "value": "", "effect": "NoExecute", "tolerationSeconds": 5},
+            {"key": "other", "operator": "Exists", "effect": "PreferNoSchedule"}
+        ]}),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let value = with_rc_field(
+            runtime_class(&format!("good-scheduling-{i}"), "kata-clh"),
+            "scheduling",
+            scheduling,
+        );
+        let (code, created) = rc_create(&s, value).await;
+        assert_eq!(code, 201, "{created}");
+        assert_eq!(at(&created, &["handler"]), "kata-clh");
+    }
+}
+
+#[tokio::test]
+/// # Panics
+/// Panics when server-side apply fails to create or reapply a RuntimeClass.
+async fn runtimeclass_ssa_create_and_reapply() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = Server::start(dir.path()).await;
+    let path = format!("{RC_BASE}/applied?fieldManager=rc-test");
+    let apply = "application/apply-patch+json";
+    let value = json!({
+        "apiVersion": "node.k8s.io/v1",
+        "kind": "RuntimeClass",
+        "metadata": {"name": "applied", "labels": {"app": "web"}},
+        "handler": "kata-clh",
+        "scheduling": {"nodeSelector": {"runtime": "kata"}}
+    });
+    let (code, owned) = s.patch(s.admin(), &path, apply, value).await;
+    assert_eq!(code, 201, "{owned}");
+    assert_eq!(
+        at(&owned, &["metadata", "managedFields"])
+            .as_array()
+            .and_then(|a| a.first())
+            .map(|e| at(e, &["manager"])),
+        Some(&json!("rc-test"))
+    );
+    assert_eq!(at(&owned, &["handler"]), "kata-clh");
+    let reapply = json!({
+        "apiVersion": "node.k8s.io/v1",
+        "kind": "RuntimeClass",
+        "metadata": {"name": "applied"},
+        "handler": "kata-clh",
+        "scheduling": {"nodeSelector": {"runtime": "kata"}}
+    });
+    let (code, saved) = s.patch(s.admin(), &path, apply, reapply).await;
+    assert_eq!(code, 200, "{saved}");
+    assert_eq!(at(&saved, &["handler"]), "kata-clh");
+}
+
+#[tokio::test]
+/// # Panics
+/// Panics when metadata merge or strategic patch fails on a RuntimeClass.
+async fn runtimeclass_patch_modes_update_metadata() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = Server::start(dir.path()).await;
+    let (code, created) = rc_create(&s, runtime_class("patched", "kata-clh")).await;
+    assert_eq!(code, 201, "{created}");
+    let path = format!("{RC_BASE}/patched");
+    let (code, merged) = s
+        .patch(
+            s.admin(),
+            &path,
+            "application/merge-patch+json",
+            json!({"metadata":{"labels":{"tier":"microvm"}}}),
+        )
+        .await;
+    assert_eq!(code, 200, "{merged}");
+    assert_eq!(at(&merged, &["metadata", "labels", "tier"]), "microvm");
+    let (code, strategic) = s
+        .patch(
+            s.admin(),
+            &path,
+            "application/strategic-merge-patch+json",
+            json!({"metadata":{"labels":{"owner":"platform"}}}),
+        )
+        .await;
+    assert_eq!(code, 200, "{strategic}");
+    assert_eq!(at(&strategic, &["metadata", "labels", "owner"]), "platform");
+    assert_eq!(at(&strategic, &["handler"]), "kata-clh");
+}
+
+#[tokio::test]
+/// # Panics
+/// Panics when a patch mode bypasses handler immutability or validation.
+async fn runtimeclass_patch_modes_keep_handler_immutable() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = Server::start(dir.path()).await;
+    let (code, created) = rc_create(&s, runtime_class("guarded", "kata-clh")).await;
+    assert_eq!(code, 201, "{created}");
+    let path = format!("{RC_BASE}/guarded");
+    for content_type in [
+        "application/merge-patch+json",
+        "application/strategic-merge-patch+json",
+    ] {
+        let (code, failure) = s
+            .patch(s.admin(), &path, content_type, json!({"handler":"changed"}))
+            .await;
+        assert_eq!(code, 422, "{content_type}: {failure}");
+        assert_eq!(at(&failure, &["reason"]), "Invalid", "{failure}");
+    }
+    let applied = json!({
+        "apiVersion": "node.k8s.io/v1",
+        "kind": "RuntimeClass",
+        "metadata": {"name": "guarded"},
+        "handler": "bad_handler"
+    });
+    let (code, failure) = s
+        .patch(
+            s.admin(),
+            &format!("{path}?fieldManager=rc-test"),
+            "application/apply-patch+json",
+            applied,
+        )
+        .await;
+    assert_eq!(code, 422, "{failure}");
+    let (_, got) = s.json(s.admin(), "GET", &path, json!({})).await;
+    assert_eq!(at(&got, &["handler"]), "kata-clh");
+}
+
+fn protobuf_runtimeclass() -> Option<Vec<u8>> {
+    let pool =
+        DescriptorPool::decode(include_bytes!("../proto/kubernetes-v1.34.bin").as_ref()).ok()?;
+    let mut metadata = DynamicMessage::new(
+        pool.get_message_by_name("k8s.io.apimachinery.pkg.apis.meta.v1.ObjectMeta")?,
+    );
+    metadata.set_field_by_name("name", Pb::String("protobuf-class".into()));
+    let mut object =
+        DynamicMessage::new(pool.get_message_by_name("k8s.io.api.node.v1.RuntimeClass")?);
+    object.set_field_by_name("handler", Pb::String("kata-clh".into()));
+    object.set_field_by_name("metadata", Pb::Message(metadata));
+    let mut type_meta =
+        DynamicMessage::new(pool.get_message_by_name("k8s.io.apimachinery.pkg.runtime.TypeMeta")?);
+    type_meta.set_field_by_name("apiVersion", Pb::String("node.k8s.io/v1".into()));
+    type_meta.set_field_by_name("kind", Pb::String("RuntimeClass".into()));
+    let mut envelope =
+        DynamicMessage::new(pool.get_message_by_name("k8s.io.apimachinery.pkg.runtime.Unknown")?);
+    envelope.set_field_by_name("typeMeta", Pb::Message(type_meta));
+    envelope.set_field_by_name("raw", Pb::Bytes(object.encode_to_vec().into()));
+    let mut wire = b"k8s\0".to_vec();
+    wire.extend(envelope.encode_to_vec());
+    Some(wire)
+}
+
+#[tokio::test]
+/// # Panics
+/// Panics when a RuntimeClass protobuf request does not decode through node/v1.
+async fn runtimeclass_protobuf_request_decodes_through_node_group() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = Server::start(dir.path()).await;
+    let wire = protobuf_runtimeclass().unwrap();
+    let response = s
+        .raw_bytes(
+            s.admin(),
+            "POST",
+            RC_BASE,
+            wire,
+            &[("Content-Type", "application/vnd.kubernetes.protobuf")],
+        )
+        .await;
+    let code = response.status().as_u16();
+    let bytes = response.into_body().collect().await.unwrap().to_bytes();
+    let created: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(code, 201, "{created}");
+    assert_eq!(at(&created, &["apiVersion"]), "node.k8s.io/v1");
+    assert_eq!(at(&created, &["kind"]), "RuntimeClass");
+    assert_eq!(at(&created, &["handler"]), "kata-clh");
+    assert_eq!(at(&created, &["metadata", "name"]), "protobuf-class");
 }

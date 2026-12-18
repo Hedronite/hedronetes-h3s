@@ -697,3 +697,94 @@ async fn flannel_status_patches_preserve_conditions_and_enforce_node_boundaries(
     assert_eq!(code, 200);
     assert_eq!(reopened, unchanged);
 }
+
+fn at<'a>(value: &'a Value, path: &[&str]) -> &'a Value {
+    static NULL: Value = Value::Null;
+    path.iter()
+        .fold(value, |current, key| current.get(*key).unwrap_or(&NULL))
+}
+
+fn with_metadata_label(mut value: Value, key: &str, val: &str) -> Value {
+    if let Some(meta) = value.get_mut("metadata").and_then(Value::as_object_mut) {
+        let labels = meta.entry("labels").or_insert_with(|| json!({}));
+        if let Some(map) = labels.as_object_mut() {
+            map.insert(key.into(), json!(val));
+        }
+    }
+    value
+}
+
+/// # Panics
+/// Panics when a node can read less than RuntimeClasses or can mutate them.
+async fn node_runtimeclass_probe(
+    s: &Server,
+    config: rustls::ClientConfig,
+    base: &str,
+    path: &str,
+    new_class: &Value,
+    updated: &Value,
+) {
+    for target in [base.to_string(), path.to_string()] {
+        let (code, got) = s.json(config.clone(), "GET", &target, json!({})).await;
+        assert_eq!(code, 200, "{target}: {got}");
+    }
+    let created = s
+        .json(config.clone(), "POST", base, new_class.clone())
+        .await;
+    assert_eq!(created.0, 403, "{base}: {}", created.1);
+    let saved = s.json(config.clone(), "PUT", path, updated.clone()).await;
+    assert_eq!(saved.0, 403, "{path}: {}", saved.1);
+    let patched = s
+        .patch(
+            config.clone(),
+            path,
+            "application/merge-patch+json",
+            json!({"metadata":{"labels":{"tier":"attempt"}}}),
+        )
+        .await;
+    assert_eq!(patched.0, 403, "{path}: {}", patched.1);
+    let deleted = s.json(config, "DELETE", path, json!({})).await;
+    assert_eq!(deleted.0, 403, "{path}: {}", deleted.1);
+}
+
+#[tokio::test]
+/// # Panics
+/// Panics when RuntimeClass reads are denied or a node write/delete is allowed.
+async fn node_runtimeclass_reads_allowed_but_writes_and_deletes_denied_even_with_broad_rbac() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = Server::start(dir.path()).await;
+    let base = "/apis/node.k8s.io/v1/runtimeclasses";
+    let class = json!({
+        "apiVersion": "node.k8s.io/v1",
+        "kind": "RuntimeClass",
+        "metadata": {"name": "kata-clh"},
+        "handler": "kata-clh"
+    });
+    let (code, created) = s.json(s.admin(), "POST", base, class).await;
+    assert_eq!(code, 201, "{created}");
+    let rv = at(&created, &["metadata", "resourceVersion"])
+        .as_str()
+        .unwrap_or("");
+    let path = format!("{base}/kata-clh");
+    let updated = with_metadata_label(created.clone(), "tier", "microvm");
+    let new_class = json!({
+        "apiVersion": "node.k8s.io/v1",
+        "kind": "RuntimeClass",
+        "metadata": {"name": "node-created"},
+        "handler": "kata-clh"
+    });
+    node_runtimeclass_probe(&s, worker(&s, "a"), base, &path, &new_class, &updated).await;
+    broad_node_role(&s).await;
+    node_runtimeclass_probe(&s, worker(&s, "b"), base, &path, &new_class, &updated).await;
+    let (_, unchanged) = s.json(s.admin(), "GET", &path, json!({})).await;
+    assert_eq!(at(&unchanged, &["handler"]), "kata-clh");
+    assert!(at(&unchanged, &["metadata", "labels"]).is_null());
+    assert_eq!(
+        at(&unchanged, &["metadata", "resourceVersion"]).as_str(),
+        Some(rv)
+    );
+    let (code, _) = s
+        .json(s.admin(), "GET", &format!("{base}/node-created"), json!({}))
+        .await;
+    assert_eq!(code, 404, "node-created should not exist");
+}

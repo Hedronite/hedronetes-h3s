@@ -21,6 +21,7 @@ roots = {
     "Lease": "io.k8s.api.coordination.v1.Lease",
     **{kind: "io.k8s.api.rbac.v1." + kind for kind in
        ["Role", "RoleBinding", "ClusterRole", "ClusterRoleBinding"]},
+    "RuntimeClass": "io.k8s.api.node.v1.RuntimeClass",
 }
 kept = {}
 

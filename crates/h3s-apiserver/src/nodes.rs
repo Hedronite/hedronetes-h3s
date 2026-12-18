@@ -144,42 +144,27 @@ pub fn admit(
             }
             let empty = Value::Null;
             let old = old.unwrap_or(&empty);
-            for field in ["podCIDR", "podCIDRs", "configSource"] {
-                if !equivalent(&value["spec"][field], &old["spec"][field]) {
-                    return Err(deny(
-                        "node network allocation and configSource are administrator-managed",
-                    ));
-                }
+            if !node_spec_fields_allowed(value, old) {
+                return Err(deny(
+                    "node network allocation and configSource are administrator-managed",
+                ));
             }
             if verb != "create" && !equivalent(&value["spec"]["taints"], &old["spec"]["taints"]) {
                 return Err(deny("nodes may not modify their taints"));
             }
-            for field in [
-                "ownerReferences",
-                "finalizers",
-                "deletionTimestamp",
-                "deletionGracePeriodSeconds",
-            ] {
-                if !equivalent(&value["metadata"][field], &old["metadata"][field]) {
-                    return Err(deny(
-                        "nodes may not alter Node ownership or deletion metadata",
-                    ));
-                }
+            if !node_metadata_fields_allowed(value, old) {
+                return Err(deny(
+                    "nodes may not alter Node ownership or deletion metadata",
+                ));
             }
-            let labels: BTreeSet<_> = [value, old]
-                .into_iter()
-                .filter_map(|v| v["metadata"]["labels"].as_object())
-                .flat_map(|m| m.keys())
-                .collect();
-            for label in labels {
-                if value["metadata"]["labels"][label] != old["metadata"]["labels"][label]
-                    && !node_label_allowed(label)
-                {
-                    return Err(deny(
-                        "nodes may not modify administrative Kubernetes labels",
-                    ));
-                }
+            if !node_labels_allowed(value, old) {
+                return Err(deny(
+                    "nodes may not modify administrative Kubernetes labels",
+                ));
             }
+        }
+        ("node.k8s.io", "RuntimeClass") => {
+            return Err(deny("nodes may not modify RuntimeClasses"));
         }
         ("", "Pod") => {
             let Some(old) = old else {
@@ -209,6 +194,33 @@ pub fn admit(
         _ => {}
     }
     Ok(())
+}
+
+fn node_spec_fields_allowed(value: &Value, old: &Value) -> bool {
+    ["podCIDR", "podCIDRs", "configSource"]
+        .iter()
+        .all(|field| equivalent(&value["spec"][field], &old["spec"][field]))
+}
+fn node_metadata_fields_allowed(value: &Value, old: &Value) -> bool {
+    [
+        "ownerReferences",
+        "finalizers",
+        "deletionTimestamp",
+        "deletionGracePeriodSeconds",
+    ]
+    .iter()
+    .all(|field| equivalent(&value["metadata"][field], &old["metadata"][field]))
+}
+fn node_labels_allowed(value: &Value, old: &Value) -> bool {
+    let labels: BTreeSet<_> = [value, old]
+        .into_iter()
+        .filter_map(|v| v["metadata"]["labels"].as_object())
+        .flat_map(|m| m.keys())
+        .collect();
+    labels.into_iter().all(|label| {
+        value["metadata"]["labels"][label] == old["metadata"]["labels"][label]
+            || node_label_allowed(label)
+    })
 }
 
 #[cfg(test)]
@@ -312,5 +324,72 @@ mod tests {
         assert!(admit(&user, &other, "create", &renamed, None).is_err());
         // The node's own object stays writable for the fields a node owns.
         assert!(admit(&user, &nodes, "update", &own, Some(&own)).is_ok());
+    }
+    fn with_section_field(base: &Value, section: &str, field: &str, value: Value) -> Value {
+        let mut changed = base.clone();
+        if let Some(Value::Object(map)) = changed.get_mut(section) {
+            map.insert(field.into(), value);
+        }
+        changed
+    }
+    fn with_label(base: &Value, label: &str, value: &str) -> Value {
+        let mut changed = base.clone();
+        if let Some(Value::Object(map)) = changed
+            .get_mut("metadata")
+            .and_then(|v| v.get_mut("labels"))
+        {
+            map.insert(label.into(), json!(value));
+        }
+        changed
+    }
+    #[test]
+    /// # Panics
+    /// Panics when a node field or label guard decision is wrong.
+    fn node_admit_helpers_cover_fields_and_labels() {
+        let base = json!({
+            "metadata": {"name": "a", "labels": {"custom": "one"}, "finalizers": []},
+            "spec": {"podCIDR": "10.42.0.0/24"}
+        });
+        assert!(node_spec_fields_allowed(&base, &base));
+        assert!(node_metadata_fields_allowed(&base, &base));
+        assert!(node_labels_allowed(&base, &base));
+        for field in ["podCIDR", "podCIDRs", "configSource"] {
+            let changed = with_section_field(&base, "spec", field, json!("changed"));
+            assert!(!node_spec_fields_allowed(&changed, &base), "{field}");
+        }
+        for field in [
+            "ownerReferences",
+            "finalizers",
+            "deletionTimestamp",
+            "deletionGracePeriodSeconds",
+        ] {
+            let changed = with_section_field(&base, "metadata", field, json!("changed"));
+            assert!(!node_metadata_fields_allowed(&changed, &base), "{field}");
+        }
+        let allowed = with_label(&base, "custom", "two");
+        assert!(node_labels_allowed(&allowed, &base));
+        let denied = with_label(&base, "node-restriction.kubernetes.io/trusted", "true");
+        assert!(!node_labels_allowed(&denied, &base));
+        let empty = json!({"metadata": {}, "spec": {}});
+        assert!(node_labels_allowed(&empty, &empty));
+    }
+    #[test]
+    /// # Panics
+    /// Panics when a node identity can create, update, patch or delete RuntimeClass.
+    fn node_admit_denies_runtimeclass_mutations() {
+        let user = node_user("a");
+        let rc = target("RuntimeClass", None, "kata-clh", None);
+        let value = json!({
+            "apiVersion": "node.k8s.io/v1",
+            "kind": "RuntimeClass",
+            "metadata": {"name": "kata-clh"},
+            "handler": "kata-clh"
+        });
+        for verb in ["create", "update", "patch", "delete"] {
+            assert!(
+                admit(&user, &rc, verb, &value, Some(&value)).is_err(),
+                "{verb}"
+            );
+        }
     }
 }

@@ -64,8 +64,8 @@ pub fn v2(accept: Option<&HeaderValue>) -> Response {
     response
 }
 
-fn gvk(kind: &str) -> Value {
-    json!([{"group":"","kind":kind,"version":"v1"}])
+fn gvk(group: &str, version: &str, kind: &str) -> Value {
+    json!([{"group":group,"kind":kind,"version":version}])
 }
 
 fn object_meta() -> Value {
@@ -98,8 +98,50 @@ fn core_object(kind: &str, extra: Value) -> Value {
     json!({
         "description": kind,
         "type": "object",
-        "x-kubernetes-group-version-kind": gvk(kind),
+        "x-kubernetes-group-version-kind": gvk("", "v1", kind),
         "properties": properties
+    })
+}
+
+fn runtime_class_definition() -> Value {
+    json!({
+        "description": "RuntimeClass",
+        "type": "object",
+        "x-kubernetes-group-version-kind": gvk("node.k8s.io", "v1", "RuntimeClass"),
+        "properties": {
+            "apiVersion": {"type": "string"},
+            "kind": {"type": "string"},
+            "metadata": {"$ref": "#/definitions/io.k8s.apimachinery.pkg.apis.meta.v1.ObjectMeta"},
+            "handler": {"type": "string"},
+            "overhead": {
+                "type": "object",
+                "properties": {
+                    "podFixed": {
+                        "type": "object",
+                        "additionalProperties": {"$ref": "#/definitions/io.k8s.apimachinery.pkg.api.resource.Quantity"}
+                    }
+                }
+            },
+            "scheduling": {
+                "type": "object",
+                "properties": {
+                    "nodeSelector": {"type": "object", "additionalProperties": {"type": "string"}},
+                    "tolerations": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "key": {"type": "string"},
+                                "operator": {"type": "string"},
+                                "value": {"type": "string"},
+                                "effect": {"type": "string"},
+                                "tolerationSeconds": {"type": "integer", "format": "int64"}
+                            }
+                        }
+                    }
+                }
+            }
+        }
     })
 }
 
@@ -109,6 +151,7 @@ pub fn document() -> Value {
         "info": {"title": "h3s", "version": "v1.34.0"},
         "paths": {},
         "definitions": {
+            "io.k8s.apimachinery.pkg.api.resource.Quantity": {"type": "string"},
             "io.k8s.apimachinery.pkg.apis.meta.v1.ObjectMeta": object_meta(),
             "io.k8s.api.core.v1.ConfigMap": core_object("ConfigMap", json!({
                 "data": {"type": "object", "additionalProperties": {"type": "string"}},
@@ -122,7 +165,8 @@ pub fn document() -> Value {
             "io.k8s.api.core.v1.Namespace": core_object("Namespace", json!({
                 "spec": {"type": "object"},
                 "status": {"type": "object", "properties": {"phase": {"type": "string"}}}
-            }))
+            })),
+            "io.k8s.api.node.v1.RuntimeClass": runtime_class_definition()
         }
     })
 }
