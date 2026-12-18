@@ -1907,6 +1907,23 @@ mod tests {
     }
 
     #[test]
+    fn config_yaml_rejects_unsupported_command_keys() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(file.path(), "server:\n  bogus-key: value\n").unwrap();
+        let args = vec![
+            std::ffi::OsString::from("h3s"),
+            "server".into(),
+            "--config".into(),
+            file.path().as_os_str().to_owned(),
+        ];
+        let error = configured_args(args).unwrap_err();
+        assert!(
+            error.contains("unsupported server key bogus-key"),
+            "{error}"
+        );
+    }
+
+    #[test]
     fn config_yaml_supplies_default_runtime_handler_and_flags_override_it() {
         let file = tempfile::NamedTempFile::new().unwrap();
         std::fs::write(
