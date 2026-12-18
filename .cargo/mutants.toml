@@ -8,3 +8,4 @@ exclude_re = [
 ]
 examine_re = ["src/"]
 timeout_multiplier = 2.0
+test_tool = "nextest"
