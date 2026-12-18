@@ -6,6 +6,8 @@ use clap::{Args, Parser, Subcommand, ValueEnum};
 use rustls::pki_types::pem::PemObject;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+mod runtime_inspect;
+
 const LONG_VERSION: &str = concat!(
     env!("CARGO_PKG_VERSION"),
     "\nKubernetes 1.34\nyouki 0.7.0-h3s.1\ncontainerd 2.3.5"
@@ -181,6 +183,9 @@ struct ServerArgs {
     /// Use an operator-configured local CRI v1 runtime for assigned Pods.
     #[arg(long)]
     container_runtime_endpoint: Option<String>,
+    /// CRI runtime handler used when a Pod does not select a RuntimeClass.
+    #[arg(long, default_value = h3s_kubelet::runtime_class::DEFAULT_RUNTIME_HANDLER, value_parser = runtime_inspect::parse_handler)]
+    default_runtime_handler: String,
     /// Enable the native Service proxy with this absolute nft helper path.
     #[arg(long)]
     service_proxy_nft: Option<std::path::PathBuf>,
@@ -200,6 +205,32 @@ struct ServerArgs {
     token: Option<h3s_auth::bootstrap::Token>,
     #[arg(long)]
     token_file: Option<std::path::PathBuf>,
+}
+
+impl ServerArgs {
+    fn agent_config(
+        &self,
+        endpoint: String,
+        ca_file: std::path::PathBuf,
+        node: (String, std::net::IpAddr),
+        token: String,
+        cluster_dns: Option<h3s_kubelet::ClusterDns>,
+    ) -> h3s_kubelet::Config {
+        let (node_name, node_ip) = node;
+        h3s_kubelet::Config {
+            server: endpoint,
+            ca_file,
+            node_name,
+            node_ip,
+            data_dir: self.data_dir.clone(),
+            token: Some(token),
+            kubelet_port: self.kubelet_port,
+            runtime_endpoint: self.container_runtime_endpoint.clone(),
+            default_runtime_handler: self.default_runtime_handler.clone(),
+            service_proxy_nft: self.service_proxy_nft.clone(),
+            cluster_dns,
+        }
+    }
 }
 
 /// Native worker enrollment and lifecycle; runtime readiness is explicit.
@@ -226,6 +257,9 @@ struct AgentArgs {
     /// Use an operator-configured local CRI v1 runtime for assigned Pods.
     #[arg(long)]
     container_runtime_endpoint: Option<String>,
+    /// CRI runtime handler used when a Pod does not select a RuntimeClass.
+    #[arg(long, default_value = h3s_kubelet::runtime_class::DEFAULT_RUNTIME_HANDLER, value_parser = runtime_inspect::parse_handler)]
+    default_runtime_handler: String,
     #[arg(long)]
     server: String,
     /// Trusted CA. Omit only with a secure token-file that authenticates a fetched CA.
@@ -267,13 +301,7 @@ async fn runtime_info(args: RuntimeArgs) -> RunResult {
         .await
         .map_err(h3s_cri::Error::from)?
         .into_inner();
-    let conditions: Vec<_> = status.status.ok_or("CRI returned no runtime status")?.conditions.into_iter()
-        .map(|c| serde_json::json!({"type":c.r#type,"status":c.status,"reason":c.reason,"message":c.message})).collect();
-    let v = cri.version();
-    println!(
-        "{}",
-        serde_json::json!({"runtime_name":v.runtime_name,"runtime_version":v.runtime_version,"runtime_api_version":v.runtime_api_version,"conditions":conditions})
-    );
+    println!("{}", runtime_inspect::summary(cri.version(), &status)?);
     Ok(())
 }
 
@@ -330,6 +358,7 @@ fn allowed_config(command: &str, key: &str) -> bool {
             | "node-ip"
             | "kubelet-port"
             | "container-runtime-endpoint"
+            | "default-runtime-handler"
             | "service-proxy-nft"
             | "cluster-dns"
             | "cluster-domain"
@@ -891,7 +920,7 @@ async fn run_server(args: ServerArgs) -> RunResult {
     if args.bind_address.is_ipv6() {
         sans.push("::1".into());
     }
-    sans.extend(args.tls_san);
+    sans.extend(args.tls_san.clone());
     sans.sort();
     sans.dedup();
     let tls_dir = server_dir.join("tls");
@@ -1131,19 +1160,8 @@ async fn run_server(args: ServerArgs) -> RunResult {
     // Enrollment is polled alongside serving: awaiting it before the API is
     // driven would deadlock this process against its own TLS listener. The
     // agent may die and come back; the API does not follow it down.
-    if let Some((node_name, node_ip)) = node {
-        let config = h3s_kubelet::Config {
-            server: endpoint,
-            ca_file,
-            node_name,
-            node_ip,
-            data_dir: args.data_dir,
-            token: Some(token),
-            kubelet_port: args.kubelet_port,
-            runtime_endpoint: args.container_runtime_endpoint,
-            service_proxy_nft: args.service_proxy_nft,
-            cluster_dns,
-        };
+    if let Some(node) = node {
+        let config = args.agent_config(endpoint, ca_file, node, token, cluster_dns);
         children.spawn(supervise("local agent", move || {
             run_native_agent(config.clone())
         }));
@@ -1386,6 +1404,7 @@ async fn run_agent(args: AgentArgs) -> RunResult {
         token,
         kubelet_port: args.kubelet_port,
         runtime_endpoint: args.container_runtime_endpoint,
+        default_runtime_handler: args.default_runtime_handler,
         service_proxy_nft: args.service_proxy_nft,
         cluster_dns,
     })
@@ -1776,5 +1795,265 @@ mod tests {
         let digest = hex_digest(ca);
         assert_eq!(secure_token_ca_hash(&token), Some(digest.as_str()));
         assert!(secure_token_ca_hash("plain-token-without-a-ca-hash").is_none());
+    }
+
+    #[test]
+    fn default_runtime_handler_flag_defaults_and_parses_for_server_and_agent() {
+        let parsed = Multicall::try_parse_from(["h3s", "server"]).unwrap();
+        let default = match parsed {
+            Multicall::H3s(H3sCli {
+                command: Command::Server(args),
+            }) => args.default_runtime_handler,
+            _ => String::new(),
+        };
+        assert_eq!(default, "youki");
+        let parsed =
+            Multicall::try_parse_from(["h3s", "server", "--default-runtime-handler", "kata-clh"])
+                .unwrap();
+        let server_handler = match parsed {
+            Multicall::H3s(H3sCli {
+                command: Command::Server(args),
+            }) => args.default_runtime_handler,
+            _ => String::new(),
+        };
+        assert_eq!(server_handler, "kata-clh");
+        let parsed = Multicall::try_parse_from([
+            "h3s",
+            "agent",
+            "--server",
+            "https://server:6443",
+            "--server-ca-file",
+            "/tmp/ca.crt",
+            "--node-name",
+            "worker",
+            "--node-ip",
+            "192.0.2.2",
+            "--default-runtime-handler",
+            "runc",
+        ])
+        .unwrap();
+        let agent_handler = match parsed {
+            Multicall::H3s(H3sCli {
+                command: Command::Agent(args),
+            }) => args.default_runtime_handler,
+            _ => String::new(),
+        };
+        assert_eq!(agent_handler, "runc");
+    }
+
+    #[test]
+    fn default_runtime_handler_flag_rejects_invalid_labels_for_server_and_agent() {
+        for invalid in ["", "Upper", "kata_clh", "kata.clh", "kata/clh", "-a", "a-"] {
+            let server =
+                Multicall::try_parse_from(["h3s", "server", "--default-runtime-handler", invalid]);
+            assert!(server.is_err(), "server accepted {invalid:?}");
+            let agent = Multicall::try_parse_from([
+                "h3s",
+                "agent",
+                "--server",
+                "https://server:6443",
+                "--server-ca-file",
+                "/tmp/ca.crt",
+                "--node-name",
+                "worker",
+                "--node-ip",
+                "192.0.2.2",
+                "--default-runtime-handler",
+                invalid,
+            ]);
+            assert!(agent.is_err(), "agent accepted {invalid:?}");
+        }
+    }
+
+    #[test]
+    fn server_agent_config_threads_default_runtime_handler_and_node_identity() {
+        let parsed = Multicall::try_parse_from([
+            "h3s",
+            "server",
+            "--default-runtime-handler",
+            "kata-clh",
+            "--node-name",
+            "config-node",
+            "--node-ip",
+            "192.0.2.10",
+            "--bind-address",
+            "192.0.2.10",
+        ])
+        .unwrap();
+        assert!(matches!(
+            parsed,
+            Multicall::H3s(H3sCli {
+                command: Command::Server(_)
+            })
+        ));
+        let Multicall::H3s(H3sCli {
+            command: Command::Server(args),
+        }) = parsed
+        else {
+            return;
+        };
+        let node = ("config-node".to_owned(), "192.0.2.10".parse().unwrap());
+        let config = args.agent_config(
+            "https://server.example:6443/".into(),
+            "/tmp/ca.crt".into(),
+            node,
+            "token".into(),
+            None,
+        );
+        assert_eq!(config.server, "https://server.example:6443/");
+        assert_eq!(config.node_name, "config-node");
+        assert_eq!(config.default_runtime_handler, "kata-clh");
+        assert_eq!(config.token.as_deref(), Some("token"));
+    }
+
+    #[test]
+    fn config_yaml_rejects_unsupported_command_keys() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(file.path(), "server:\n  bogus-key: value\n").unwrap();
+        let args = vec![
+            std::ffi::OsString::from("h3s"),
+            "server".into(),
+            "--config".into(),
+            file.path().as_os_str().to_owned(),
+        ];
+        let error = configured_args(args).unwrap_err();
+        assert!(
+            error.contains("unsupported server key bogus-key"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn config_yaml_supplies_default_runtime_handler_and_flags_override_it() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(
+            file.path(),
+            "server:\n  default-runtime-handler: kata-clh\nagent:\n  default-runtime-handler: runc\n",
+        )
+        .unwrap();
+        let args = vec![
+            std::ffi::OsString::from("h3s"),
+            "server".into(),
+            "--config".into(),
+            file.path().as_os_str().to_owned(),
+        ];
+        let configured = configured_args(args).unwrap();
+        let parsed = Multicall::try_parse_from(configured).unwrap();
+        let from_config = match parsed {
+            Multicall::H3s(H3sCli {
+                command: Command::Server(args),
+            }) => args.default_runtime_handler,
+            _ => String::new(),
+        };
+        assert_eq!(from_config, "kata-clh");
+        let args = vec![
+            std::ffi::OsString::from("h3s"),
+            "server".into(),
+            "--config".into(),
+            file.path().as_os_str().to_owned(),
+            "--default-runtime-handler".into(),
+            "youki".into(),
+        ];
+        let configured = configured_args(args).unwrap();
+        let parsed = Multicall::try_parse_from(configured).unwrap();
+        let from_flag = match parsed {
+            Multicall::H3s(H3sCli {
+                command: Command::Server(args),
+            }) => args.default_runtime_handler,
+            _ => String::new(),
+        };
+        assert_eq!(from_flag, "youki");
+    }
+
+    #[test]
+    fn config_yaml_rejects_invalid_default_runtime_handler() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(
+            file.path(),
+            "server:\n  default-runtime-handler: Bad_Name\n",
+        )
+        .unwrap();
+        let args = vec![
+            std::ffi::OsString::from("h3s"),
+            "server".into(),
+            "--config".into(),
+            file.path().as_os_str().to_owned(),
+        ];
+        let configured = configured_args(args).unwrap();
+        assert!(Multicall::try_parse_from(configured).is_err());
+    }
+
+    struct InfoCri;
+
+    #[tonic::async_trait]
+    impl h3s_cri::v1::runtime_service_server::RuntimeService for InfoCri {
+        async fn version(
+            &self,
+            _request: tonic::Request<h3s_cri::v1::VersionRequest>,
+        ) -> std::result::Result<tonic::Response<h3s_cri::v1::VersionResponse>, tonic::Status>
+        {
+            Ok(tonic::Response::new(h3s_cri::v1::VersionResponse {
+                version: "0.1.0".into(),
+                runtime_name: "fixture-cri".into(),
+                runtime_version: "1.0.0".into(),
+                runtime_api_version: "v1".into(),
+            }))
+        }
+
+        async fn status(
+            &self,
+            _request: tonic::Request<h3s_cri::v1::StatusRequest>,
+        ) -> std::result::Result<tonic::Response<h3s_cri::v1::StatusResponse>, tonic::Status>
+        {
+            Ok(tonic::Response::new(h3s_cri::v1::StatusResponse {
+                status: Some(h3s_cri::v1::RuntimeStatus {
+                    conditions: vec![h3s_cri::v1::RuntimeCondition {
+                        r#type: "RuntimeReady".into(),
+                        status: true,
+                        ..Default::default()
+                    }],
+                }),
+                runtime_handlers: vec![h3s_cri::v1::RuntimeHandler {
+                    name: "kata-clh".into(),
+                    features: None,
+                }],
+                ..Default::default()
+            }))
+        }
+    }
+
+    #[tokio::test]
+    async fn runtime_info_reads_handlers_from_real_unix_fake_cri() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("cri.sock");
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        let task = tokio::spawn(async move {
+            tonic::transport::Server::builder()
+                .add_service(
+                    h3s_cri::v1::runtime_service_server::RuntimeServiceServer::new(InfoCri),
+                )
+                .serve_with_incoming(tokio_stream::wrappers::UnixListenerStream::new(listener))
+                .await
+                .unwrap();
+        });
+        let args = RuntimeArgs {
+            log_format: LogFormat::Text,
+            container_runtime_endpoint: format!("unix://{}", socket.display()),
+        };
+        runtime_info(args).await.unwrap();
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn runtime_info_fails_on_missing_cri_socket() {
+        let dir = tempfile::tempdir().unwrap();
+        let args = RuntimeArgs {
+            log_format: LogFormat::Text,
+            container_runtime_endpoint: format!(
+                "unix://{}",
+                dir.path().join("missing.sock").display()
+            ),
+        };
+        assert!(runtime_info(args).await.is_err());
     }
 }

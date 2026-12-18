@@ -33,6 +33,10 @@ thiserror = "2"
 libc = "0.2"
 tempfile = "3"
 
+[dev-dependencies]
+tonic = { version = "0.14.6", default-features = false, features = ["server", "router"] }
+tokio-stream = { version = "0.1", features = ["net"] }
+
 [lints]
 
 [lints.rust]

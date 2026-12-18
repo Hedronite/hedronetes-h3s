@@ -36,6 +36,8 @@ kube.workspace = true
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["test-util"] }
+tonic = { version = "0.14.6", default-features = false, features = ["server", "router"] }
+tokio-stream = { version = "0.1", features = ["net"] }
 k8s-openapi.workspace = true
 http = "1"
 

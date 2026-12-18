@@ -260,6 +260,8 @@ jobs:
           base="origin/${{ github.base_ref || github.event.repository.default_branch }}"
           cargo tops doctor --max-tier 1 --base "$base"
           cargo tops baseline --check --path "${{ matrix.member }}"
+          # Avoid cargo-mutants -j 2 workers sharing a target dir on cargo-tops 0.7.0.
+          unset CARGO_TARGET_DIR
           cargo tops gate --max-tier 1 --base "$base" --path "${{ matrix.member }}"
 
   tops-gate:
