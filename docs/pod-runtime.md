@@ -44,6 +44,24 @@ HTTP with delay, period, timeout and success/failure thresholds; network probes
 use the runtime-observed Pod IP, never a caller-selected host, credentials,
 redirect destination or ambient proxy.
 
+## RuntimeClass admission
+
+The API now accepts an optional `spec.runtimeClassName` (DNS-1123 subdomain) in
+the `restricted-v1` runtime profile after the `node.k8s.io/v1` `RuntimeClass`
+API from G1 is present. On Pod create, after Pod Security and before the runtime
+profile check, the API looks up the named `RuntimeClass`; a missing class is
+403 Forbidden. A stored class with an invalid handler, invalid scheduling, or
+non-null `overhead` fails closed (422 Invalid). The API merges
+`scheduling.nodeSelector` into the Pod (conflicting Pod values are 403
+Forbidden) and appends deduplicated `scheduling.tolerations`. The merge is
+create-only; Pod updates and Server-Side Apply re-applies do not look up or
+re-mutate the class, so image-only updates still work after a class is deleted.
+The scheduler then places the Pod using the merged scheduling fields.
+
+This slice does not yet dispatch a per-Pod CRI `runtime_handler`; the kubelet
+continues to select its configured handler (`G3`), and Cloud Hypervisor/Kata
+packaging remains `G4` work. `spec.overhead` remains rejected by the profile.
+
 ## Current limits
 
 This is an implementation checkpoint toward the full M1 workload contract.
@@ -54,7 +72,9 @@ means its configured CRI runtime and CNI plugin report ready; it does not certif
 cross-node Service/DNS or the complete Kubernetes behavior.
 
 The initial workload path requires `automountServiceAccountToken: false`,
-`enableServiceLinks: false`, and DNS policy Default or None. Service-account
+`enableServiceLinks: false`, and DNS policy Default or None. Optional
+`runtimeClassName` is validated and removed from the generated profile probe;
+it is not an execution field the overlay ignores. Service-account
 projection, service environment injection, unsupported volume types, init/ephemeral containers,
 private image credentials, liveness/startup probes, host networking/ports,
 custom security profiles and other unimplemented execution fields return a

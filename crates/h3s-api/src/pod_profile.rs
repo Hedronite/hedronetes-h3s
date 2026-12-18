@@ -208,11 +208,9 @@ fn projection(volume: &Value) -> Result<bool> {
     }
     Ok(true)
 }
-/// The spec the generated overlay reads: volumes and mounts it predates are
-/// removed, and an explicit bound-token request becomes the profile default.
-fn extension(spec: &Value) -> Result<Option<Value>> {
-    let claims = claims(spec)?;
-    let automount = spec["automountServiceAccountToken"] == true;
+/// # Errors
+/// Rejects an invalid projected volume name or projection source.
+fn collect_projected(spec: &Value) -> Result<Vec<String>> {
     let mut projected = Vec::new();
     for volume in spec["volumes"].as_array().into_iter().flatten() {
         if projection(volume)? {
@@ -224,32 +222,51 @@ fn extension(spec: &Value) -> Result<Option<Value>> {
             projected.push(name);
         }
     }
-    if claims.is_empty() && projected.is_empty() && !automount {
+    Ok(projected)
+}
+fn retain_named(values: &mut Vec<Value>, stripped: &[String]) {
+    values.retain(|value| {
+        !stripped
+            .iter()
+            .any(|name| value["name"].as_str() == Some(name.as_str()))
+    });
+}
+fn strip_mounts(probe: &mut Value, stripped: &[String]) {
+    for field in ["containers", "initContainers"] {
+        if let Some(containers) = probe[field].as_array_mut() {
+            for container in containers {
+                if let Some(mounts) = container["volumeMounts"].as_array_mut() {
+                    retain_named(mounts, stripped);
+                }
+            }
+        }
+    }
+}
+fn strip_probe(probe: &mut Value, stripped: &[String]) {
+    if stripped.is_empty() {
+        return;
+    }
+    if let Some(volumes) = probe["volumes"].as_array_mut() {
+        retain_named(volumes, stripped);
+    }
+    strip_mounts(probe, stripped);
+}
+/// The spec the generated overlay reads: volumes and mounts it predates are
+/// removed, an explicit bound-token request becomes the profile default, and
+/// a validated runtimeClassName is stripped before the overlay sees it.
+fn extension(spec: &Value) -> Result<Option<Value>> {
+    let claims = claims(spec)?;
+    let automount = spec["automountServiceAccountToken"] == true;
+    let projected = collect_projected(spec)?;
+    let runtime_class = crate::runtime_class::name(spec)?.is_some();
+    if claims.is_empty() && projected.is_empty() && !automount && !runtime_class {
         return Ok(None);
     }
     let stripped: Vec<String> = claims.into_iter().chain(projected).collect();
     let mut probe = spec.clone();
     probe["automountServiceAccountToken"] = json!(false);
-    if !stripped.is_empty() {
-        if let Some(volumes) = probe["volumes"].as_array_mut() {
-            volumes.retain(|v| {
-                !stripped
-                    .iter()
-                    .any(|n| v["name"].as_str() == Some(n.as_str()))
-            });
-        }
-        for field in ["containers", "initContainers"] {
-            for container in probe[field].as_array_mut().into_iter().flatten() {
-                if let Some(mounts) = container["volumeMounts"].as_array_mut() {
-                    mounts.retain(|m| {
-                        !stripped
-                            .iter()
-                            .any(|n| m["name"].as_str() == Some(n.as_str()))
-                    });
-                }
-            }
-        }
-    }
+    crate::runtime_class::strip(&mut probe);
+    strip_probe(&mut probe, &stripped);
     Ok(Some(probe))
 }
 
@@ -629,5 +646,110 @@ mod tests {
         ] {
             assert!(probe(&p).is_err(), "{p}");
         }
+    }
+    #[test]
+    /// # Panics
+    /// Panics when optional runtimeClassName handling differs from the profile contract.
+    fn runtime_class_name_extension_and_profile_checks() {
+        for pointer in ["/runtimeClassName"] {
+            for value in [json!("kata-clh"), json!("a.b-c"), Value::Null, json!(null)] {
+                let mut spec = spec();
+                set(&mut spec, pointer, value.clone());
+                assert!(PodRuntimeProfile.check(&spec).is_ok(), "{value}");
+            }
+        }
+        let mut absent = spec();
+        PodRuntimeProfile.check(&absent).unwrap();
+        set(&mut absent, "/runtimeClassName", json!("kata-clh"));
+        let probe = extension(&absent).unwrap().unwrap();
+        assert!(probe.get("runtimeClassName").is_none());
+        let mut projected = spec();
+        set(&mut projected, "/automountServiceAccountToken", json!(true));
+        set(&mut projected, "/runtimeClassName", json!("kata-clh"));
+        PodRuntimeProfile.check(&projected).unwrap();
+        let probe = extension(&projected).unwrap().unwrap();
+        assert_eq!(
+            probe.get("automountServiceAccountToken"),
+            Some(&json!(false))
+        );
+        assert!(probe.get("runtimeClassName").is_none());
+    }
+
+    #[test]
+    /// # Panics
+    /// Panics when invalid runtimeClassName or overhead is accepted.
+    fn runtime_class_and_overhead_fail_closed() {
+        for invalid in [
+            json!(""),
+            json!(1),
+            json!(["kata-clh"]),
+            json!({"name": "kata-clh"}),
+            json!("Upper"),
+            json!("bad_name"),
+            json!("-leading"),
+            json!("a..b"),
+            json!("a".repeat(254)),
+        ] {
+            let mut spec = spec();
+            set(&mut spec, "/runtimeClassName", invalid.clone());
+            assert!(PodRuntimeProfile.check(&spec).is_err(), "{invalid}");
+        }
+        let mut claim = spec();
+        set(
+            &mut claim,
+            "/volumes",
+            json!([
+                {"name":"config","configMap":{"name":"settings","defaultMode":292,"items":[{"key":"mode","path":"nested/mode","mode":256}]}},
+                {"name":"secret","secret":{"secretName":"credentials"}},
+                {"name":"data","persistentVolumeClaim":{"claimName":"web-data"}}
+            ]),
+        );
+        set(&mut claim, "/runtimeClassName", json!("kata-clh"));
+        PodRuntimeProfile.check(&claim).unwrap();
+        let mut overhead = spec();
+        set(&mut overhead, "/overhead", json!({"cpu":"10m"}));
+        assert!(PodRuntimeProfile.check(&overhead).is_err());
+    }
+    #[test]
+    /// # Panics
+    /// Panics when a valid projected volume or its mount is not validated and stripped.
+    fn projected_volume_and_mount_are_stripped_before_overlay() {
+        let mut spec = spec();
+        set(
+            &mut spec,
+            "/volumes",
+            json!([
+                {"name":"config","configMap":{"name":"settings"}},
+                {"name":"secret","secret":{"secretName":"credentials"}},
+                {"name":"token","projected":{"sources":[
+                    {"serviceAccountToken":{"path":"token","expirationSeconds":3600}},
+                    {"configMap":{"name":"kube-root-ca.crt"}},
+                    {"downwardAPI":{"items":[{"path":"namespace","fieldRef":{"fieldPath":"metadata.namespace"}}]}}
+                ]}}
+            ]),
+        );
+        set(
+            &mut spec,
+            "/containers/0/volumeMounts",
+            json!([
+                {"name":"config","mountPath":"/etc/project/config"},
+                {"name":"secret","mountPath":"/etc/project/secret"},
+                {"name":"token","mountPath":"/var/run/secrets/kubernetes.io/serviceaccount","readOnly":true}
+            ]),
+        );
+        PodRuntimeProfile.check(&spec).unwrap();
+        let probe = extension(&spec).unwrap().unwrap();
+        assert_eq!(
+            probe.get("volumes").and_then(Value::as_array).map(Vec::len),
+            Some(2)
+        );
+        let mounts = probe
+            .get("containers")
+            .and_then(Value::as_array)
+            .and_then(|containers| containers.first())
+            .and_then(|container| container.get("volumeMounts"))
+            .and_then(Value::as_array)
+            .map(Vec::len);
+        assert_eq!(mounts, Some(2));
     }
 }

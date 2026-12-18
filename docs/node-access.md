@@ -22,6 +22,7 @@ container execution or cross-node network readiness.
 | Secret, ConfigMap | Get or exact-name list/watch when referenced by a Pod assigned to this node in the requested namespace |
 | Lease | Get/create/update/patch/delete its own named Lease in `kube-node-lease` |
 | Service, EndpointSlice | Read/list/watch for the node's service-network implementation |
+| RuntimeClass (`node.k8s.io/v1`) | Read/list/watch only; writes and deletes are never granted and are denied by admission even under additive RBAC |
 
 There is no built-in grant to mutate workloads, bind Pods, read unrelated
 Secrets, list all Pods or Nodes, mutate RBAC, delete the node itself, or access `nodes/proxy`. That subresource requires
@@ -60,6 +61,10 @@ Pod status strategy preserves stored spec and metadata before admission.
 Node status preserves stored spec but accepts metadata changes, as required by
 Flannel; node admission applies the restrictions below to those changes too.
 See [strategic patch behavior and verification](strategic-patches.md).
+
+A node identity may not create, update, patch or delete `node.k8s.io/v1`
+RuntimeClass objects even when an additive ClusterRole grants those verbs;
+node write admission returns 403 Forbidden.
 
 Node updates cannot add, change, or remove administrative labels in reserved
 Kubernetes domains. The v1.34 kubelet label exceptions and node/kubelet label

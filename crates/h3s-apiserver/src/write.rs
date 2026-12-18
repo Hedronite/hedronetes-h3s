@@ -10,7 +10,7 @@ use crate::{
     http::Query,
     key, named, node_cidrs, nodes, now, object, patch, pvc,
     resources::{self, Target},
-    serviceaccounts, services, stored, strategy, wire, Api, Failure, Result,
+    runtime_class, serviceaccounts, services, stored, strategy, wire, Api, Failure, Result,
 };
 use axum::{
     body::Body,
@@ -345,8 +345,13 @@ impl Write<'_> {
             match target.resource.kind {
                 "Namespace" => admission::namespace(value)?,
                 "Pod" => {
-                    admission::pod(namespace.expect("namespaced Pod"), value)?;
-                    admission::runtime(value)?;
+                    runtime_class::admit_pod(
+                        self.api,
+                        namespace.expect("namespaced Pod"),
+                        value,
+                        old,
+                    )
+                    .await?;
                 }
                 "Service" => services::assign(&self.api.store, value, old).await?,
                 "PersistentVolumeClaim" if old.is_none() => {
@@ -354,6 +359,7 @@ impl Write<'_> {
                 }
                 _ => {}
             }
+            runtime_class::admit_template(self.api, target, value).await?;
         }
         authz::escalation(self.api, self.user, target, self.verb, value).await?;
         nodes::admit(self.user, target, self.verb, value, old)?;

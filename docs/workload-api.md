@@ -8,11 +8,27 @@ The API can persist and watch the objects needed by M1's controllers and worker.
 |---|---|---|
 | core/v1 | Namespace, ConfigMap, Secret, Pod, Node, Service, ServiceAccount | Namespace/Pod/Node/Service status; Pod binding |
 | apps/v1 | Deployment, ReplicaSet | status |
+| node.k8s.io/v1 | RuntimeClass | none |
 | discovery.k8s.io/v1 | EndpointSlice | none |
 | coordination.k8s.io/v1 | Lease | none |
 | rbac.authorization.k8s.io/v1 | Role, RoleBinding, ClusterRole, ClusterRoleBinding | none |
 
 All listed resources support create/get/list/watch/update, JSON Patch and JSON Merge Patch. Namespace deletion remains unimplemented; other deletes use the existing immediate, revision-checked path and reject pending finalizers. Graceful Pod termination and garbage collection remain runtime/controller work. The protobuf decoder uses the corresponding unchanged Kubernetes 1.34.11 descriptors. Empty string defaults cover the scalar zeros emitted by typed Protobuf clients, with an actual kubectl Deployment request retained as a TLS/API regression fixture; ordinary JSON requests remain supported. URL-encoded names are decoded once per path segment before routing and authorization; encoded separators, NULs, and dot traversal segments are rejected. RBAC names with colons work with stock clients.
+
+`node.k8s.io/v1` is served as a cluster-scoped API: discovery advertises
+`runtimeclasses` (`namespaced: false`), the JSON OpenAPI v2 document includes
+`io.k8s.api.node.v1.RuntimeClass`, and Kubernetes protobuf and strategic merge
+patch metadata cover the node group. RuntimeClass writes validate a non-empty
+lowercase DNS-label `handler` (immutable on update), valid `scheduling` label
+selectors and tolerations, and reject any non-null `overhead` with 422 Invalid.
+Pods with `spec.runtimeClassName` are admitted on create after Pod Security and
+before the runtime profile: a missing class is 403, `scheduling.nodeSelector`
+is merged (conflicting values are 403), and `scheduling.tolerations` are appended
+with duplicates removed. Deployment and ReplicaSet templates are validated for
+the same class, handler/overhead and selector-conflict rules without mutating
+the stored template; their Pods receive the scheduling merge at Pod create.
+Pod `spec.runtimeClassName` and the injected scheduling fields are create-only
+for admission purposes, while ordinary image-only Pod updates remain allowed.
 
 Status supports GET/PUT/PATCH with separate RBAC permissions such as `pods/status`. Ordinary create/update requests cannot set observed status. Status writes preserve the stored spec and metadata, including ownership, while assigning a new resourceVersion. This intentionally constrained metadata behavior still needs comparison with all upstream per-resource status strategies before full conformance. Status payloads remain typed through k8s-openapi; full semantic validation remains incomplete.
 

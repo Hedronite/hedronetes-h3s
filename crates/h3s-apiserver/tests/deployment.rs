@@ -395,3 +395,93 @@ async fn replicaset_claims_releases_and_reports_real_admission_failure() {
     assert_eq!(recovered["status"]["replicas"], 1);
     assert!(recovered["status"]["conditions"].is_null());
 }
+
+fn at<'a>(value: &'a Value, path: &[&str]) -> &'a Value {
+    static NULL: Value = Value::Null;
+    path.iter()
+        .fold(value, |current, key| current.get(*key).unwrap_or(&NULL))
+}
+
+fn controller_template_spec(runtime_class: &str) -> Value {
+    let mut value = spec();
+    if let Some(map) = value.as_object_mut() {
+        map.insert("runtimeClassName".into(), json!(runtime_class));
+    }
+    value
+}
+
+/// # Panics
+/// Panics when the RuntimeClass fixture for controller reconciliation cannot be created.
+async fn controller_runtimeclass(s: &Server) -> Value {
+    let (code, created) = s
+        .json(
+            s.admin(),
+            "POST",
+            "/apis/node.k8s.io/v1/runtimeclasses",
+            json!({
+                "apiVersion": "node.k8s.io/v1",
+                "kind": "RuntimeClass",
+                "metadata": {"name": "kata-clh"},
+                "handler": "kata-clh",
+                "scheduling": {
+                    "nodeSelector": {"runtime": "kata"},
+                    "tolerations": [{"key": "dedicated", "operator": "Equal", "value": "lab", "effect": "NoSchedule"}]
+                }
+            }),
+        )
+        .await;
+    assert_eq!(code, 201, "{created}");
+    created
+}
+
+async fn controller_deployment(s: &Server) -> Value {
+    request(
+        s,
+        "POST",
+        "/apis/apps/v1/namespaces/default/deployments",
+        json!({
+            "apiVersion": "apps/v1",
+            "kind": "Deployment",
+            "metadata": {"name": "web"},
+            "spec": {
+                "replicas": 1,
+                "selector": {"matchLabels": {"app": "web"}},
+                "template": {"metadata": {"labels": {"app": "web"}}, "spec": controller_template_spec("kata-clh")}
+            }
+        }),
+    )
+    .await
+}
+
+#[tokio::test]
+/// # Panics
+/// Panics when controller-created Pods miss RuntimeClass scheduling or templates mutate.
+async fn deployment_runtimeclass_pod_gets_merged_scheduling() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = Server::start(dir.path()).await;
+    controller_runtimeclass(&s).await;
+    let deployment = controller_deployment(&s).await;
+    assert!(at(&deployment, &["spec", "template", "spec", "nodeSelector"]).is_null());
+    assert!(at(&deployment, &["spec", "template", "spec", "tolerations"]).is_null());
+    let dep = client(&s, h3s_controllers::DEPLOYMENT_CONTROLLER_ID).await;
+    let rs = client(&s, h3s_controllers::REPLICASET_CONTROLLER_ID).await;
+    let gc = client(&s, h3s_controllers::WORKLOAD_GC_ID).await;
+    for _ in 0..3 {
+        tick(&s, &dep, &rs, &gc).await;
+    }
+    let pods = objects(&s, "pods").await;
+    assert_eq!(pods.len(), 1);
+    let pod = pods.first().unwrap_or(&Value::Null);
+    assert_eq!(at(pod, &["spec", "runtimeClassName"]), "kata-clh");
+    assert_eq!(at(pod, &["spec", "nodeSelector", "runtime"]), "kata");
+    let tolerations = at(pod, &["spec", "tolerations"]);
+    assert_eq!(tolerations.as_array().map(Vec::len), Some(1));
+    let stored = request(
+        &s,
+        "GET",
+        "/apis/apps/v1/namespaces/default/deployments/web",
+        json!({}),
+    )
+    .await;
+    assert!(at(&stored, &["spec", "template", "spec", "nodeSelector"]).is_null());
+}
