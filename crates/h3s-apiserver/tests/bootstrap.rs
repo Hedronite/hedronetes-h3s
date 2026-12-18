@@ -29,6 +29,7 @@ fn config(s: &Server, root: &Path, token: bool) -> Config {
         server: s.endpoint(),
         kubelet_port: 0,
         runtime_endpoint: None,
+        default_runtime_handler: "youki".into(),
         service_proxy_nft: None,
         cluster_dns: None,
         ca_file: root.join("ca.pem"),

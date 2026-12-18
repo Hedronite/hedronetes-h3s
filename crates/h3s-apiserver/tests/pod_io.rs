@@ -29,6 +29,7 @@ fn config(s: &Server, dir: &Path, runtime: bool) -> Config {
         kubelet_port: 0,
         runtime_endpoint: runtime
             .then(|| format!("unix://{}", dir.join("containerd.sock").display())),
+        default_runtime_handler: "youki".into(),
         service_proxy_nft: None,
         cluster_dns: None,
     }

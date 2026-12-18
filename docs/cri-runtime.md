@@ -23,7 +23,8 @@ sudo h3s runtime-info --container-runtime-endpoint \
   unix:///run/hedronetes/containerd/containerd.sock
 ```
 
-It prints actual runtime/version/condition fields. This does not mark the node
+It prints actual runtime/version/condition fields and `runtime_handlers` (handler
+names and feature flags reported by CRI status). This does not mark the node
 Ready or claim the kubelet can yet reconcile Pods.
 
 ## Pinned NixOS runtime tools

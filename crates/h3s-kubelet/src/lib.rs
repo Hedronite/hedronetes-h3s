@@ -10,6 +10,7 @@ mod inputs;
 mod pod;
 mod probe;
 mod runtime;
+pub mod runtime_class;
 mod service;
 mod volumes;
 use h3s_api::{JoinRequest, JoinResponse};
@@ -29,6 +30,9 @@ pub enum Error {
     Runtime(#[from] h3s_cri::Error),
     #[error("agent configuration: {0}")]
     Configuration(&'static str),
+    /// RuntimeClass resolution or CRI handler validation failed.
+    #[error("agent runtime handler: {0}")]
+    RuntimeHandler(String),
     #[error("agent credential operation failed: {0}")]
     Credentials(#[from] h3s_certs::Error),
     #[error("agent I/O: {0}")]
@@ -49,6 +53,8 @@ pub struct Config {
     pub token: Option<String>,
     pub kubelet_port: u16,
     pub runtime_endpoint: Option<String>,
+    /// CRI runtime handler used when a Pod does not select a RuntimeClass.
+    pub default_runtime_handler: String,
     pub service_proxy_nft: Option<PathBuf>,
     pub cluster_dns: Option<ClusterDns>,
 }
@@ -240,8 +246,13 @@ impl Agent {
             runtime: config
                 .runtime_endpoint
                 .map(|endpoint| {
-                    runtime::Runtime::new(endpoint, dir.join("pods"), config.cluster_dns)
-                        .map(Arc::new)
+                    runtime::Runtime::new(
+                        endpoint,
+                        dir.join("pods"),
+                        config.cluster_dns,
+                        config.default_runtime_handler,
+                    )
+                    .map(Arc::new)
                 })
                 .transpose()?,
             ready: Arc::new(std::sync::atomic::AtomicBool::new(false)),

@@ -17,8 +17,9 @@ checks ownership and removes only its own resources. Pod status writes retain
 API resourceVersion/UID protection; conflicts retry from the next list.
 
 The implementation creates sandbox network/PID/IPC isolation through CRI,
-selects the configured youki handler, creates and starts containers, observes
-CRI state, and reports Pod/container IDs, addresses, restart counts and readiness.
+selects the configured `--default-runtime-handler` (default `youki`) or the
+Pod RuntimeClass handler, creates and starts containers, observes CRI state, and
+reports Pod/container IDs, addresses, restart counts and readiness.
 A changed container specification replaces the container. Always, OnFailure
 and Never govern exited-container restart; crash retries back off from ten to
 300 seconds. An API failure does not remove workloads. Root Pod logs/state live
@@ -58,8 +59,26 @@ create-only; Pod updates and Server-Side Apply re-applies do not look up or
 re-mutate the class, so image-only updates still work after a class is deleted.
 The scheduler then places the Pod using the merged scheduling fields.
 
-This slice does not yet dispatch a per-Pod CRI `runtime_handler`; the kubelet
-continues to select its configured handler (`G3`), and Cloud Hypervisor/Kata
+On the node, the kubelet resolves the Pod's `spec.runtimeClassName` after
+validating assignment and before creating Pod state. A Pod without a class uses
+the agent's `--default-runtime-handler` (a lowercase DNS label, default `youki`);
+a Pod with a class fetches `apis/node.k8s.io/v1/runtimeclasses/{name}` through
+its node-authorized API client, requires HTTP 200, rejects non-null `overhead`,
+and validates the stored `handler` as a lowercase DNS label. Missing classes,
+non-200 responses, invalid handlers and unsupported overhead fail closed; they
+never fall back to the default handler. The agent also checks CRI
+`StatusResponse.runtime_handlers`: when handlers are advertised, the resolved
+name must be present; when a minimal fixture advertises none, only the
+configured default handler is accepted. Failure is reported through the existing
+PodSyncError retry path without calling `RunPodSandbox`.
+
+The resolved handler is sent in `RunPodSandboxRequest.runtime_handler`, replaces
+only ready sandboxes whose `runtime_handler` matches, and enters the container
+fingerprint so handler changes recreate containers. Container sandbox/container
+identity and `ImageSpec` pulling keep their existing default-handler behavior;
+see the CRI v1 proto, where an empty `ImageSpec.runtime_handler` selects the
+runtime default. `h3s runtime-info` reports `StatusResponse.runtime_handlers`
+names and feature flags for operator verification. Cloud Hypervisor/Kata
 packaging remains `G4` work. `spec.overhead` remains rejected by the profile.
 
 ## Current limits
@@ -74,7 +93,7 @@ cross-node Service/DNS or the complete Kubernetes behavior.
 The initial workload path requires `automountServiceAccountToken: false`,
 `enableServiceLinks: false`, and DNS policy Default or None. Optional
 `runtimeClassName` is validated and removed from the generated profile probe;
-it is not an execution field the overlay ignores. Service-account
+the kubelet resolves it separately as the per-Pod CRI handler above. Service-account
 projection, service environment injection, unsupported volume types, init/ephemeral containers,
 private image credentials, liveness/startup probes, host networking/ports,
 custom security profiles and other unimplemented execution fields return a

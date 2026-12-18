@@ -138,6 +138,52 @@ impl Cri {
     }
 }
 
+/// Feature flags reported for a CRI runtime handler.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RuntimeHandlerFeatures {
+    /// Recursive read-only mounts are supported.
+    pub recursive_read_only_mounts: bool,
+    /// Kubernetes user namespaces are supported.
+    pub user_namespaces: bool,
+}
+
+/// One runtime handler advertised by a CRI status response.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RuntimeHandlerInfo {
+    /// Handler name; an empty name denotes the runtime default handler.
+    pub name: String,
+    /// Feature flags reported for the handler, when present.
+    pub features: Option<RuntimeHandlerFeatures>,
+}
+
+/// Extracts runtime handler names and feature flags in status response order.
+#[must_use]
+pub fn runtime_handlers(status: &v1::StatusResponse) -> Vec<RuntimeHandlerInfo> {
+    status
+        .runtime_handlers
+        .iter()
+        .map(|handler| RuntimeHandlerInfo {
+            name: handler.name.clone(),
+            features: handler
+                .features
+                .as_ref()
+                .map(|features| RuntimeHandlerFeatures {
+                    recursive_read_only_mounts: features.recursive_read_only_mounts,
+                    user_namespaces: features.user_namespaces,
+                }),
+        })
+        .collect()
+}
+
+/// Returns whether `handler` appears in CRI status runtime handlers.
+#[must_use]
+pub fn has_runtime_handler(status: &v1::StatusResponse, handler: &str) -> bool {
+    status
+        .runtime_handlers
+        .iter()
+        .any(|entry| entry.name == handler)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -289,5 +335,60 @@ mod tests {
     fn runtime_errors_do_not_echo_untrusted_rpc_details() {
         let error = Error::from(Status::internal("credential-sensitive-fixture"));
         assert!(!format!("{error:?} {error}").contains("credential-sensitive-fixture"));
+    }
+    fn handler_status() -> v1::StatusResponse {
+        v1::StatusResponse {
+            runtime_handlers: vec![
+                v1::RuntimeHandler {
+                    name: "kata-clh".into(),
+                    features: Some(v1::RuntimeHandlerFeatures {
+                        recursive_read_only_mounts: true,
+                        user_namespaces: true,
+                    }),
+                },
+                v1::RuntimeHandler {
+                    name: "youki".into(),
+                    features: None,
+                },
+                v1::RuntimeHandler {
+                    name: String::new(),
+                    features: Some(v1::RuntimeHandlerFeatures {
+                        recursive_read_only_mounts: false,
+                        user_namespaces: false,
+                    }),
+                },
+            ],
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    /// # Panics
+    /// Panics when runtime handler extraction loses names or feature flags.
+    fn runtime_handlers_extract_names_and_optional_features() {
+        let status = handler_status();
+        let handlers = runtime_handlers(&status);
+        assert_eq!(handlers.len(), 3);
+        let first = handlers.first().unwrap();
+        assert_eq!(first.name, "kata-clh");
+        assert_eq!(
+            first.features,
+            Some(RuntimeHandlerFeatures {
+                recursive_read_only_mounts: true,
+                user_namespaces: true,
+            })
+        );
+        assert!(handlers
+            .get(1)
+            .is_some_and(|entry| entry.features.is_none()));
+        assert_eq!(
+            handlers.get(2).and_then(|entry| entry.features.as_ref()),
+            Some(&RuntimeHandlerFeatures {
+                recursive_read_only_mounts: false,
+                user_namespaces: false,
+            })
+        );
+        assert!(has_runtime_handler(&status, "kata-clh"));
+        assert!(!has_runtime_handler(&status, "runc"));
     }
 }

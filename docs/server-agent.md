@@ -29,6 +29,12 @@ server without a CRI endpoint registers **NotReady**, with reason
 endpoint must refer to a separately configured real local CRI runtime. Native
 runtime/Flannel supervision and declarative NixOS activation remain pending.
 
+`--default-runtime-handler` (and the matching `config.yaml` key) sets the CRI
+handler used when a Pod has no `runtimeClassName`, defaulting to `youki`. It
+must be a lowercase DNS label; a Pod RuntimeClass handler is resolved through
+the node-authorized API and must also be advertised by CRI status, otherwise
+the Pod fails closed without creating a sandbox.
+
 For a local agent, `--node-name` defaults to the system hostname converted to
 lowercase and validated as a DNS subdomain. `--node-ip` takes precedence over
 the API bind address. Otherwise a concrete non-loopback bind IP is used; for
