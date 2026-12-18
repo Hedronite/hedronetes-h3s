@@ -26,7 +26,7 @@ One row per `rust-tops.yaml`. The numbers are that file's `gates`.
 | `h3s-certs` | `library-core` | `crates/h3s-certs/rust-tops.yaml` | 95 | 90 | 90 | 6 | 4 |
 | `h3s-controllers` | `library-util` | `crates/h3s-controllers/rust-tops.yaml` | 90 | 85 | 90 | 6 | 4 |
 | `h3s-cri` | `library-util` | `crates/h3s-cri/rust-tops.yaml` | 90 | 85 | 90 | 6 | 4 |
-| `h3s-kubelet` | `ffi-bridge` | `crates/h3s-kubelet/rust-tops.yaml` | 90 | 85 | 90 | 8 | 6 |
+| `h3s-kubelet` | `library-util` | `crates/h3s-kubelet/rust-tops.yaml` | 90 | 85 | 90 | 6 | 4 |
 | `h3s-packaging` | `library-util` | `crates/h3s-packaging/rust-tops.yaml` | 90 | 85 | 90 | 6 | 4 |
 | `h3s-proxy` | `library-util` | `crates/h3s-proxy/rust-tops.yaml` | 90 | 85 | 90 | 6 | 4 |
 | `h3s-scheduler` | `library-util` | `crates/h3s-scheduler/rust-tops.yaml` | 90 | 85 | 90 | 6 | 4 |
