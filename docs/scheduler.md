@@ -46,8 +46,13 @@ unschedulable/gated/unsupported placement and use CAS status updates, preserving
 other conditions and stable transition times. After a successful binding, a fresh
 UID check prevents writing status onto a same-name replacement Pod.
 
+Pods selecting a `node.k8s.io/v1` RuntimeClass are schedulable: RuntimeClass
+admission has already merged the class's `scheduling.nodeSelector` and
+deduplicated `scheduling.tolerations` into the Pod at create, so the scheduler
+uses those ordinary constraints without reading RuntimeClass objects itself.
+
 The scheduler does not yet implement preemption, inter-Pod affinity/anti-affinity,
-topology spread, persistent-volume topology, host-port allocation, runtime classes,
+topology spread, persistent-volume topology, host-port allocation,
 init/sidecar resource accounting, Pod-level resource budgets or extended-resource
 allocation. Those constraints remain pending with an explicit reason. Scheduling
 support does not imply that every admitted Pod field is implemented by the

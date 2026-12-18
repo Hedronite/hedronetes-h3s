@@ -347,3 +347,134 @@ async fn terminating_namespace_rejects_new_content_but_allows_cleanup_and_status
     empty["metadata"]["namespace"] = json!("");
     assert_eq!(create(&s, "default", empty).await.0, 201);
 }
+
+fn pod_with_spec(name: &str, extra: Value) -> Value {
+    let mut pod = pod(name);
+    if let (Some(spec), Value::Object(extra)) =
+        (pod.get_mut("spec").and_then(Value::as_object_mut), extra)
+    {
+        for (key, value) in extra {
+            spec.insert(key, value);
+        }
+    }
+    pod
+}
+
+/// # Panics
+/// Panics when a RuntimeClass test fixture cannot be created.
+async fn create_runtimeclass(s: &Server, name: &str) -> Value {
+    let (code, created) = s
+        .json(
+            s.admin(),
+            "POST",
+            "/apis/node.k8s.io/v1/runtimeclasses",
+            json!({
+                "apiVersion": "node.k8s.io/v1",
+                "kind": "RuntimeClass",
+                "metadata": {"name": name},
+                "handler": "kata-clh"
+            }),
+        )
+        .await;
+    assert_eq!(code, 201, "{created}");
+    created
+}
+
+#[tokio::test]
+/// # Panics
+/// Panics when Pod Security 403 does not run before RuntimeClass and profile checks.
+async fn pod_security_precedes_runtimeclass_and_profile() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = Server::start(dir.path()).await;
+    s.namespace("secure").await;
+    let value = pod_with_spec(
+        "policy-first",
+        json!({
+            "runtimeClassName": "missing",
+            "securityContext": {
+                "runAsNonRoot": false,
+                "runAsUser": 65534,
+                "seccompProfile": {"type": "RuntimeDefault"}
+            }
+        }),
+    );
+    let (code, failure) = create(&s, "secure", value).await;
+    assert_eq!(code, 403, "{failure}");
+    assert!(failure
+        .get("message")
+        .and_then(Value::as_str)
+        .is_some_and(|message| message.contains("PodSecurity restricted:v1.34")));
+    assert_eq!(
+        s.json(
+            s.admin(),
+            "GET",
+            "/api/v1/namespaces/secure/pods/policy-first",
+            json!({})
+        )
+        .await
+        .0,
+        404
+    );
+}
+
+#[tokio::test]
+/// # Panics
+/// Panics when missing RuntimeClass does not precede the runtime profile check.
+async fn runtimeclass_precedes_runtime_profile() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = Server::start(dir.path()).await;
+    s.namespace("secure").await;
+    create_runtimeclass(&s, "kata-clh").await;
+    let missing = pod_with_spec(
+        "missing-class",
+        json!({"runtimeClassName": "missing", "enableServiceLinks": true}),
+    );
+    let (code, failure) = create(&s, "secure", missing).await;
+    assert_eq!(code, 403, "{failure}");
+    assert!(failure
+        .get("message")
+        .and_then(Value::as_str)
+        .is_some_and(|message| message.contains("RuntimeClass \"missing\" not found")));
+    let gap = pod_with_spec(
+        "profile-gap",
+        json!({"runtimeClassName": "kata-clh", "enableServiceLinks": true}),
+    );
+    let (code, failure) = create(&s, "secure", gap).await;
+    assert_eq!(code, 422, "{failure}");
+    assert!(failure
+        .get("message")
+        .and_then(Value::as_str)
+        .is_some_and(|message| message.contains("restricted-v1")));
+}
+
+#[tokio::test]
+/// # Panics
+/// Panics when invalid RuntimeClass names, overhead or null handling differ.
+async fn runtimeclass_rejects_invalid_names_overhead_and_allows_null() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = Server::start(dir.path()).await;
+    s.namespace("secure").await;
+    create_runtimeclass(&s, "kata-clh").await;
+    let overhead = pod_with_spec(
+        "overhead",
+        json!({"runtimeClassName": "kata-clh", "overhead": {"cpu": "100m"}}),
+    );
+    let (code, failure) = create(&s, "secure", overhead).await;
+    assert_eq!(code, 422, "{failure}");
+    for invalid in ["", "Upper", "bad_name"] {
+        let (code, failure) = create(
+            &s,
+            "secure",
+            pod_with_spec("invalid", json!({"runtimeClassName": invalid})),
+        )
+        .await;
+        assert_eq!(code, 422, "{invalid}: {failure}");
+    }
+    let (code, created) = create(
+        &s,
+        "secure",
+        pod_with_spec("null-class", json!({"runtimeClassName": null})),
+    )
+    .await;
+    assert_eq!(code, 201, "{created}");
+}

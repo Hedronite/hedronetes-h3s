@@ -182,3 +182,99 @@ async fn pod_security_miss_is_403_and_precedes_runtime() {
         "{failure}"
     );
 }
+
+fn at<'a>(value: &'a Value, path: &[&str]) -> &'a Value {
+    static NULL: Value = Value::Null;
+    path.iter()
+        .fold(value, |current, key| current.get(*key).unwrap_or(&NULL))
+}
+
+/// # Panics
+/// Panics when a RuntimeClass test fixture cannot be created.
+async fn runtime_class_fixture(s: &Server, name: &str) -> Value {
+    let (code, created) = s
+        .json(
+            s.admin(),
+            "POST",
+            "/apis/node.k8s.io/v1/runtimeclasses",
+            json!({
+                "apiVersion": "node.k8s.io/v1",
+                "kind": "RuntimeClass",
+                "metadata": {"name": name},
+                "handler": "kata-clh"
+            }),
+        )
+        .await;
+    assert_eq!(code, 201, "{created}");
+    created
+}
+
+#[tokio::test]
+/// # Panics
+/// Panics when a supported Pod with runtimeClassName is not admitted correctly.
+async fn runtime_class_extension_admits_without_other_gaps() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = Server::start(dir.path()).await;
+    s.namespace("team-a").await;
+    runtime_class_fixture(&s, "kata-clh").await;
+    let mut pod = supported_pod("rc-only");
+    set(&mut pod, "/spec/runtimeClassName", json!("kata-clh"));
+    let (code, created) = create(&s, "team-a", pod).await;
+    assert_eq!(code, 201, "{created}");
+    assert_eq!(at(&created, &["spec", "runtimeClassName"]), "kata-clh");
+    let mut combined = supported_pod("rc-token");
+    set(&mut combined, "/spec/runtimeClassName", json!("kata-clh"));
+    set(
+        &mut combined,
+        "/spec/automountServiceAccountToken",
+        json!(true),
+    );
+    let (code, created) = create(&s, "team-a", combined).await;
+    assert_eq!(code, 201, "{created}");
+    assert_eq!(
+        at(&created, &["spec", "automountServiceAccountToken"]),
+        true
+    );
+    assert_eq!(at(&created, &["spec", "runtimeClassName"]), "kata-clh");
+}
+
+#[tokio::test]
+/// # Panics
+/// Panics when a missing or invalid runtimeClassName is not rejected as specified.
+async fn runtime_class_extension_missing_and_invalid_fail_closed() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = Server::start(dir.path()).await;
+    s.namespace("team-a").await;
+    let mut missing = supported_pod("rc-missing");
+    set(&mut missing, "/spec/runtimeClassName", json!("missing"));
+    let (code, failure) = create(&s, "team-a", missing).await;
+    assert_eq!(code, 403, "{failure}");
+    assert!(
+        at(&failure, &["message"])
+            .as_str()
+            .is_some_and(|message| message.contains("RuntimeClass \"missing\" not found")),
+        "{failure}"
+    );
+    absent(&s, "team-a", "rc-missing").await;
+    for (i, invalid) in ["", "Upper", "bad_name", "a..b"].into_iter().enumerate() {
+        let mut pod = supported_pod(&format!("rc-invalid-{i}"));
+        set(&mut pod, "/spec/runtimeClassName", json!(invalid));
+        let (code, failure) = create(&s, "team-a", pod).await;
+        assert_eq!(code, 422, "{invalid}: {failure}");
+        assert!(
+            at(&failure, &["message"])
+                .as_str()
+                .is_some_and(|message| message.contains("runtimeClassName")),
+            "{invalid}: {failure}"
+        );
+    }
+    runtime_class_fixture(&s, "kata-clh").await;
+    let mut pod = supported_pod("rc-overhead");
+    set(&mut pod, "/spec/runtimeClassName", json!("kata-clh"));
+    set(&mut pod, "/spec/overhead", json!({"cpu": "100m"}));
+    let (code, failure) = create(&s, "team-a", pod).await;
+    assert_eq!(code, 422, "{failure}");
+    assert!(at(&failure, &["message"])
+        .as_str()
+        .is_some_and(|message| message.contains("restricted-v1")));
+}

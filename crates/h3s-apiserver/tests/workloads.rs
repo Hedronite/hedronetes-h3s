@@ -1162,3 +1162,315 @@ async fn runtimeclass_protobuf_request_decodes_through_node_group() {
     assert_eq!(at(&created, &["handler"]), "kata-clh");
     assert_eq!(at(&created, &["metadata", "name"]), "protobuf-class");
 }
+
+fn pod_for_class(name: &str, class: &str, extra: Value) -> Value {
+    let mut spec = json!({
+        "runtimeClassName": class,
+        "securityContext": {"runAsNonRoot": true, "runAsUser": 65534, "seccompProfile": {"type": "RuntimeDefault"}},
+        "containers": [{
+            "name": "web",
+            "image": "example.invalid/web:v1",
+            "securityContext": {"allowPrivilegeEscalation": false, "capabilities": {"drop": ["ALL"]}}
+        }]
+    });
+    if let (Some(spec), Value::Object(extra)) = (spec.as_object_mut(), extra) {
+        for (key, value) in extra {
+            spec.insert(key, value);
+        }
+    }
+    json!({"apiVersion":"v1","kind":"Pod","metadata":{"name":name},"spec":spec})
+}
+
+/// # Panics
+/// Panics when a RuntimeClass fixture cannot be created.
+async fn class_with_scheduling(s: &Server, name: &str, scheduling: Value) -> Value {
+    let mut class = runtime_class(name, "kata-clh");
+    if let Some(map) = class.as_object_mut() {
+        map.insert("scheduling".into(), scheduling);
+    }
+    let (code, created) = rc_create(s, class).await;
+    assert_eq!(code, 201, "{created}");
+    created
+}
+
+fn dedicated_toleration() -> Value {
+    json!({"key": "dedicated", "operator": "Equal", "value": "lab", "effect": "NoSchedule"})
+}
+
+#[tokio::test]
+/// # Panics
+/// Panics when Pod RuntimeClass admission does not merge nodeSelector and deduped tolerations.
+async fn pod_runtimeclass_merges_scheduling() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = Server::start(dir.path()).await;
+    s.namespace("team-a").await;
+    class_with_scheduling(
+        &s,
+        "kata-clh",
+        json!({
+            "nodeSelector": {"runtime": "kata", "pool": "lab"},
+            "tolerations": [dedicated_toleration()]
+        }),
+    )
+    .await;
+    let pod = pod_for_class(
+        "merged",
+        "kata-clh",
+        json!({
+            "nodeSelector": {"pool": "lab", "zone": "a"},
+            "tolerations": [dedicated_toleration(), {"key": "existing", "operator": "Exists"}]
+        }),
+    );
+    let (code, created) = s
+        .json(s.admin(), "POST", "/api/v1/namespaces/team-a/pods", pod)
+        .await;
+    assert_eq!(code, 201, "{created}");
+    assert_eq!(
+        at(&created, &["spec", "nodeSelector"]),
+        &json!({"runtime": "kata", "pool": "lab", "zone": "a"})
+    );
+    let tolerations = at(&created, &["spec", "tolerations"]);
+    assert_eq!(tolerations.as_array().map(Vec::len), Some(2));
+    assert!(tolerations
+        .as_array()
+        .is_some_and(|list| list.contains(&dedicated_toleration())));
+}
+
+#[tokio::test]
+/// # Panics
+/// Panics when missing or invalid RuntimeClass values are not refused.
+async fn pod_runtimeclass_rejects_missing_and_invalid() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = Server::start(dir.path()).await;
+    s.namespace("team-a").await;
+    class_with_scheduling(&s, "kata-clh", json!({})).await;
+    let path = "/api/v1/namespaces/team-a/pods";
+    let (code, missing) = s
+        .json(
+            s.admin(),
+            "POST",
+            path,
+            pod_for_class("missing", "missing", json!({})),
+        )
+        .await;
+    assert_eq!(code, 403, "{missing}");
+    assert!(at(&missing, &["message"])
+        .as_str()
+        .is_some_and(|message| message.contains("RuntimeClass \"missing\" not found")));
+    for invalid in ["", "Upper", "bad_name"] {
+        let (code, failure) = s
+            .json(
+                s.admin(),
+                "POST",
+                path,
+                pod_for_class("invalid", invalid, json!({})),
+            )
+            .await;
+        assert_eq!(code, 422, "{invalid}: {failure}");
+    }
+}
+
+#[tokio::test]
+/// # Panics
+/// Panics when a conflicting pod nodeSelector is admitted or reports the wrong error.
+async fn pod_runtimeclass_rejects_selector_conflict() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = Server::start(dir.path()).await;
+    s.namespace("team-a").await;
+    class_with_scheduling(
+        &s,
+        "kata-clh",
+        json!({"nodeSelector": {"runtime": "kata", "pool": "lab"}}),
+    )
+    .await;
+    let path = "/api/v1/namespaces/team-a/pods";
+    let (code, conflict) = s
+        .json(
+            s.admin(),
+            "POST",
+            path,
+            pod_for_class(
+                "conflict",
+                "kata-clh",
+                json!({"nodeSelector": {"pool": "other"}}),
+            ),
+        )
+        .await;
+    assert_eq!(code, 403, "{conflict}");
+    assert_eq!(
+        at(&conflict, &["message"]),
+        "conflict: runtimeClass.scheduling.nodeSelector[pool] = lab; pod.spec.nodeSelector[pool] = other"
+    );
+}
+
+#[tokio::test]
+/// # Panics
+/// Panics when Pod SSA create/reapply with RuntimeClass is not idempotent.
+async fn pod_runtimeclass_ssa_create_and_reapply_is_idempotent() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = Server::start(dir.path()).await;
+    s.namespace("team-a").await;
+    class_with_scheduling(
+        &s,
+        "kata-clh",
+        json!({"nodeSelector": {"runtime": "kata"}, "tolerations": [dedicated_toleration()]}),
+    )
+    .await;
+    let path = "/api/v1/namespaces/team-a/pods/ssa?fieldManager=pod-test";
+    let apply = "application/apply-patch+json";
+    let pod = pod_for_class("ssa", "kata-clh", json!({}));
+    let (code, created) = s.patch(s.admin(), path, apply, pod.clone()).await;
+    assert_eq!(code, 201, "{created}");
+    assert_eq!(at(&created, &["spec", "nodeSelector", "runtime"]), "kata");
+    assert_eq!(
+        at(&created, &["spec", "tolerations"])
+            .as_array()
+            .map(Vec::len),
+        Some(1)
+    );
+    let (code, applied) = s.patch(s.admin(), path, apply, pod).await;
+    assert_eq!(code, 200, "{applied}");
+    assert_eq!(at(&applied, &["spec", "runtimeClassName"]), "kata-clh");
+    assert_eq!(at(&applied, &["spec", "nodeSelector", "runtime"]), "kata");
+    assert_eq!(
+        at(&applied, &["spec", "tolerations"])
+            .as_array()
+            .map(Vec::len),
+        Some(1)
+    );
+}
+
+#[tokio::test]
+/// # Panics
+/// Panics when an image-only Pod update is blocked after its RuntimeClass is deleted.
+async fn pod_image_update_after_runtimeclass_deleted_succeeds() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = Server::start(dir.path()).await;
+    s.namespace("team-a").await;
+    class_with_scheduling(&s, "kata-clh", json!({"nodeSelector": {"runtime": "kata"}})).await;
+    let pod_path = "/api/v1/namespaces/team-a/pods";
+    let (code, created) = s
+        .json(
+            s.admin(),
+            "POST",
+            pod_path,
+            pod_for_class("web", "kata-clh", json!({})),
+        )
+        .await;
+    assert_eq!(code, 201, "{created}");
+    let (code, _) = s
+        .json(
+            s.admin(),
+            "DELETE",
+            &format!("{RC_BASE}/kata-clh"),
+            json!({}),
+        )
+        .await;
+    assert_eq!(code, 200);
+    let path = format!("{pod_path}/web");
+    let (code, updated) = s
+        .patch(
+            s.admin(),
+            &path,
+            "application/json-patch+json",
+            json!([{"op":"replace","path":"/spec/containers/0/image","value":"example.invalid/web:v2"}]),
+        )
+        .await;
+    assert_eq!(code, 200, "{updated}");
+    assert_eq!(
+        at(&updated, &["spec", "containers"])
+            .as_array()
+            .and_then(|list| list.first())
+            .map(|c| at(c, &["image"])),
+        Some(&json!("example.invalid/web:v2"))
+    );
+}
+
+fn workload_template(kind: &str, name: &str, template_spec: &Value) -> Value {
+    json!({
+        "apiVersion": "apps/v1",
+        "kind": if kind == "deployments" { "Deployment" } else { "ReplicaSet" },
+        "metadata": {"name": name},
+        "spec": {
+            "selector": {"matchLabels": {"app": "web"}},
+            "template": {"metadata": {"labels": {"app": "web"}}, "spec": template_spec}
+        }
+    })
+}
+
+fn template_spec(runtime_class: &str, node_selector: &Value) -> Value {
+    json!({
+        "runtimeClassName": runtime_class,
+        "nodeSelector": node_selector,
+        "securityContext": {"runAsNonRoot": true, "runAsUser": 65534, "seccompProfile": {"type": "RuntimeDefault"}},
+        "containers": [{
+            "name": "web",
+            "image": "example.invalid/web:v1",
+            "securityContext": {"allowPrivilegeEscalation": false, "capabilities": {"drop": ["ALL"]}}
+        }]
+    })
+}
+
+fn with_template_name(mut value: Value, name: &str) -> Value {
+    if let Some(meta) = value.get_mut("metadata").and_then(Value::as_object_mut) {
+        meta.insert("name".into(), json!(name));
+    }
+    value
+}
+
+#[tokio::test]
+/// # Panics
+/// Panics when a valid workload RuntimeClass template is rejected or mutated.
+async fn workload_templates_persist_runtimeclass_unmutated() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = Server::start(dir.path()).await;
+    s.namespace("team-a").await;
+    class_with_scheduling(
+        &s,
+        "kata-clh",
+        json!({"nodeSelector": {"runtime": "kata", "pool": "lab"}, "tolerations": [dedicated_toleration()]}),
+    )
+    .await;
+    for kind in ["deployments", "replicasets"] {
+        let value = workload_template(
+            kind,
+            "web",
+            &template_spec("kata-clh", &json!({"zone": "a"})),
+        );
+        let path = format!("/apis/apps/v1/namespaces/team-a/{kind}");
+        let (code, created) = s.json(s.admin(), "POST", &path, value).await;
+        assert_eq!(code, 201, "{kind}: {created}");
+        let spec = at(&created, &["spec", "template", "spec"]);
+        assert_eq!(at(spec, &["nodeSelector"]), &json!({"zone": "a"}));
+        assert!(at(spec, &["tolerations"]).is_null());
+        assert_eq!(at(spec, &["runtimeClassName"]), "kata-clh");
+    }
+}
+
+#[tokio::test]
+/// # Panics
+/// Panics when workload RuntimeClass templates allow missing classes or selector conflicts.
+async fn workload_templates_reject_missing_and_conflicting_runtimeclass() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = Server::start(dir.path()).await;
+    s.namespace("team-a").await;
+    class_with_scheduling(
+        &s,
+        "kata-clh",
+        json!({"nodeSelector": {"runtime": "kata", "pool": "lab"}}),
+    )
+    .await;
+    for kind in ["deployments", "replicasets"] {
+        let path = format!("/apis/apps/v1/namespaces/team-a/{kind}");
+        for (label, class, selector, expected) in [
+            ("missing", "missing", json!({}), 403),
+            ("conflict", "kata-clh", json!({"pool": "other"}), 403),
+        ] {
+            let value = workload_template(kind, label, &template_spec(class, &selector));
+            let (code, failure) = s
+                .json(s.admin(), "POST", &path, with_template_name(value, label))
+                .await;
+            assert_eq!(code, expected, "{kind} {label}: {failure}");
+        }
+    }
+}

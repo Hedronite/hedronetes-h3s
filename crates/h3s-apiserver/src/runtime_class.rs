@@ -1,8 +1,12 @@
 //! `node.k8s.io/v1` RuntimeClass validation. The handler is a lowercase DNS
 //! label and immutable; this slice refuses overhead and validates scheduling
 //! constraints before the object is persisted.
-use super::{resources::valid_label_name, Failure, Result};
-use serde_json::Value;
+use super::{
+    admission, key, object,
+    resources::{valid_label_name, Target},
+    Api, Failure, Result,
+};
+use serde_json::{json, Value};
 use std::collections::BTreeSet;
 
 fn invalid(message: &str) -> Failure {
@@ -208,6 +212,190 @@ fn valid_label_key(key: &str) -> bool {
     }
 }
 
+fn forbidden(message: impl Into<String>) -> Failure {
+    Failure::new(403, "Forbidden", message)
+}
+
+/// # Errors
+/// Rejects a non-string, empty or invalid DNS subdomain runtimeClassName.
+fn class_name(spec: &Value) -> Result<Option<&str>> {
+    h3s_api::runtime_class::name(spec)
+        .map_err(|error| invalid(&format!("invalid spec.runtimeClassName: {error}")))
+}
+
+/// # Errors
+/// Rejects an invalid stored RuntimeClass handler, overhead or scheduling block.
+fn validate_stored(class: &Value) -> Result<()> {
+    prepare(class, Some(class))
+}
+
+/// # Errors
+/// Rejects a missing RuntimeClass with 403 Forbidden or unreadable stored data.
+async fn fetch_class(api: &Api, name: &str) -> Result<Value> {
+    let path = key(format!("/registry/runtimeclasses/{name}"))?;
+    let stored = api
+        .store
+        .get(&path)
+        .await?
+        .ok_or_else(|| forbidden(format!("RuntimeClass \"{name}\" not found")))?;
+    object(stored)
+}
+
+/// # Errors
+/// Rejects a Pod scheduling field whose stored shape is not an object.
+fn ensure_object<'a>(
+    spec: &'a mut Value,
+    field: &str,
+    message: &'static str,
+) -> Result<&'a mut serde_json::Map<String, Value>> {
+    if spec.get(field).is_none_or(Value::is_null) {
+        if let Some(map) = spec.as_object_mut() {
+            map.insert(field.into(), json!({}));
+        }
+    }
+    spec.get_mut(field)
+        .and_then(Value::as_object_mut)
+        .ok_or_else(|| invalid(message))
+}
+
+/// # Errors
+/// Rejects a Pod scheduling field whose stored shape is not an array.
+fn ensure_array<'a>(
+    spec: &'a mut Value,
+    field: &str,
+    message: &'static str,
+) -> Result<&'a mut Vec<Value>> {
+    if spec.get(field).is_none_or(Value::is_null) {
+        if let Some(map) = spec.as_object_mut() {
+            map.insert(field.into(), json!([]));
+        }
+    }
+    spec.get_mut(field)
+        .and_then(Value::as_array_mut)
+        .ok_or_else(|| invalid(message))
+}
+
+fn node_selector_conflict(key: &str, runtime: &Value, pod: &Value) -> Failure {
+    forbidden(format!(
+        "conflict: runtimeClass.scheduling.nodeSelector[{key}] = {}; pod.spec.nodeSelector[{key}] = {}",
+        runtime.as_str().unwrap_or(""),
+        pod.as_str().unwrap_or("")
+    ))
+}
+
+/// # Errors
+/// Rejects a conflicting selector value for the same key.
+fn merge_selector_entry(
+    selector: &mut serde_json::Map<String, Value>,
+    key: &str,
+    runtime_value: &Value,
+) -> Result<()> {
+    match selector.get(key) {
+        Some(pod_value) if pod_value != runtime_value => {
+            Err(node_selector_conflict(key, runtime_value, pod_value))
+        }
+        Some(_) => Ok(()),
+        None => {
+            selector.insert(key.to_owned(), runtime_value.clone());
+            Ok(())
+        }
+    }
+}
+
+/// # Errors
+/// Rejects a conflicting pod.spec.nodeSelector key or malformed selector shape.
+fn merge_node_selector(
+    spec: &mut Value,
+    runtime_selector: &serde_json::Map<String, Value>,
+) -> Result<()> {
+    if runtime_selector.is_empty() {
+        return Ok(());
+    }
+    let selector = ensure_object(
+        spec,
+        "nodeSelector",
+        "Pod spec.nodeSelector must be an object",
+    )?;
+    for (key, runtime_value) in runtime_selector {
+        merge_selector_entry(selector, key, runtime_value)?;
+    }
+    Ok(())
+}
+
+/// # Errors
+/// Rejects a malformed pod.spec.tolerations shape.
+fn merge_tolerations(spec: &mut Value, runtime: &[Value]) -> Result<()> {
+    if runtime.is_empty() {
+        return Ok(());
+    }
+    let tolerations = ensure_array(spec, "tolerations", "Pod spec.tolerations must be an array")?;
+    for toleration in runtime {
+        let exists = tolerations.iter().any(|existing| existing == toleration);
+        if !exists {
+            tolerations.push(toleration.clone());
+        }
+    }
+    Ok(())
+}
+
+/// # Errors
+/// Rejects conflicting pod.spec.nodeSelector keys and malformed scheduling fields.
+fn merge_scheduling(spec: &mut Value, class: &Value) -> Result<()> {
+    let scheduling = &class["scheduling"];
+    if scheduling.is_null() {
+        return Ok(());
+    }
+    if let Some(selector) = scheduling["nodeSelector"].as_object() {
+        merge_node_selector(spec, selector)?;
+    }
+    if let Some(tolerations) = scheduling["tolerations"].as_array() {
+        merge_tolerations(spec, tolerations)?;
+    }
+    Ok(())
+}
+
+/// # Errors
+/// Rejects missing or invalid RuntimeClass references and scheduling conflicts.
+async fn admit_create(api: &Api, value: &mut Value) -> Result<()> {
+    let Some(name) = class_name(&value["spec"])? else {
+        return Ok(());
+    };
+    let class = fetch_class(api, name).await?;
+    validate_stored(&class)?;
+    merge_scheduling(&mut value["spec"], &class)
+}
+
+/// # Errors
+/// Runs Pod Security, create-only RuntimeClass scheduling admission, then the runtime profile.
+pub(crate) async fn admit_pod(
+    api: &Api,
+    namespace: &Value,
+    value: &mut Value,
+    old: Option<&Value>,
+) -> Result<()> {
+    admission::pod(namespace, value)?;
+    if old.is_none() {
+        admit_create(api, value).await?;
+    }
+    admission::runtime(value)
+}
+
+/// # Errors
+/// Rejects invalid RuntimeClass references and scheduling conflicts without mutating the template.
+pub(crate) async fn admit_template(api: &Api, target: &Target, value: &Value) -> Result<()> {
+    if !matches!(target.resource.kind, "Deployment" | "ReplicaSet") {
+        return Ok(());
+    }
+    let spec = value.pointer("/spec/template/spec").unwrap_or(&Value::Null);
+    let Some(name) = class_name(spec)? else {
+        return Ok(());
+    };
+    let class = fetch_class(api, name).await?;
+    validate_stored(&class)?;
+    let mut probe = spec.clone();
+    merge_scheduling(&mut probe, &class)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -396,5 +584,96 @@ mod tests {
         assert!(!valid_label_key(&format!("{}/k", "a".repeat(64))));
         assert!(!valid_label_key("a/b c"));
         assert!(!label_segment("a".repeat(64).as_str()));
+    }
+    #[test]
+    /// # Panics
+    /// Panics when class_name or validate_stored acceptance/rejection is wrong.
+    fn class_name_and_stored_validation_fail_closed() {
+        assert!(class_name(&json!({})).unwrap().is_none());
+        assert!(class_name(&json!({"runtimeClassName": null}))
+            .unwrap()
+            .is_none());
+        assert_eq!(
+            class_name(&json!({"runtimeClassName": "kata-clh"})).unwrap(),
+            Some("kata-clh")
+        );
+        for bad in [
+            json!(""),
+            json!(1),
+            json!("Upper"),
+            json!("bad_name"),
+            json!("-x"),
+        ] {
+            let failure = class_name(&json!({"runtimeClassName": bad})).unwrap_err();
+            assert_eq!((failure.code, failure.reason), (422, "Invalid"));
+        }
+        assert!(validate_stored(&json!({"handler": "kata-clh"})).is_ok());
+        for bad in [
+            json!({"handler": ""}),
+            json!({"handler": "Upper"}),
+            json!({"handler": "kata-clh", "overhead": {}}),
+            json!({"handler": "kata-clh", "scheduling": []}),
+        ] {
+            assert!(validate_stored(&bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    /// # Panics
+    /// Panics when nodeSelector merge, conflicts or shape checks are wrong.
+    fn merge_node_selector_unions_and_rejects_conflicts() {
+        let mut pod = json!({"nodeSelector": {"zone": "a", "keep": "yes"}});
+        let class = json!({"scheduling": {"nodeSelector": {"zone": "a", "runtime": "kata"}}});
+        merge_scheduling(&mut pod, &class).unwrap();
+        assert_eq!(
+            pod.get("nodeSelector"),
+            Some(&json!({"zone": "a", "keep": "yes", "runtime": "kata"}))
+        );
+        let mut empty = json!({});
+        merge_scheduling(&mut empty, &class).unwrap();
+        assert_eq!(
+            empty.get("nodeSelector"),
+            Some(&json!({"zone": "a", "runtime": "kata"}))
+        );
+        let mut conflict = json!({"nodeSelector": {"zone": "b"}});
+        let failure = merge_scheduling(&mut conflict, &class).unwrap_err();
+        assert_eq!((failure.code, failure.reason), (403, "Forbidden"));
+        assert_eq!(
+            failure.message,
+            "conflict: runtimeClass.scheduling.nodeSelector[zone] = a; pod.spec.nodeSelector[zone] = b"
+        );
+        let mut no_selector = json!({});
+        merge_scheduling(&mut no_selector, &json!({"scheduling": {}})).unwrap();
+        assert!(no_selector.get("nodeSelector").is_none());
+        let mut malformed = json!({"nodeSelector": "bad"});
+        assert_eq!(
+            merge_scheduling(&mut malformed, &class).unwrap_err().code,
+            422
+        );
+    }
+
+    #[test]
+    /// # Panics
+    /// Panics when tolerations merge/dedupe or shape checks are wrong.
+    fn merge_tolerations_appends_deduped_and_preserves_existing() {
+        let existing = json!({"key":"existing","operator":"Exists"});
+        let added =
+            json!({"key":"dedicated","operator":"Equal","value":"lab","effect":"NoSchedule"});
+        let class = json!({"scheduling": {"tolerations": [existing, added, existing]}});
+        let mut pod = json!({"tolerations": [existing]});
+        merge_scheduling(&mut pod, &class).unwrap();
+        assert_eq!(pod.get("tolerations"), Some(&json!([existing, added])));
+        let mut fresh = json!({});
+        merge_scheduling(&mut fresh, &class).unwrap();
+        assert_eq!(fresh.get("tolerations"), Some(&json!([existing, added])));
+        let mut empty = json!({"tolerations": [added]});
+        merge_scheduling(&mut empty, &json!({"scheduling": {"tolerations": [added]}})).unwrap();
+        assert_eq!(empty.get("tolerations"), Some(&json!([added])));
+        let mut malformed = json!({"tolerations": "bad"});
+        let class = json!({"scheduling": {"tolerations": [{"key":"x","operator":"Exists"}]}});
+        assert_eq!(
+            merge_scheduling(&mut malformed, &class).unwrap_err().code,
+            422
+        );
     }
 }
