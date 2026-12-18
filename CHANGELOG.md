@@ -3,6 +3,37 @@
 All notable changes to h3s are recorded here. The version is the git tag,
 the Cargo workspace version, and `h3s --version`.
 
+## 0.12.0 — 2026-12-17
+
+Compatible additions on 0.x. Not HA. Not conformance. Not `v1.0.0`.
+
+### Added
+
+- GC maintenance: `h3s server` compacts SQLite/Postgres MVCC history at startup
+  and every 60 seconds, and `Storage::maintain` removes expired lease rows
+  without changing the 50 ms watch poll.
+- Rust-TOPS 0.7.0 adoption: per-crate gates and `h3s-kubelet` reconciled to the
+  `library-util` class (CRAP agent 6, human 4).
+- `node.k8s.io/v1` `RuntimeClass` API with admission, immutable lowercase DNS
+  label handlers, fail-closed overhead, NodeAuthorizer read/list/watch-only
+  access, scheduler placement, and Pod/Deployment/ReplicaSet templates.
+- Kubelet dynamic CRI `runtime_handler` resolution from Pod RuntimeClass,
+  fail-closed missing/invalid/unreported handlers, `--default-runtime-handler`
+  / `default-runtime-handler` config, and `h3s runtime-info` reporting CRI
+  `runtime_handlers` names and feature flags.
+- Cloud Hypervisor microVM Pods: Kata Containers `4.4.0` `runtime-rs` and
+  `virtiofsd` static-subset packaging with SHA-256 verified `amd64`/`arm64`
+  archives, `examples/runtimeclass-cloud-hypervisor.yaml`,
+  `examples/microvm-pod.yaml`, `docs/microvm-runtime.md`, and live KVM
+  end-to-end proof on a nested-KVM `arm64` guest (upstream `clh-runtime-rs`
+  declares `amd64`; Firecracker, `libkrun`, and macOS `h3s agent` are not
+  shipped).
+
+### Not in this release
+
+No Firecracker, no `libkrun`, no macOS `h3s agent`, no HA leader election, no
+Kubernetes conformance, and no crates.io upload.
+
 ## 0.11.1 — 2026-10-02
 
 Compatible additions on 0.x. Not HA. Not conformance. Not `v1.0.0`.

@@ -1,0 +1,45 @@
+# Restricted-v1 Pod that selects the Cloud Hypervisor RuntimeClass.
+# Create ConfigMap g4-cfg and Secret g4-sec in the target namespace before applying.
+apiVersion: v1
+kind: Pod
+metadata:
+  name: microvm-pod
+  labels:
+    app: microvm-pod
+spec:
+  runtimeClassName: cloud-hypervisor
+  automountServiceAccountToken: true
+  enableServiceLinks: false
+  dnsPolicy: Default
+  containers:
+    - name: microvm
+      image: docker.io/library/busybox:1.36
+      command:
+        - /bin/sh
+        - -c
+      args:
+        - 'echo microvm-pod-started; exec sleep 3600'
+      volumeMounts:
+        - name: g4-cfg
+          mountPath: /etc/g4/cfg
+          readOnly: true
+        - name: g4-sec
+          mountPath: /etc/g4/sec
+          readOnly: true
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65534
+        allowPrivilegeEscalation: false
+        readOnlyRootFilesystem: true
+        capabilities:
+          drop:
+            - ALL
+        seccompProfile:
+          type: RuntimeDefault
+  volumes:
+    - name: g4-cfg
+      configMap:
+        name: g4-cfg
+    - name: g4-sec
+      secret:
+        secretName: g4-sec

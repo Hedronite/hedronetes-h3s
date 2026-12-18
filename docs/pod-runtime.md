@@ -79,7 +79,8 @@ identity and `ImageSpec` pulling keep their existing default-handler behavior;
 see the CRI v1 proto, where an empty `ImageSpec.runtime_handler` selects the
 runtime default. `h3s runtime-info` reports `StatusResponse.runtime_handlers`
 names and feature flags for operator verification. Cloud Hypervisor/Kata
-packaging remains `G4` work. `spec.overhead` remains rejected by the profile.
+packaging, configuration and the live KVM proof are documented in
+[microvm-runtime](microvm-runtime.md). `spec.overhead` remains rejected by the profile.
 
 ## Current limits
 

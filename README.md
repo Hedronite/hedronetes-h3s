@@ -1,6 +1,6 @@
 # Hedronetes (h3s)
 
-> **Status:** In production use as daily-driver / dogfood agentic node beside K8s/k3s (v0.11.1). Hardening: further stress testing before broad production recommend; durable HA + conformance targeted for v1.0.0 (the two-server Postgres store on this line is not HA). Not a toy reference.
+> **Status:** In production use as daily-driver / dogfood agentic node beside K8s/k3s (v0.12.0). Hardening: further stress testing before broad production recommend; durable HA + conformance targeted for v1.0.0 (the two-server Postgres store on this line is not HA). Not a toy reference.
 
 
 <p align="center">
@@ -9,7 +9,7 @@
 
 <p align="center">
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-Apache--2.0-C9A227?style=flat&colorA=111111" alt="Apache-2.0" /></a>
-  <a href="https://github.com/Hedronite/hedronetes-h3s/releases/tag/v0.11.1"><img src="https://img.shields.io/badge/Release-v0.11.1-C9A227?style=flat&colorA=111111" alt="Release v0.11.1" /></a>
+  <a href="https://github.com/Hedronite/hedronetes-h3s/releases/tag/v0.12.0"><img src="https://img.shields.io/badge/Release-v0.12.0-C9A227?style=flat&colorA=111111" alt="Release v0.12.0" /></a>
   <a href="https://github.com/VirtualMachinist/hedronetes-h3s/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/VirtualMachinist/hedronetes-h3s/ci.yml?style=flat&label=CI&colorA=111111&color=C9A227" alt="CI" /></a>
   <a href="https://www.rust-lang.org"><img src="https://img.shields.io/badge/Rust-0042DB?style=flat&colorA=111111&logo=rust&logoColor=C9A227" alt="Rust" /></a>
 </p>
@@ -24,7 +24,7 @@ Teams on EKS, GKE, AKS, or any stock kube API keep their control plane. They joi
 
 > Kubernetes-compatible. Rust-native. Built to sit **beside** your existing control plane — including k3s — not to replace it.
 
-Status: **0.11.1** · Apache-2.0 · API target Kubernetes **v1.34** · Linux amd64 / arm64
+Status: **0.12.0** · Apache-2.0 · API target Kubernetes **v1.34** · Linux amd64 / arm64
 
 ## What this is
 
@@ -79,7 +79,7 @@ CI proves the Rust workspace compiles, lints, and unit/integration-tests that ru
 
 - Full product specification: [`SPEC.md`](./SPEC.md).
 - Security: how to report vulnerabilities — [`SECURITY.md`](./SECURITY.md).
-- Design and checkpoint notes under [`docs/`](./docs): [`addons`](./docs/addons.md) · [`server-agent`](./docs/server-agent.md) · [`workload-api`](./docs/workload-api.md) · [`workload-controllers`](./docs/workload-controllers.md) · [`scheduler`](./docs/scheduler.md) · [`pod-runtime`](./docs/pod-runtime.md) · [`admission`](./docs/admission.md) · [`serviceaccounts`](./docs/serviceaccounts.md) · [`service-networking`](./docs/service-networking.md) · [`service-endpoints`](./docs/service-endpoints.md) · [`node-access`](./docs/node-access.md) · [`node-cidr-allocation`](./docs/node-cidr-allocation.md) · [`strategic-patches`](./docs/strategic-patches.md) · [`configuration-volumes`](./docs/configuration-volumes.md) · [`security-foundation`](./docs/security-foundation.md) · [`supervisor-tunnel`](./docs/supervisor-tunnel.md) · [`worker-bootstrap`](./docs/worker-bootstrap.md) · [`cri-runtime`](./docs/cri-runtime.md) · [`flannel-cni`](./docs/flannel-cni.md) · [`flannel-packaging`](./docs/flannel-packaging.md) · [`api-foundation`](./docs/api-foundation.md). Documents titled “checkpoint” are historical build-phase records; see [`SPEC.md`](./SPEC.md) §16 for the current roadmap.
+- Design and checkpoint notes under [`docs/`](./docs): [`addons`](./docs/addons.md) · [`server-agent`](./docs/server-agent.md) · [`workload-api`](./docs/workload-api.md) · [`workload-controllers`](./docs/workload-controllers.md) · [`scheduler`](./docs/scheduler.md) · [`pod-runtime`](./docs/pod-runtime.md) · [`microvm-runtime`](./docs/microvm-runtime.md) · [`admission`](./docs/admission.md) · [`serviceaccounts`](./docs/serviceaccounts.md) · [`service-networking`](./docs/service-networking.md) · [`service-endpoints`](./docs/service-endpoints.md) · [`node-access`](./docs/node-access.md) · [`node-cidr-allocation`](./docs/node-cidr-allocation.md) · [`strategic-patches`](./docs/strategic-patches.md) · [`configuration-volumes`](./docs/configuration-volumes.md) · [`security-foundation`](./docs/security-foundation.md) · [`supervisor-tunnel`](./docs/supervisor-tunnel.md) · [`worker-bootstrap`](./docs/worker-bootstrap.md) · [`cri-runtime`](./docs/cri-runtime.md) · [`flannel-cni`](./docs/flannel-cni.md) · [`flannel-packaging`](./docs/flannel-packaging.md) · [`api-foundation`](./docs/api-foundation.md). Documents titled “checkpoint” are historical build-phase records; see [`SPEC.md`](./SPEC.md) §16 for the current roadmap.
 
 ## Implemented API
 
@@ -98,6 +98,7 @@ Stock `kubectl` and Helm work against these kinds only (Kubernetes **v1.34** wir
 | apps | v1 | ReplicaSet | namespaced |
 | discovery.k8s.io | v1 | EndpointSlice | namespaced |
 | coordination.k8s.io | v1 | Lease | namespaced |
+| node.k8s.io | v1 | RuntimeClass | cluster |
 | rbac.authorization.k8s.io | v1 | Role | namespaced |
 | rbac.authorization.k8s.io | v1 | RoleBinding | namespaced |
 | rbac.authorization.k8s.io | v1 | ClusterRole | cluster |
@@ -128,7 +129,17 @@ kubectl apply -f examples/supported-pod.yaml
 | ClusterIP | yes | IPv4 TCP/UDP nftables proxy |
 | Headless (`clusterIP: None`) | yes | no virtual IP (in development) |
 | ExternalName | yes | no dataplane rules |
-| NodePort / LoadBalancer | LoadBalancer shipped on `20abf97662a0c191ec1ba7ede78820ed9d9c6e02`; NodePort not shipped (in development) | LoadBalancer via ServiceLB; NodePort — |
+| NodePort / LoadBalancer | yes | NodePort via nftables DNAT (shipped in v0.10.0 via `KP-21`); LoadBalancer via ServiceLB |
+
+### MicroVM Pods (Cloud Hypervisor)
+
+Shipped in `0.12.0`: a `restricted-v1` Pod can select
+`runtimeClassName: cloud-hypervisor` and run inside a Cloud Hypervisor microVM
+through Kata Containers `4.4.0` `runtime-rs` (`kata-clh`) and `virtiofsd`.
+
+- Published objects: [`examples/runtimeclass-cloud-hypervisor.yaml`](./examples/runtimeclass-cloud-hypervisor.yaml) and [`examples/microvm-pod.yaml`](./examples/microvm-pod.yaml).
+- Operator guide and static-subset installer: [`docs/microvm-runtime.md`](./docs/microvm-runtime.md) and [`integration/microvm/configure-cloud-hypervisor.sh`](./integration/microvm/configure-cloud-hypervisor.sh).
+- `0.12.0` status: Linux `amd64`/`arm64` packaging with live `arm64` nested-KVM proof; not HA, not Kubernetes conformance, not `v1.0.0`. Firecracker, `libkrun`, and macOS `h3s agent` are not shipped.
 
 ## Add-ons
 
@@ -182,7 +193,7 @@ Shipped in tag `v0.11.1` on `e7e3d467b478a875bb7df818ef67bb38ed1d5c7a` (graded `
 
 ## Store maintenance
 
-Shipped on `e64c14c4fa9b00035a6f65fcf2ef974ed354464c` (graded `e64c14c`, merged in PR #71 on `ffca6f4782732c960095a443ebf3b60090d16391`; `Storage::maintain` from `b700925`, merged in PR #70). Cargo stays `0.11.1`. No tag. This is not the HA milestone.
+Shipped on `e64c14c4fa9b00035a6f65fcf2ef974ed354464c` (graded `e64c14c`, merged in PR #71 on `ffca6f4782732c960095a443ebf3b60090d16391`; `Storage::maintain` from `b700925`, merged in PR #70). Cargo stayed `0.11.1` at that slice. No tag. This is not the HA milestone.
 
 - **Startup compact.** After the store opens and before `Api::new`, `h3s server` awaits `store.maintain(1024)`. `maintain` reads the head. When `current - 1024` is above the compacted floor, it calls the existing `compact` with that revision; otherwise the floor stays. It never compacts to the head. A store error from this call fails server start. A throwaway SQLite server seeded to a head of at least 1026 answers `/readyz` with `ok` and returns HTTP 410 for `resourceVersion=1`.
 - **60 second task.** After that call, a spawned task calls `maintain(1024)` every 60 seconds. An error there is logged and does not stop the API.
@@ -198,7 +209,7 @@ Shipped on `e64c14c4fa9b00035a6f65fcf2ef974ed354464c` (graded `e64c14c`, merged 
 
 ## Status
 
-**v0.9.0** is the first release that actually runs a cluster. **v0.9.1** is the structure substrate (split API dispatch, one PodRuntimeProfile, restarting supervisor). **v0.10.0** is the k3s-shaped single-server release: default Pods, bound ServiceAccount tokens, ClusterIP and NodePort, local-path PVC, and an API that survives controller death. One SQLite server. Not HA. **v0.11.0** adds Server-Side Apply, opt-in Geode secrets encryption, and default-on Traefik and ServiceLB. Store posture: one `h3s server` uses SQLite (shipped default); more than one `h3s server` shares one Postgres primary with `--store=postgres` plus `--datastore-endpoint` (shipped on `512f220de42ed989f937ad7625a7de732247797b`; `PostgresStore` on `tokio-postgres` shipped on `174367d34e643b78a3e5a654b02e460de5ada3bf`; two servers, no HA — no leader election, no automatic failover, no read replica); `--secrets-encryption` on that store seals Secret payloads with Geode; etcd, MySQL, and Xline stay not implemented; `h3s agent` has no datastore. Jev, HedronDB, and pgvector are companion products, not h3s store features. **v0.11.1** is the tag for that Postgres store and for `h3s token rotate`, `h3s backup`, and `h3s restore`. Further stress testing is still needed before recommending it for production despite internal use. **Durable high availability with Kubernetes conformance ships with v1.0.0.**
+**v0.9.0** is the first release that actually runs a cluster. **v0.9.1** is the structure substrate (split API dispatch, one PodRuntimeProfile, restarting supervisor). **v0.10.0** is the k3s-shaped single-server release: default Pods, bound ServiceAccount tokens, ClusterIP and NodePort, local-path PVC, and an API that survives controller death. One SQLite server. Not HA. **v0.11.0** adds Server-Side Apply, opt-in Geode secrets encryption, and default-on Traefik and ServiceLB. Store posture: one `h3s server` uses SQLite (shipped default); more than one `h3s server` shares one Postgres primary with `--store=postgres` plus `--datastore-endpoint` (shipped on `512f220de42ed989f937ad7625a7de732247797b`; `PostgresStore` on `tokio-postgres` shipped on `174367d34e643b78a3e5a654b02e460de5ada3bf`; two servers, no HA — no leader election, no automatic failover, no read replica); `--secrets-encryption` on that store seals Secret payloads with Geode; etcd, MySQL, and Xline stay not implemented; `h3s agent` has no datastore. Jev, HedronDB, and pgvector are companion products, not h3s store features. **v0.11.1** is the tag for that Postgres store and for `h3s token rotate`, `h3s backup`, and `h3s restore`. **v0.12.0** adds SQLite/Postgres GC maintenance, Rust-TOPS 0.7.0 adoption, the `node.k8s.io/v1` `RuntimeClass` API with admission, NodeAuthorizer read-only access and scheduler placement, dynamic kubelet CRI runtime handlers (`--default-runtime-handler`, `h3s runtime-info`), and Cloud Hypervisor microVM Pod packaging proven live on a nested-KVM `arm64` guest. Firecracker, `libkrun`, and macOS `h3s agent` are not shipped. Further stress testing is still needed before recommending it for production despite internal use. **Durable high availability with Kubernetes conformance ships with v1.0.0.**
 
 A multi-node h3s cluster — native `server` + separate `agent` — runs workloads with stock `kubectl` and Helm. Proven on Colima VMs running NixOS, Debian, and Fedora.
 

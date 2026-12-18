@@ -891,6 +891,7 @@ second versioning axis.
 | **v0.10.0** (shipped, tag) | **k3s-shaped single-server** — one SQLite server, N agents, default Pods, bound tokens, ClusterIP and NodePort, local-path PVC | the remainder of “v0.2 — k3s-shaped” that holds without HA |
 | **v0.11.0** (shipped, tag) | Server-Side Apply, opt-in Geode secrets encryption, default-on Traefik and ServiceLB | the three behaviors restored after the contract strike; not the HA milestone |
 | **v0.11.1** (shipped, tag) | Postgres one-primary store, plus `h3s token rotate`, `h3s backup`, and `h3s restore` | the store half of “v0.3 — HA and hardening”, and the durability commands; the HA half stays reserved |
+| **v0.12.0** (shipped, tag) | GC maintenance + Rust-TOPS 0.7.0 + `RuntimeClass` + Cloud Hypervisor microVMs | the microVM and runtime-handler slice before the HA/conformance milestone |
 | **v1.0.0** (reserved) | **M2** — HA milestone: Raft/leader election, automatic failover, security MUSTs, official conformance (not the Postgres store itself; etcd/MySQL/Xline not implemented) | the rest of “v0.3 — HA and hardening” merged with the old “v1.0” conformance list |
 
 ### v0.9.0 — M1 subset (shipped)
@@ -980,6 +981,26 @@ Shipped on `e64c14c4fa9b00035a6f65fcf2ef974ed354464c`, merged in PR #71 on
 - `maintain` deletes expired `registry_leases` rows on SQLite and Postgres.
 - Watch stays a 50ms poll of the MVCC log on both stores.
 - Cargo stays `0.11.1`. No tag. Not HA. No watch cache. No leader election.
+
+### v0.12.0 — GC maintenance, RuntimeClass, and Cloud Hypervisor microVMs (shipped)
+
+- Server store maintenance compacts MVCC history at startup and every 60
+  seconds and deletes expired lease rows on SQLite and Postgres. No watch cache
+  and no leader election.
+- Rust-TOPS 0.7.0 adoption with per-crate gates and the stable `h3s-kubelet`
+  `library-util` class (`MV-P9`).
+- `node.k8s.io/v1` `RuntimeClass` API, validation, Pod/Workload admission,
+  NodeAuthorizer read-only access, and scheduling merge through ordinary Pod
+  `nodeSelector`/`tolerations`.
+- Kubelet dynamic CRI `runtime_handler` resolution from `runtimeClassName`,
+  create-only fail-closed admission, `--default-runtime-handler`, and
+  `h3s runtime-info` reporting `runtime_handlers`.
+- Cloud Hypervisor microVM packaging for Kata Containers `4.4.0` `runtime-rs`
+  with `virtiofsd` static subset, published RuntimeClass/Pod examples, and live
+  KVM end-to-end proof (nested `arm64` configuration validated; upstream marks
+  `clh-runtime-rs` supported on `amd64`).
+- Not in this release: Firecracker, `libkrun`, macOS `h3s agent`, HA leader
+  election, Kubernetes conformance, crates.io upload, and reserved `v1.0.0`.
 
 ### v1.0.0 — M2 (reserved; contains the old “v0.3” and “v1.0” scopes)
 
