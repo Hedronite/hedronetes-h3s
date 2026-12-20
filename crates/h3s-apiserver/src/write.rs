@@ -381,7 +381,7 @@ impl Write<'_> {
         let obj = stored(k.clone(), &value)?;
         let result = match expected {
             Some(rv) => self.api.store.update(obj, rv).await?,
-            None => self.api.store.create(obj).await?,
+            None => self.create_with_rollback(obj, &value).await?,
         };
         if self.target.resource.kind == "Namespace" && expected.is_some() {
             let current = object(result.clone())?;
@@ -397,25 +397,33 @@ impl Write<'_> {
         };
         Ok((code, Json(object(result)?)).into_response())
     }
+    /// Create a new object and roll back a failed Service allocation reservation.
+    ///
+    /// # Errors
+    /// Returns the storage create failure; the reservation release is best effort.
+    async fn create_with_rollback(&self, obj: StoredObject, value: &Value) -> Result<StoredObject> {
+        match self.api.store.create(obj).await {
+            Ok(created) => Ok(created),
+            Err(error) => {
+                if self.target.resource.kind == "Service" {
+                    let uid = value
+                        .get("metadata")
+                        .and_then(|metadata| metadata.get("uid"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    let _rollback = services::release(&self.api.store, "Service", uid).await;
+                }
+                Err(error.into())
+            }
+        }
+    }
     async fn delete(&self, options: Value) -> Result<Response> {
         let k = named(self.target)?;
         let current = fetch(self.api, &k, "object not found").await?;
         let obj = object(current.clone())?;
+        let uid = object_uid(&obj);
         nodes::admit(self.user, self.target, self.verb, &obj, Some(&obj))?;
-        for (field, actual) in [
-            ("uid", obj["metadata"]["uid"].as_str().unwrap_or("")),
-            (
-                "resourceVersion",
-                obj["metadata"]["resourceVersion"].as_str().unwrap_or(""),
-            ),
-        ] {
-            if options["preconditions"][field]
-                .as_str()
-                .is_some_and(|v| v != actual)
-            {
-                return Err(Failure::new(409, "Conflict", "delete precondition failed"));
-            }
-        }
+        check_delete_preconditions(&options, &obj)?;
         if obj["metadata"]["finalizers"]
             .as_array()
             .is_some_and(|v| !v.is_empty())
@@ -429,16 +437,71 @@ impl Write<'_> {
         if self.target.resource.kind == "Namespace" {
             return delete_namespace(self.api, k, current, obj).await;
         }
-        if options["propagationPolicy"]
-            .as_str()
-            .is_some_and(|p| p != "Background")
-            || options["orphanDependents"] == true
-        {
-            return Err(Failure::new(422,"Invalid","only background deletion is implemented; foreground and orphan propagation are unsupported"));
-        }
+        check_delete_policy(&options)?;
         self.api.store.delete(&k, current.revision).await?;
+        services::release(&self.api.store, self.target.resource.kind, &uid).await?;
         Ok(success(200))
     }
+}
+
+/// Validate optional delete preconditions against the stored metadata.
+///
+/// # Errors
+/// Returns a conflict failure when a uid or resourceVersion precondition differs.
+fn check_delete_preconditions(options: &Value, obj: &Value) -> Result<()> {
+    let preconditions = options.get("preconditions");
+    for (field, actual) in [
+        (
+            "uid",
+            obj.pointer("/metadata/uid")
+                .and_then(Value::as_str)
+                .unwrap_or(""),
+        ),
+        (
+            "resourceVersion",
+            obj.pointer("/metadata/resourceVersion")
+                .and_then(Value::as_str)
+                .unwrap_or(""),
+        ),
+    ] {
+        if preconditions
+            .and_then(|value| value.get(field))
+            .and_then(Value::as_str)
+            .is_some_and(|value| value != actual)
+        {
+            return Err(Failure::new(409, "Conflict", "delete precondition failed"));
+        }
+    }
+    Ok(())
+}
+
+/// Reject delete propagation modes outside background deletion.
+///
+/// # Errors
+/// Returns an invalid failure for non-background propagation or orphan dependents.
+fn check_delete_policy(options: &Value) -> Result<()> {
+    let foreground = options
+        .get("propagationPolicy")
+        .and_then(Value::as_str)
+        .is_some_and(|policy| policy != "Background");
+    let orphan = options.get("orphanDependents").and_then(Value::as_bool) == Some(true);
+    if foreground || orphan {
+        return Err(Failure::new(
+            422,
+            "Invalid",
+            "only background deletion is implemented; foreground and orphan propagation are unsupported",
+        ));
+    }
+    Ok(())
+}
+
+/// Read the object UID without an indexing panic on malformed stored JSON.
+fn object_uid(obj: &Value) -> String {
+    obj.get("metadata")
+        .and_then(|metadata| metadata.get("uid"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_owned()
 }
 
 fn deletion_requested(obj: &Value) -> bool {
@@ -567,4 +630,51 @@ async fn bind(api: &Api, target: &Target, value: Value) -> Result<Response> {
         .into();
     api.store.update(stored(k, &pod)?, revision).await?;
     Ok(success(201))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// # Panics
+    ///
+    /// Panics when UID extraction from metadata fails.
+    #[test]
+    fn object_uid_reads_metadata_uid() {
+        assert_eq!(object_uid(&json!({"metadata":{"uid":"abc"}})), "abc");
+        assert_eq!(object_uid(&json!({})), "");
+    }
+
+    /// # Panics
+    ///
+    /// Panics when delete preconditions accept a mismatch or reject a match.
+    #[test]
+    fn delete_preconditions_check_uid_and_resource_version() {
+        let obj = json!({"metadata":{"uid":"u","resourceVersion":"7"}});
+        assert!(check_delete_preconditions(&json!({}), &obj).is_ok());
+        let matching = json!({"preconditions":{"uid":"u","resourceVersion":"7"}});
+        assert!(check_delete_preconditions(&matching, &obj).is_ok());
+        let wrong_uid = json!({"preconditions":{"uid":"other"}});
+        let error = check_delete_preconditions(&wrong_uid, &obj).unwrap_err();
+        assert_eq!(error.code, 409);
+        let wrong_revision = json!({"preconditions":{"resourceVersion":"6"}});
+        let error = check_delete_preconditions(&wrong_revision, &obj).unwrap_err();
+        assert_eq!(error.code, 409);
+    }
+
+    /// # Panics
+    ///
+    /// Panics when delete propagation policy validation diverges from contract.
+    #[test]
+    fn delete_policy_allows_background_and_rejects_other_modes() {
+        assert!(check_delete_policy(&json!({})).is_ok());
+        assert!(check_delete_policy(&json!({"propagationPolicy":"Background"})).is_ok());
+        let foreground = json!({"propagationPolicy":"Foreground"});
+        assert_eq!(check_delete_policy(&foreground).unwrap_err().code, 422);
+        let orphan_policy = json!({"propagationPolicy":"Orphan"});
+        assert_eq!(check_delete_policy(&orphan_policy).unwrap_err().code, 422);
+        let orphan_flag = json!({"orphanDependents": true});
+        assert_eq!(check_delete_policy(&orphan_flag).unwrap_err().code, 422);
+        assert!(check_delete_policy(&json!({"orphanDependents": false})).is_ok());
+    }
 }

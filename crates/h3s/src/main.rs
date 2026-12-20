@@ -150,8 +150,12 @@ struct ServerArgs {
     /// Plain HTTP supervisor endpoint; zero asks the kernel for a free port.
     #[arg(long)]
     observability_port: Option<u16>,
-    #[arg(long)]
+    /// Extra serving certificate names; repeat or separate with commas.
+    #[arg(long, value_delimiter = ',')]
     tls_san: Vec<String>,
+    /// Shared cluster PKI directory; defaults to <data-dir>/server/tls.
+    #[arg(long)]
+    pki_dir: Option<std::path::PathBuf>,
     #[arg(long, default_value = "/etc/hedronetes/h3s.yaml")]
     write_kubeconfig: std::path::PathBuf,
     /// Private IPv4 Pod network, disjoint from the Service range.
@@ -208,6 +212,12 @@ struct ServerArgs {
 }
 
 impl ServerArgs {
+    fn pki_directory(&self, server_dir: &std::path::Path) -> std::path::PathBuf {
+        self.pki_dir
+            .clone()
+            .unwrap_or_else(|| server_dir.join("tls"))
+    }
+
     fn agent_config(
         &self,
         endpoint: String,
@@ -375,6 +385,7 @@ fn allowed_config(command: &str, key: &str) -> bool {
                     | "https-listen-port"
                     | "observability-port"
                     | "tls-san"
+                    | "pki-dir"
                     | "write-kubeconfig"
                     | "cluster-cidr"
                     | "node-cidr-mask-size"
@@ -923,7 +934,7 @@ async fn run_server(args: ServerArgs) -> RunResult {
     sans.extend(args.tls_san.clone());
     sans.sort();
     sans.dedup();
-    let tls_dir = server_dir.join("tls");
+    let tls_dir = args.pki_directory(&server_dir);
     h3s_certs::ClusterPki::renew_serving_certificate_if_expiring(&tls_dir, &sans)?;
     let pki = std::sync::Arc::new(h3s_certs::ClusterPki::open_or_create(&tls_dir, &sans)?);
     let token = read_token(
@@ -933,13 +944,8 @@ async fn run_server(args: ServerArgs) -> RunResult {
     )?
     .expect("server token generated");
     let ca_file = server_dir.join("ca.crt");
-    if ca_file.try_exists()? {
-        if h3s_certs::private::read(&ca_file, 1024 * 1024)? != pki.ca_pem().as_bytes() {
-            return Err("existing CA export differs from cluster PKI".into());
-        }
-    } else {
-        h3s_certs::private::write(&ca_file, pki.ca_pem().as_bytes(), false)?;
-    }
+    ensure_ca_export(&ca_file, pki.ca_pem())?;
+    ensure_ca_export(&tls_dir.join("ca.crt"), pki.ca_pem())?;
     let db_dir = server_dir.join("db");
     let _registry_lock = if args.store == h3s_storage::SqliteStore::DEFAULT_BACKEND {
         let mut builder = std::fs::DirBuilder::new();
@@ -1237,6 +1243,50 @@ fn write_kubeconfig(path: &std::path::Path, contents: &str) -> RunResult {
     temp.persist_noclobber(path)?;
     std::fs::File::open(parent)?.sync_all()?;
     Ok(())
+}
+/// Compare an existing CA export with the cluster CA bytes.
+///
+/// # Errors
+/// Returns read failures or a divergence error when the bytes differ.
+fn verify_ca_export(path: &std::path::Path, expected: &[u8]) -> RunResult {
+    if h3s_certs::private::read(path, 1024 * 1024)? != expected {
+        return Err("existing CA export differs from cluster PKI".into());
+    }
+    Ok(())
+}
+
+/// Accept a CA write result and recheck a concurrent create race.
+///
+/// # Errors
+/// Returns write failures or a mismatch failure from verification.
+fn export_ca_result(
+    path: &std::path::Path,
+    expected: &[u8],
+    result: h3s_certs::Result<()>,
+) -> RunResult {
+    match result {
+        Ok(()) => Ok(()),
+        Err(h3s_certs::Error::Io(error)) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+            verify_ca_export(path, expected)
+        }
+        Err(error) => Err(error.into()),
+    }
+}
+
+/// Ensure a CA export exists with the exact cluster CA bytes.
+///
+/// # Errors
+/// Returns existence, read, write or mismatch failures.
+fn ensure_ca_export(path: &std::path::Path, ca_pem: &str) -> RunResult {
+    let expected = ca_pem.as_bytes();
+    if path.try_exists()? {
+        return verify_ca_export(path, expected);
+    }
+    export_ca_result(
+        path,
+        expected,
+        h3s_certs::private::write(path, expected, false),
+    )
 }
 fn read_token(
     token: Option<&h3s_auth::bootstrap::Token>,
@@ -2042,6 +2092,286 @@ mod tests {
         };
         runtime_info(args).await.unwrap();
         task.abort();
+    }
+
+    /// # Panics
+    /// Panics when the fixture config or command-line arguments fail to parse.
+    fn server_args(parsed: Multicall) -> Option<ServerArgs> {
+        match parsed {
+            Multicall::H3s(H3sCli {
+                command: Command::Server(args),
+            }) => Some(args),
+            _ => None,
+        }
+    }
+
+    fn server_args_from_yaml(path: &std::path::Path, extra: &[&str]) -> Option<ServerArgs> {
+        let mut argv = vec![
+            std::ffi::OsString::from("h3s"),
+            "server".into(),
+            "--config".into(),
+            path.as_os_str().to_owned(),
+        ];
+        argv.extend(extra.iter().map(std::ffi::OsString::from));
+        let configured = configured_args(argv).ok()?;
+        server_args(Multicall::try_parse_from(configured).ok()?)
+    }
+
+    /// Parse shared PKI directory and TLS SAN lists from server config YAML.
+    ///
+    /// # Panics
+    ///
+    /// Panics when the fixture config or command-line flags fail to parse.
+    #[test]
+    fn config_yaml_accepts_pki_dir_and_tls_san() {
+        let root = tempfile::tempdir().unwrap();
+        let config = root.path().join("server.yaml");
+        let config_pki = root.path().join("config-pki");
+        let config_token = root.path().join("config-token");
+        std::fs::write(
+            &config,
+            format!(
+                "server:\n  store: memory\n  disable-agent: true\n  pki-dir: {}\n  tls-san: [config-a.example, 10.0.0.4, 10.0.0.5]\n  token-file: {}\n",
+                config_pki.display(),
+                config_token.display()
+            ),
+        )
+        .unwrap();
+        let from_config = server_args_from_yaml(&config, &[]);
+        assert!(
+            from_config.is_some(),
+            "fixture config must produce server arguments"
+        );
+        let Some(from_config) = from_config else {
+            return;
+        };
+        assert_eq!(from_config.pki_dir.as_deref(), Some(config_pki.as_path()));
+        assert_eq!(
+            from_config.tls_san,
+            vec!["config-a.example", "10.0.0.4", "10.0.0.5"]
+        );
+        assert_eq!(
+            from_config.token_file.as_deref(),
+            Some(config_token.as_path())
+        );
+    }
+
+    /// CLI PKI directory, TLS SANs and token file override server config values.
+    ///
+    /// # Panics
+    ///
+    /// Panics when the fixture config or command-line flags fail to parse.
+    #[test]
+    fn cli_pki_dir_tls_san_and_token_file_override_config_yaml() {
+        let root = tempfile::tempdir().unwrap();
+        let config = root.path().join("server.yaml");
+        let cli_pki = root.path().join("cli-pki");
+        let cli_token = root.path().join("cli-token");
+        std::fs::write(
+            &config,
+            "server:\n  store: memory\n  disable-agent: true\n  pki-dir: /config/pki\n  tls-san: [config.example, 10.0.0.4]\n  token-file: /config/token\n",
+        )
+        .unwrap();
+        let overridden = server_args_from_yaml(
+            &config,
+            &[
+                "--pki-dir",
+                cli_pki.to_str().unwrap(),
+                "--tls-san",
+                "flag.example,10.0.0.9",
+                "--tls-san",
+                "second.example",
+                "--token-file",
+                cli_token.to_str().unwrap(),
+            ],
+        );
+        assert!(
+            overridden.is_some(),
+            "fixture overrides must produce server arguments"
+        );
+        let Some(overridden) = overridden else {
+            return;
+        };
+        assert_eq!(overridden.pki_dir.as_deref(), Some(cli_pki.as_path()));
+        assert_eq!(
+            overridden.tls_san,
+            vec!["flag.example", "10.0.0.9", "second.example"]
+        );
+        assert_eq!(overridden.token_file.as_deref(), Some(cli_token.as_path()));
+    }
+
+    /// Default the PKI directory to the data directory server TLS path.
+    ///
+    /// # Panics
+    ///
+    /// Panics when default server arguments fail to parse.
+    #[test]
+    fn server_pki_dir_defaults_to_data_dir_server_tls() {
+        let defaults = server_args(Multicall::try_parse_from(["h3s", "server"]).unwrap());
+        assert!(defaults.is_some(), "default server arguments must parse");
+        if let Some(defaults) = defaults {
+            assert_eq!(defaults.pki_dir, None);
+            assert_eq!(
+                defaults.pki_directory(std::path::Path::new("/var/lib/hedronetes/server")),
+                std::path::Path::new("/var/lib/hedronetes/server/tls")
+            );
+        }
+    }
+
+    /// Write one CA export atomically and reject divergent existing bytes.
+    ///
+    /// # Panics
+    ///
+    /// Panics when the fixture directory or CA export cannot be created.
+    #[test]
+    fn ca_export_is_atomic_idempotent_and_rejects_divergent_material() {
+        let root = tempfile::tempdir().unwrap();
+        let private = root.path().join("private");
+        h3s_certs::private::directory(&private).unwrap();
+        let path = private.join("ca.crt");
+        ensure_ca_export(&path, "cluster-ca-pem").unwrap();
+        assert_eq!(
+            h3s_certs::private::read(&path, 1024).unwrap(),
+            b"cluster-ca-pem"
+        );
+        ensure_ca_export(&path, "cluster-ca-pem").unwrap();
+        let error = ensure_ca_export(&path, "other-ca-pem").unwrap_err();
+        assert!(
+            error.to_string().contains("differs from cluster PKI"),
+            "{error}"
+        );
+        let raced =
+            || h3s_certs::Error::Io(std::io::Error::from(std::io::ErrorKind::AlreadyExists));
+        export_ca_result(&path, b"cluster-ca-pem", Err(raced())).unwrap();
+        assert!(export_ca_result(&path, b"other-ca-pem", Err(raced())).is_err());
+        assert!(export_ca_result(
+            &path,
+            b"cluster-ca-pem",
+            Err(h3s_certs::Error::Invalid("fixture".into()))
+        )
+        .is_err());
+        let denied =
+            || h3s_certs::Error::Io(std::io::Error::from(std::io::ErrorKind::PermissionDenied));
+        assert!(export_ca_result(&path, b"cluster-ca-pem", Err(denied())).is_err());
+        let large = private.join("large-ca.crt");
+        let large_ca = "x".repeat(4096);
+        ensure_ca_export(&large, &large_ca).unwrap();
+        ensure_ca_export(&large, &large_ca).unwrap();
+    }
+
+    fn write_shared_configs(
+        root: &std::path::Path,
+        shared: &std::path::Path,
+        token: &std::path::Path,
+    ) -> Option<Vec<ServerArgs>> {
+        let names = "localhost,127.0.0.1,10.43.0.10,10.43.0.11,10.43.0.12";
+        let mut configured = Vec::new();
+        for index in 0..3 {
+            let config = root.join(format!("server-{index}.yaml"));
+            std::fs::write(
+                &config,
+                format!(
+                    "server:\n  store: memory\n  disable-agent: true\n  data-dir: {}\n  pki-dir: {}\n  token-file: {}\n  tls-san: [{}]\n",
+                    root.join(format!("server-{index}")).display(),
+                    shared.display(),
+                    token.display(),
+                    names
+                ),
+            )
+            .ok()?;
+            configured.push(server_args_from_yaml(&config, &[])?);
+        }
+        Some(configured)
+    }
+
+    /// Spawn one shared-PKI worker that reads the token and exports the CA.
+    ///
+    /// # Panics
+    ///
+    /// Panics when the fixture token does not match the worker's token file.
+    fn spawn_shared_pki_worker(
+        args: ServerArgs,
+        expected: String,
+    ) -> std::thread::JoinHandle<Option<h3s_certs::ClusterPki>> {
+        std::thread::spawn(move || -> Option<h3s_certs::ClusterPki> {
+            let pki_dir = args.pki_directory(&args.data_dir.join("server"));
+            let rotated =
+                read_token(args.token.as_ref(), args.token_file.as_deref(), None).ok()??;
+            assert_eq!(rotated, expected);
+            let pki = h3s_certs::ClusterPki::open_or_create(&pki_dir, &args.tls_san).ok()?;
+            ensure_ca_export(&pki_dir.join("ca.crt"), pki.ca_pem()).ok()?;
+            Some(pki)
+        })
+    }
+
+    /// Verify shared CA fingerprints, admin identity, export and node trust.
+    ///
+    /// # Panics
+    ///
+    /// Panics when shared PKI workers disagree on CA trust or exports.
+    fn verify_shared_pki(shared: &std::path::Path, clusters: [&h3s_certs::ClusterPki; 3]) {
+        let [first, second, third] = clusters;
+        let fingerprint = hex_digest(first.ca_pem());
+        for cluster in [first, second, third] {
+            assert_eq!(hex_digest(cluster.ca_pem()), fingerprint);
+            assert_eq!(cluster.ca_pem(), first.ca_pem());
+            assert_eq!(
+                cluster.admin().certificate_pem(),
+                first.admin().certificate_pem()
+            );
+        }
+        let exported = std::fs::read_to_string(shared.join("ca.crt"));
+        assert!(exported.is_ok(), "shared CA export must exist");
+        if let Ok(exported) = exported {
+            assert_eq!(exported, first.ca_pem());
+        }
+        let node = first.issue_client("system:node:worker", Some("system:nodes"));
+        assert!(node.is_ok(), "shared CA must issue node identities");
+        if let Ok(node) = node {
+            assert!([first, second, third]
+                .iter()
+                .all(
+                    |cluster| h3s_certs::node_client_config(cluster.ca_pem(), &node, "worker")
+                        .is_ok()
+                ));
+        }
+    }
+
+    /// Three shared PKI configs keep one CA and accept the common token file.
+    ///
+    /// # Panics
+    ///
+    /// Panics when fixture files, workers or certificate checks fail.
+    #[test]
+    fn three_shared_pki_configs_keep_one_ca_and_accept_the_shared_token_file() {
+        let root = tempfile::tempdir().unwrap();
+        let private = root.path().join("private");
+        h3s_certs::private::directory(&private).unwrap();
+        let shared = private.join("shared-pki");
+        let token_path = private.join("node-token");
+        let token = h3s_auth::bootstrap::random_secret().unwrap();
+        h3s_certs::private::write(&token_path, token.as_bytes(), false).unwrap();
+        let configured = write_shared_configs(root.path(), &shared, &token_path);
+        assert!(configured.is_some(), "shared server configs must parse");
+        let Some(configured) = configured else {
+            return;
+        };
+        let mut workers = configured
+            .into_iter()
+            .map(|args| spawn_shared_pki_worker(args, token.clone()));
+        let clusters = std::array::from_fn(|_| {
+            workers
+                .next()
+                .and_then(|worker| worker.join().ok().flatten())
+        });
+        assert!(
+            clusters.iter().all(Option::is_some),
+            "shared PKI workers must succeed"
+        );
+        let [Some(first), Some(second), Some(third)] = clusters else {
+            return;
+        };
+        verify_shared_pki(&shared, [&first, &second, &third]);
     }
 
     #[tokio::test]

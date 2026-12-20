@@ -420,3 +420,80 @@ fn coredns_client_replaces_three_day_lifetime() {
         "sslclient"
     ));
 }
+
+/// Open three cluster bundles concurrently against one shared directory.
+fn open_shared_clusters(dir: &std::path::Path, endpoints: &[String]) -> Option<[ClusterPki; 3]> {
+    let workers: [_; 3] = std::array::from_fn(|_| {
+        let dir = dir.to_path_buf();
+        let endpoints = endpoints.to_vec();
+        std::thread::spawn(move || ClusterPki::open_or_create(&dir, &endpoints).ok())
+    });
+    let [first, second, third] = workers.map(|worker| worker.join().ok().flatten());
+    Some([first?, second?, third?])
+}
+
+async fn shared_tls_trust(first: &ClusterPki, second: &ClusterPki, third: &ClusterPki) -> bool {
+    for (server, client) in [(first, second), (second, third), (third, first)] {
+        let Ok(server_config) = server.server_config() else {
+            return false;
+        };
+        let Ok(client_config) = client.client_config(Some(client.admin())) else {
+            return false;
+        };
+        let (ok, trusted, authenticated) =
+            exchange(server_config, client_config, "10.43.0.10").await;
+        if !(ok && trusted && authenticated) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Three concurrent opens share one CA and cross-trust node and admin TLS identities.
+///
+/// # Panics
+///
+/// Panics when concurrent PKI workers, TLS handshakes or fixture parsing fail.
+#[tokio::test]
+async fn three_shared_servers_keep_one_ca_and_cross_trust_credentials() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join("shared-pki");
+    let endpoints = [
+        "localhost",
+        "127.0.0.1",
+        "10.43.0.10",
+        "10.43.0.11",
+        "10.43.0.12",
+    ]
+    .map(str::to_owned);
+    let clusters = open_shared_clusters(&dir, &endpoints);
+    assert!(
+        clusters.is_some(),
+        "shared PKI concurrent open must succeed"
+    );
+    let Some([first, second, third]) = clusters else {
+        return;
+    };
+    let shared = [&first, &second, &third];
+    let node = second
+        .issue_client("system:node:worker", Some("system:nodes"))
+        .unwrap();
+    for cluster in shared {
+        assert_eq!(cluster.ca_pem(), first.ca_pem(), "shared CA diverged");
+        assert_eq!(
+            cluster.admin().certificate_pem(),
+            first.admin().certificate_pem()
+        );
+        let verified = h3s_certs::node_client_config(cluster.ca_pem(), &node, "worker");
+        assert!(verified.is_ok(), "shared CA must trust issued node certs");
+    }
+    assert!(
+        shared_tls_trust(&first, &second, &third).await,
+        "shared TLS trust failed"
+    );
+    let bundle: serde_json::Value =
+        serde_json::from_slice(&fs::read(dir.join("cluster-pki.json")).unwrap()).unwrap();
+    assert!(bundle
+        .pointer("/ca/certificate_pem")
+        .is_some_and(serde_json::Value::is_string));
+}

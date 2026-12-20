@@ -34,6 +34,17 @@ impl Drop for Server {
         }
     }
 }
+pub(crate) async fn shared_registry(
+    dir: &std::path::Path,
+) -> Option<(Arc<ClusterPki>, Arc<dyn h3s_storage::Storage>)> {
+    let pki = Arc::new(
+        ClusterPki::open_or_create(&dir.join("tls"), &["localhost".into(), "127.0.0.1".into()])
+            .ok()?,
+    );
+    let store: Arc<dyn h3s_storage::Storage> =
+        Arc::new(SqliteStore::open(dir.join("registry.db")).await.ok()?);
+    Some((pki, store))
+}
 impl Server {
     pub async fn start(dir: &std::path::Path) -> Self {
         Self::start_mode(dir, false).await
@@ -59,6 +70,13 @@ impl Server {
     pub async fn start_with_node_cidrs(dir: &std::path::Path, pool: &str, prefix: u8) -> Self {
         Self::start_at(dir, false, None, Some((pool.into(), prefix))).await
     }
+    pub(crate) async fn start_with_store(
+        pki: Arc<ClusterPki>,
+        store: Arc<dyn h3s_storage::Storage>,
+        node_cidrs: Option<(String, u8)>,
+    ) -> Self {
+        Self::launch(pki, store, None, node_cidrs, false).await
+    }
     async fn start_at(
         dir: &std::path::Path,
         controllers: bool,
@@ -69,7 +87,30 @@ impl Server {
             ClusterPki::open_or_create(&dir.join("tls"), &["localhost".into(), "127.0.0.1".into()])
                 .unwrap(),
         );
-        let store = Arc::new(SqliteStore::open(dir.join("registry.db")).await.unwrap());
+        let opened = SqliteStore::open(dir.join("registry.db")).await;
+        assert!(
+            opened.is_ok(),
+            "open fixture sqlite store: {}",
+            opened
+                .as_ref()
+                .err()
+                .map(ToString::to_string)
+                .unwrap_or_default()
+        );
+        let store: Arc<dyn h3s_storage::Storage> = Arc::new(
+            opened.unwrap_or_else(|_| unreachable!("asserted fixture sqlite store opened")),
+        );
+        Self::launch(pki, store, address, node_cidrs, controllers).await
+    }
+    /// # Panics
+    /// Panics when fixture API initialization, binding or TLS setup fails.
+    async fn launch(
+        pki: Arc<ClusterPki>,
+        store: Arc<dyn h3s_storage::Storage>,
+        address: Option<std::net::SocketAddr>,
+        node_cidrs: Option<(String, u8)>,
+        controllers: bool,
+    ) -> Self {
         let api = Api::new(store)
             .await
             .unwrap()

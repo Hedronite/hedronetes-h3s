@@ -4,7 +4,7 @@ use h3s_certs::Identity;
 use h3s_kubelet::{Agent, Config};
 use http_body_util::BodyExt;
 use serde_json::{json, Value};
-use std::{fs, path::Path};
+use std::{fs, path::Path, sync::Arc};
 
 fn request(name: &str, password: &str, csr: &str) -> Value {
     json!({"node_name":name,"password":password,"csr_pem":csr})
@@ -38,6 +38,107 @@ fn config(s: &Server, root: &Path, token: bool) -> Config {
         data_dir: root.join("node-state"),
         token: token.then(|| JOIN_TOKEN.into()),
     }
+}
+
+/// Start three API servers sharing one registry and PKI for concurrency tests.
+async fn shared_three() -> Option<(tempfile::TempDir, [Server; 3])> {
+    let dir = tempfile::tempdir().ok()?;
+    let (pki, store) = common::shared_registry(dir.path()).await?;
+    let first = Server::start_with_store(Arc::clone(&pki), Arc::clone(&store), None).await;
+    let second = Server::start_with_store(Arc::clone(&pki), Arc::clone(&store), None).await;
+    let third = Server::start_with_store(Arc::clone(&pki), Arc::clone(&store), None).await;
+    Some((dir, [first, second, third]))
+}
+
+/// Three shared APIs enroll one node with exactly one creation and two idempotent replies.
+///
+/// # Panics
+///
+/// Panics when the shared fixture or enrollment requests fail.
+#[tokio::test]
+async fn three_shared_apis_join_one_node_deterministically() {
+    let fixture = shared_three().await;
+    assert!(fixture.is_some(), "shared servers fixture must start");
+    let Some((_dir, [first, second, third])) = fixture else {
+        return;
+    };
+    let generated = h3s_certs::node_key_and_csr();
+    assert!(generated.is_ok(), "node CSR fixture must generate");
+    let (key, csr) = generated.unwrap_or_default();
+    let secret = h3s_auth::bootstrap::random_secret();
+    assert!(secret.is_ok(), "random node password fixture must generate");
+    let password = secret.unwrap_or_default();
+    let (a, b, c) = tokio::join!(
+        join(&first, JOIN_TOKEN, request("worker", &password, &csr)),
+        join(&second, JOIN_TOKEN, request("worker", &password, &csr)),
+        join(&third, JOIN_TOKEN, request("worker", &password, &csr)),
+    );
+    let mut codes = vec![a.0, b.0, c.0];
+    codes.sort();
+    assert_eq!(codes, vec![200, 200, 201], "{a:?} {b:?} {c:?}");
+    let certificate =
+        a.1.pointer("/certificate_pem")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+    let identity = Identity::from_pem(certificate.into(), key);
+    assert!(
+        identity.is_ok(),
+        "issued node certificate must parse with the CSR key"
+    );
+    if let Ok(identity) = identity {
+        assert!(
+            h3s_certs::node_client_config(first.pki.ca_pem(), &identity, "worker").is_ok(),
+            "shared cluster CA must verify the issued node identity"
+        );
+    }
+}
+
+/// Three shared APIs enroll one node with different passwords and reject the losers.
+///
+/// # Panics
+///
+/// Panics when the shared fixture or enrollment requests fail.
+#[tokio::test]
+async fn three_shared_apis_reject_losing_enrollment_passwords() {
+    let fixture = shared_three().await;
+    assert!(fixture.is_some(), "shared servers fixture must start");
+    let Some((_dir, [first, second, third])) = fixture else {
+        return;
+    };
+    let (_, csr) = h3s_certs::node_key_and_csr().unwrap_or_default();
+    let secrets = [0; 3].map(|_| h3s_auth::bootstrap::random_secret());
+    assert!(secrets.iter().all(Result::is_ok), "passwords must generate");
+    let [p1, p2, p3] = secrets.map(|secret| secret.unwrap_or_default());
+    let (a, b, c) = tokio::join!(
+        join(&first, JOIN_TOKEN, request("other", &p1, &csr)),
+        join(&second, JOIN_TOKEN, request("other", &p2, &csr)),
+        join(&third, JOIN_TOKEN, request("other", &p3, &csr)),
+    );
+    let mut codes = vec![a.0, b.0, c.0];
+    codes.sort();
+    assert_eq!(codes, vec![201, 401, 401], "{a:?} {b:?} {c:?}");
+    let winner = if a.0 == 201 {
+        p1.clone()
+    } else if b.0 == 201 {
+        p2.clone()
+    } else {
+        p3.clone()
+    };
+    let loser = if a.0 != 201 {
+        p1
+    } else if b.0 != 201 {
+        p2
+    } else {
+        p3
+    };
+    let winner_code = join(&first, JOIN_TOKEN, request("other", &winner, &csr))
+        .await
+        .0;
+    assert_eq!(winner_code, 200);
+    let loser_code = join(&second, JOIN_TOKEN, request("other", &loser, &csr))
+        .await
+        .0;
+    assert_eq!(loser_code, 401);
 }
 
 #[tokio::test]

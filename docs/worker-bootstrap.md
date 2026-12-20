@@ -52,6 +52,37 @@ logging are disabled for this client. The explicitly supplied CA pins trust;
 normal server hostname/IP verification remains enabled. The node name follows
 lowercase DNS subdomain syntax and the IP identifies its reachable interface.
 
+## Shared multi-server PKI and enrollment token
+
+Several `h3s server` processes with separate `--data-dir` directories and one
+Postgres primary can share one PKI directory through `--pki-dir <PATH>` (or the
+`pki-dir` key in `config.yaml`). The default is `<data-dir>/server/tls`. The
+directory must be a real private directory with mode 0700; it holds the shared
+`cluster-pki.json` bundle and an exported `ca.crt`. Concurrent startup
+serializes bundle creation, legacy-leaf repair and renewal under the private
+PKI lock, installs new bundles with create-if-absent atomic replacement, and
+loads the winning CA. A divergent `ca.crt` export fails startup rather than
+being overwritten.
+
+Pass the same complete union of serving names to every server: `--tls-san`
+accepts repeated values or a comma-separated list, and `tls-san` accepts a YAML
+list in `config.yaml`. Include every API server address, VIP and load-balancer
+name, and any additional loopback or node endpoint clients will verify; the
+persisted serving certificate must cover every requested name. Servers sharing
+one `--pki-dir` therefore need the same SAN union, not one server-specific SAN
+list each. The bundled serving key is shared with the CA and admin credentials,
+so protect the PKI directory as cluster-private state.
+
+Supply one shared enrollment token with `--token-file` (or `token-file` in
+`config.yaml`); the file must be a regular private file with mode 0600 and
+contain 32–256 printable ASCII bytes. Do not rely on independently generated
+`<data-dir>/server/node-token` files when wiring multiple servers. Each server
+still renders its own admin kubeconfig at `--write-kubeconfig` with mode 0600;
+that file embeds an administrator private key and must stay private to its
+operator. It is not a public cluster configuration or a substitute for node
+credentials. Do not share PKI bundles, tokens, or admin kubeconfigs through
+source control, Nix stores, or logs.
+
 ## Identity, restart and recovery
 
 `<data-dir>/agent/identity.json` (0600, in a 0700 directory) persists the server
