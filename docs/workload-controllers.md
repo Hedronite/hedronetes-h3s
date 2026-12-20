@@ -1,7 +1,8 @@
 # Native Deployment and ReplicaSet controllers
 
-The standalone server runs kube-rs Deployment and ReplicaSet controllers plus a
-bounded background workload collector. Separate in-memory client certificates
+The leader server runs kube-rs Deployment and ReplicaSet controllers plus a
+bounded background workload collector; standby servers keep serving the API
+without running these single-active loops. Separate in-memory client certificates
 have bootstrapped RBAC for each role. Deployment reconciliation reads/writes
 ReplicaSets and its own status; ReplicaSet reconciliation manages Pods and its
 own status; collection reads owners and deletes supported dependents. None can
@@ -14,8 +15,10 @@ to 4096 entries. ReplicaSet creation/deletion uses bursts of at most eight Pods
 per reconciliation. Desired replicas are currently bounded to 0–4096. Errors or
 incomplete lists never authorize deletion. Parent UID/generation checks precede
 changes; writes and deletes use resource-version/UID preconditions. A racing
-parent change is re-read on the next cycle. This is single-server reconciliation,
-not HA leader election.
+parent change is re-read on the next cycle. These loops are gated by the
+`kube-system/h3s-controller-leader` Lease: losing leadership cancels them and
+the next elected server resynchronizes from the API (see
+[leader-election](leader-election.md)).
 
 ReplicaSets count active owned Pods, claim matching orphans and release owned
 Pods whose labels no longer match. Another controller's ownership is preserved.

@@ -1,7 +1,7 @@
-# Native single-server scheduling
+# Native leader-gated scheduling
 
-`h3s server --disable-agent` starts one scheduler alongside the API and namespace
-controller. The scheduler uses a separate in-memory client certificate for
+The elected leader server runs the scheduler alongside the API and leader-only
+controllers. The scheduler uses a separate in-memory client certificate for
 `system:h3s:scheduler`. Its bootstrapped RBAC permits Node/Pod reads, Lease lists,
 Pod bindings and Pod status updates. It cannot read Secrets, create/delete Pods,
 change Pod specifications, or mutate Nodes/RBAC. It has no registry dependency.
@@ -10,7 +10,11 @@ Each cycle reads complete bounded Node, Pod and kube-node-lease Lease snapshots
 through kube-rs. Incomplete lists or API failures prevent placement. The current
 bound is 4096 objects per list; pagination at larger scales remains work. Cycles
 run sequentially with a two-second interval and a 60-second request-cycle limit.
-The single-server process owns this loop; there is no HA leader election yet.
+The loop runs only while this process holds the `kube-system/h3s-controller-leader`
+Lease; losing leadership cancels it, and a standby starts a fresh cycle after
+acquiring the Lease. The API server itself remains active on every server. A
+`SIGUSR1` restarts the scheduler through its leader-child supervisor without
+dropping the API or leader Lease. See [leader-election](leader-election.md).
 
 Only pending, nonterminating Pods for `default-scheduler` are candidates. Named
 other schedulers and preassigned Pods are left alone. Priority then creation time

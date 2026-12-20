@@ -10,6 +10,20 @@ async fn cluster_role(api: &Api, name: &str, rules: Value, subject: Value) -> Re
     api.bootstrap(format!("/registry/clusterroles/{name}"),json!({"apiVersion":"rbac.authorization.k8s.io/v1","kind":"ClusterRole","metadata":{"name":name},"rules":rules})).await?;
     api.bootstrap(format!("/registry/clusterrolebindings/{name}"),json!({"apiVersion":"rbac.authorization.k8s.io/v1","kind":"ClusterRoleBinding","metadata":{"name":name},"roleRef":{"apiGroup":"rbac.authorization.k8s.io","kind":"ClusterRole","name":name},"subjects":[subject]})).await
 }
+/// Seed a namespaced Role and RoleBinding from one rule set.
+///
+/// # Errors
+/// Returns the storage error when either bootstrap object cannot be created.
+async fn namespace_role(
+    api: &Api,
+    namespace: &str,
+    name: &str,
+    rules: Value,
+    subject: Value,
+) -> Result {
+    api.bootstrap(format!("/registry/roles/{namespace}/{name}"),json!({"apiVersion":"rbac.authorization.k8s.io/v1","kind":"Role","metadata":{"name":name,"namespace":namespace},"rules":rules})).await?;
+    api.bootstrap(format!("/registry/rolebindings/{namespace}/{name}"),json!({"apiVersion":"rbac.authorization.k8s.io/v1","kind":"RoleBinding","metadata":{"name":name,"namespace":namespace},"roleRef":{"apiGroup":"rbac.authorization.k8s.io","kind":"Role","name":name},"subjects":[subject]})).await
+}
 fn user(name: &str) -> Value {
     json!({"kind":"User","apiGroup":"rbac.authorization.k8s.io","name":name})
 }
@@ -17,11 +31,23 @@ fn group(name: &str) -> Value {
     json!({"kind":"Group","apiGroup":"rbac.authorization.k8s.io","name":name})
 }
 
-/// System namespaces plus the discovery, controller and scheduler grants.
-pub(crate) async fn cluster(api: &Api) -> Result {
+/// Seed the system namespaces before role objects.
+///
+/// # Errors
+/// Returns the storage error when a namespace bootstrap write fails.
+async fn namespaces(api: &Api) -> Result {
     for namespace in ["default", "kube-system", "kube-public", "kube-node-lease"] {
         api.bootstrap(format!("/registry/namespaces/{namespace}"),json!({"apiVersion":"v1","kind":"Namespace","metadata":{"name":namespace},"status":{"phase":"Active"}})).await?;
     }
+    Ok(())
+}
+
+/// System namespaces plus the discovery, controller and scheduler grants.
+///
+/// # Errors
+/// Returns the storage error when any namespace or RBAC bootstrap write fails.
+pub(crate) async fn cluster(api: &Api) -> Result {
+    namespaces(api).await?;
     cluster_role(
         api,
         "h3s-discovery",
@@ -112,6 +138,20 @@ pub(crate) async fn cluster(api: &Api) -> Result {
     ] {
         cluster_role(api, name, rules, user(identity)).await?;
     }
+    // One lease in kube-system gates every single-active control loop. The
+    // elector identity can only read, create and renew kube-system leases.
+    namespace_role(
+        api,
+        "kube-system",
+        "h3s-leader-elector",
+        json!([{
+            "apiGroups":["coordination.k8s.io"],
+            "resources":["leases"],
+            "verbs":["get","list","watch","create","update","patch"]
+        }]),
+        user("system:h3s:leader-elector"),
+    )
+    .await?;
     // A node mounts the local paths its Pods claim and mints the bound token
     // each Pod projects. Admission still holds both to a Pod assigned to it.
     cluster_role(
