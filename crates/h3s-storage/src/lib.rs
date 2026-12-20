@@ -14,6 +14,7 @@ pub mod backup;
 mod geode;
 
 mod postgres;
+mod postgres_tls;
 mod sqlite;
 pub use geode::GeodeSealer;
 pub use postgres::PostgresStore;

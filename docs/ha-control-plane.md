@@ -8,8 +8,10 @@ single-active loops. A separate `h3s agent` can list all three server origins,
 fail over API requests, and keep one WSS supervisor tunnel to each server.
 
 This is a focused HA control-plane slice, not a Kubernetes conformance or
-`v1.0.0` claim. Postgres `NoTls` expects a private network or an encrypted
-tunnel; do not expose the Postgres port publicly.
+`v1.0.0` claim. Postgres connections can use native rustls TLS through
+`--datastore-ca-file` and the DSN `sslmode` policy; `sslmode=disable` remains
+plaintext for trusted private networks and is rejected when a CA file is
+supplied. Do not expose a plaintext Postgres port publicly.
 
 ## Topology and shared bootstrap
 
@@ -31,6 +33,38 @@ tunnel; do not expose the Postgres port publicly.
   and returns a conflict for stale `resourceVersion`. Service ClusterIP/NodePort
   and Node CIDR allocation use CAS with bounded retry and create rollback so
   concurrent servers do not double-allocate.
+
+## PostgreSQL TLS
+
+`h3s` uses `tokio-postgres-rustls` with the workspace `rustls`/`aws-lc-rs`
+provider. Supply `--datastore-ca-file <PATH>` (or `datastore-ca-file` in
+`config.yaml`) and select `sslmode` in the `postgres://` URL or key-value DSN:
+
+| `sslmode` | Behaviour |
+| :--- | :--- |
+| absent | `verify-full` when `--datastore-ca-file` is supplied; otherwise `disable` (backward-compatible plaintext). |
+| `disable` | Plaintext `NoTls`; rejected when `--datastore-ca-file` is supplied. |
+| `require` | TLS required, encryption-only (libpq semantics; skips certificate verification, so it is vulnerable to an active MITM). Rejected with `--datastore-ca-file` because the CA would be ignored. |
+| `verify-ca` | TLS required; certificate chain verified against `--datastore-ca-file`; hostname/IP is not checked. Use only when the server address is otherwise authenticated. |
+| `verify-full` | TLS required; chain and hostname/IP verified against `--datastore-ca-file`; recommended for HA and any untrusted network. |
+
+`sslmode=prefer`, unknown values, empty values and duplicate `sslmode`
+parameters are rejected with the allowed-values list; there is no silent
+downgrade. `verify-ca` and `verify-full` require an explicit CA file and never
+fall back to ambient system roots. The CA loader accepts a bounded (at most
+1 MiB) regular PEM file, rejects symlinks, and does not log the DSN or any
+password in errors.
+
+The TLS handshake completes before `pg_is_in_recovery()` /
+`transaction_read_only` is queried and before any schema DDL, so a read-only
+replica is still refused before it can create `registry_*` tables. Recommended
+HA configuration:
+
+```sh
+h3s server --store=postgres \
+  --datastore-endpoint "postgres://registry@db.internal:5432/h3s?sslmode=verify-full" \
+  --datastore-ca-file /etc/hedronetes/postgres-ca.crt
+```
 
 ## Leader election and single-active loops
 
@@ -97,8 +131,11 @@ prefixes), and protected ownership/finalizer/deletion metadata. See
 
 ## Non-goals and boundaries
 
-- Postgres connections use `NoTls`; a private network or tunnel is expected.
-  There is no built-in TLS or auth proxy for Postgres.
+- Postgres TLS is client-side rustls only; there is no built-in TLS
+  termination or auth proxy for Postgres. Use `verify-full` with
+  `--datastore-ca-file` for authenticated server identity. `sslmode=require`
+  is encryption-only and `verify-ca` skips hostname verification; `disable`
+  is plaintext and appropriate only for a trusted private network.
 - No read-replica auto-promotion or automated failover of Postgres itself.
 - No Postgres `LISTEN/NOTIFY` watch cache; watches poll the MVCC log with a
   50 ms short-page sleep, and missed notifications cost latency, not events.
