@@ -3,6 +3,43 @@
 All notable changes to h3s are recorded here. The version is the git tag,
 the Cargo workspace version, and `h3s --version`.
 
+## 0.13.0 — 2026-12-20
+
+Compatible additions on 0.x. Not Kubernetes conformance. Not `v1.0.0`.
+
+### Added
+
+- **Multi-server HA (`KP-38`, G0–G4):** Postgres CAS serialization with
+  `registry_meta ... FOR UPDATE`, shared `--pki-dir` / `--token-file` /
+  `--tls-san` provisioning, cross-server Service and Node-CIDR allocation
+  retries, read-only replica refusal before schema DDL, and a zero-VM loopback
+  3-server Postgres 18 failover proof.
+- **Leader election and single-active gating (G2):** `coordination.k8s.io/v1`
+  Lease `kube-system/h3s-controller-leader`, seeded least-privilege
+  `system:h3s:leader-elector` RBAC, unique per-process `holderIdentity`, CAS
+  acquire/renew/release, and leader-only controllers, scheduler, Traefik gateway
+  listener and periodic maintenance while APIs, `/metrics` and embedded agents
+  stay active-active.
+- **NodeRestriction hardening (G1):** Default-deny node authorizer allowlist and
+  Node create/update admission guards for taints, scheduler-owned spec fields,
+  restricted labels/annotations and protected metadata, including under additive
+  RBAC. The `certificates.k8s.io/v1` CSR API remains not shipped.
+- **Agent failover and tunnel fanout (G3):** Repeated/comma `--server` and YAML
+  list configuration, CA/node-bound persisted identity migration, sticky
+  endpoint failover with bounded backoff (no silent non-idempotent create
+  retries), and one independent WSS tunnel worker per API server so
+  `nodes/proxy` works through any surviving server.
+- **Documentation and release prep (G4):** `docs/ha-control-plane.md`,
+  multi-endpoint/shared-PKI updates in agent and supervisor docs, HA cross-links
+  in scheduler/workload docs, and workspace version `0.13.0`.
+
+### Not in this release
+
+No `certificates.k8s.io/v1` CSR API, no Postgres `LISTEN/NOTIFY` watch cache,
+no read-replica auto-promotion, no Firecracker, no `libkrun`, no macOS
+`h3s agent`, no official Kubernetes conformance, no musl release automation
+(`KP-39`), no Sonobuoy (`KP-41`), no soak (`KP-42`), and no crates.io upload.
+
 ## 0.12.0 — 2026-12-17
 
 Compatible additions on 0.x. Not HA. Not conformance. Not `v1.0.0`.

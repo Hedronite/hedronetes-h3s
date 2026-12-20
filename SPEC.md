@@ -892,7 +892,8 @@ second versioning axis.
 | **v0.11.0** (shipped, tag) | Server-Side Apply, opt-in Geode secrets encryption, default-on Traefik and ServiceLB | the three behaviors restored after the contract strike; not the HA milestone |
 | **v0.11.1** (shipped, tag) | Postgres one-primary store, plus `h3s token rotate`, `h3s backup`, and `h3s restore` | the store half of “v0.3 — HA and hardening”, and the durability commands; the HA half stays reserved |
 | **v0.12.0** (shipped, tag) | GC maintenance + Rust-TOPS 0.7.0 + `RuntimeClass` + Cloud Hypervisor microVMs | the microVM and runtime-handler slice before the HA/conformance milestone |
-| **v1.0.0** (reserved) | **M2** — HA milestone: Raft/leader election, automatic failover, security MUSTs, official conformance (not the Postgres store itself; etcd/MySQL/Xline not implemented) | the rest of “v0.3 — HA and hardening” merged with the old “v1.0” conformance list |
+| **v0.13.0** (shipped, tag) | **`KP-38` Multi-Server HA + `NodeRestriction` hardening** — Postgres CAS/PKI/read-replica refusal, Lease leader election, multi-endpoint agent failover + WSS tunnel fanout, live 3-server proof | the HA control-plane slice before `v1.0.0` release automation, conformance and soak |
+| **v1.0.0** (reserved) | **M2** — conformance/soak/release milestone: official Kubernetes conformance, musl release automation (`KP-39`), Sonobuoy (`KP-41`), soak (`KP-42`), remaining security baseline (no Raft or read-replica auto-promotion; etcd/MySQL/Xline not implemented) | the rest of “v0.3 — HA and hardening” merged with the old “v1.0” conformance list |
 
 ### v0.9.0 — M1 subset (shipped)
 
@@ -1002,17 +1003,47 @@ Shipped on `e64c14c4fa9b00035a6f65fcf2ef974ed354464c`, merged in PR #71 on
 - Not in this release: Firecracker, `libkrun`, macOS `h3s agent`, HA leader
   election, Kubernetes conformance, crates.io upload, and reserved `v1.0.0`.
 
+### v0.13.0 — KP-38 Multi-Server HA and NodeRestriction hardening (shipped)
+
+- Three active-active `h3s server` instances share one Postgres primary with
+  shared `--pki-dir`, `--token-file` and `--tls-san` union. `PostgresStore`
+  serializes CAS writes by locking `registry_meta` before reading current state;
+  Service/Node-CIDR allocations retry CAS conflicts across servers; a hot standby
+  or read-only transaction is refused before schema DDL.
+- `kube-system/h3s-controller-leader` `coordination.k8s.io/v1` Lease with seeded
+  least-privilege `system:h3s:leader-elector` RBAC gates all single-active
+  controllers, scheduler, Traefik gateway listener and periodic maintenance.
+  APIs, `/metrics` and embedded local agents stay active-active; graceful
+  shutdown cancels leader children before clearing `holderIdentity`.
+- `h3s agent` accepts repeated/comma-separated `--server` endpoints (and YAML
+  list/single string in `config.yaml`), binds persisted identity to cluster CA +
+  node + password format, fails over CA fetch, enrollment, heartbeats, Pod
+  sweep/status and Service proxy with sticky bounded-backoff selection, and
+  fans out one independent WSS tunnel per API server.
+- Default-deny node authorizer allowlist plus Node create/update guards for
+  taints, scheduler-owned spec fields, restricted labels/annotations and
+  protected metadata, including under additive/wildcard RBAC.
+- Proven by a zero-VM loopback 3-server Postgres 18 failover run: primary +
+  streaming hot standby refusal, cross-server namespace/ConfigMap/watch,
+  single leader, `kill -9` failover and old-leader rejoin, 3-endpoint agent
+  failover/tunnel health through surviving servers, and live NodeRestriction
+  denials with the joined node certificate.
+- Boundaries: Postgres `NoTls` expects a private network or tunnel; no
+  read-replica auto-promotion, no Postgres `LISTEN/NOTIFY` watch cache, no
+  `certificates.k8s.io/v1` CSR API, no official Kubernetes conformance, no
+  musl release automation (`KP-39`), no Sonobuoy (`KP-41`), no soak (`KP-42`),
+  and no Firecracker, `libkrun` or macOS `h3s agent`.
+
 ### v1.0.0 — M2 (reserved; contains the old “v0.3” and “v1.0” scopes)
 
 Not shipped. Nothing below is present tense.
 
-- Durable high availability beyond the shipped two-server Postgres store:
-  Raft/leader election, automatic failover, and read replicas (not
-  shipped; a read replica is not claimed). etcd, MySQL, and Xline stay
-  not implemented.
-- Hardening still reserved here: NodeRestriction. Server-Side Apply,
-  Geode secrets encryption, and Traefik and ServiceLB shipped in v0.11.0.
-  Bound ServiceAccount tokens shipped in v0.10.0.
+- High availability beyond the shipped 3-server Postgres primary + Lease
+  election slice: Raft, automatic read-replica promotion and other store
+  backends remain not shipped. etcd, MySQL, and Xline stay not implemented.
+- Remaining security baseline beyond shipped NodeRestriction and the other
+  hardening slices. Server-Side Apply, Geode secrets encryption, and Traefik
+  and ServiceLB shipped in v0.11.0; bound ServiceAccount tokens in v0.10.0.
 - Full Kubernetes conformance at the k3s bar for the pinned minor;
   official conformance runs, not claims.
 - musl static release binaries, amd64 + arm64. Offline `h3s backup`,
