@@ -20,7 +20,7 @@ impl Drop for Running {
 fn config(s: &Server, dir: &Path, runtime: bool) -> Config {
     fs::write(dir.join("ca.pem"), s.pki.ca_pem()).unwrap();
     Config {
-        server: s.endpoint(),
+        servers: vec![s.endpoint()],
         ca_file: dir.join("ca.pem"),
         node_name: "worker".into(),
         node_ip: "192.0.2.2".parse().unwrap(),

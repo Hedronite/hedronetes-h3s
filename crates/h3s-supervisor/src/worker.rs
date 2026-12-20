@@ -16,6 +16,7 @@ use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::TcpStream,
     task::JoinSet,
+    time::Instant,
 };
 use tokio_tungstenite::{
     connect_async_tls_with_config,
@@ -102,6 +103,57 @@ pub async fn run_worker(
     eprintln!("h3s supervisor connected");
     serve_worker(socket, target).await
 }
+/// Run one independent supervised WSS tunnel worker per configured endpoint.
+pub async fn run_workers(urls: &[String], tls: Arc<rustls::ClientConfig>, target: SocketAddr) {
+    run_workers_with(urls, move |url| {
+        let tls = Arc::clone(&tls);
+        async move { run_worker(&url, tls, target).await }
+    })
+    .await;
+}
+
+async fn run_workers_with<F, Fut>(urls: &[String], run: F)
+where
+    F: Fn(String) -> Fut + Clone + Send + 'static,
+    Fut: std::future::Future<Output = io::Result<()>> + Send + 'static,
+{
+    let mut workers = JoinSet::new();
+    for url in urls {
+        let run = run.clone();
+        let url = url.clone();
+        workers.spawn(async move { supervise_worker(url, run).await });
+    }
+    while workers.join_next().await.is_some() {}
+}
+
+fn reset_delay(elapsed: Duration, delay: u64) -> u64 {
+    if elapsed > Duration::from_secs(60) {
+        1
+    } else {
+        delay
+    }
+}
+
+fn grow_delay(delay: u64) -> u64 {
+    (delay * 2).min(30)
+}
+
+async fn supervise_worker<F, Fut>(url: String, mut run: F)
+where
+    F: FnMut(String) -> Fut,
+    Fut: std::future::Future<Output = io::Result<()>>,
+{
+    let mut delay = 1;
+    loop {
+        let started = Instant::now();
+        let result = run(url.clone()).await;
+        delay = reset_delay(started.elapsed(), delay);
+        drop(result);
+        tokio::time::sleep(Duration::from_secs(delay)).await;
+        delay = grow_delay(delay);
+    }
+}
+
 pub(crate) async fn serve_worker(socket: impl Socket, target: SocketAddr) -> io::Result<()> {
     let (io, pipe) = tokio::io::duplex(PIPE_BUFFER);
     let mut conn = yamux::Connection::new(io.compat(), mux_config(), yamux::Mode::Server);
@@ -145,4 +197,77 @@ async fn forward(stream: yamux::Stream, target: SocketAddr) -> io::Result<()> {
     stream.flush().await?;
     tokio::io::copy_bidirectional(&mut stream, &mut socket).await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    fn test_tls() -> Arc<rustls::ClientConfig> {
+        Arc::new(
+            rustls::ClientConfig::builder()
+                .with_root_certificates(rustls::RootCertStore::empty())
+                .with_no_client_auth(),
+        )
+    }
+
+    /// # Panics
+    /// Panics when backoff reset or growth does not follow the bounded contract.
+    #[test]
+    fn worker_delay_resets_past_minute_and_caps_at_thirty_seconds() {
+        assert_eq!(
+            reset_delay(Duration::from_secs(60), 8),
+            8,
+            "exact minute does not reset"
+        );
+        assert_eq!(
+            reset_delay(Duration::from_secs(61), 8),
+            1,
+            "past minute resets"
+        );
+        assert_eq!(grow_delay(1), 2, "double one");
+        assert_eq!(grow_delay(16), 30, "cap at thirty");
+        assert_eq!(grow_delay(30), 30, "stay capped");
+    }
+
+    /// # Panics
+    /// Panics when per-endpoint supervision does not start independently and stop on cancel.
+    #[tokio::test(start_paused = true)]
+    async fn workers_supervise_each_endpoint_with_independent_backoff() {
+        let starts = Arc::new(AtomicU64::new(0));
+        let observed = Arc::clone(&starts);
+        let run = move |_url: String| {
+            let observed = Arc::clone(&observed);
+            async move {
+                observed.fetch_add(1, Ordering::Relaxed);
+                Err(io::Error::other("down"))
+            }
+        };
+        let urls = vec![
+            "wss://a/v1-h3s/connect".to_owned(),
+            "wss://b/v1-h3s/connect".to_owned(),
+        ];
+        let task = tokio::spawn(async move { run_workers_with(&urls, run).await });
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        assert!(starts.load(Ordering::Relaxed) >= 4, "both workers retried");
+        task.abort();
+        let joined = task.await;
+        assert!(joined.is_err(), "aborted fanout stops");
+    }
+
+    /// # Panics
+    /// Panics when real worker fanout fails to start and be cancellable.
+    #[tokio::test]
+    async fn run_workers_spawns_real_workers_and_stops_when_aborted() {
+        let urls = vec!["wss://127.0.0.1:1/v1-h3s/connect".to_owned()];
+        let tls = test_tls();
+        let task = tokio::spawn(async move {
+            run_workers(&urls, tls, "127.0.0.1:1".parse().expect("loopback")).await
+        });
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        task.abort();
+        let joined = task.await;
+        assert!(joined.is_err(), "aborted real fanout stops");
+    }
 }

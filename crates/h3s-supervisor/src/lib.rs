@@ -26,7 +26,7 @@ use tokio_util::{
     compat::{Compat, FuturesAsyncReadCompatExt, TokioAsyncReadCompatExt},
     sync::CancellationToken,
 };
-pub use worker::run_worker;
+pub use worker::{run_worker, run_workers};
 
 pub const CRATE_NAME: &str = env!("CARGO_PKG_NAME");
 pub const PROTOCOL: &str = "h3s.tunnel.v1";

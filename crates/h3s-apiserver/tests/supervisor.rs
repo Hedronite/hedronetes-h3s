@@ -34,7 +34,7 @@ async fn wait_for(mut condition: impl FnMut() -> bool) {
 async fn enrolled(s: &Server, dir: &Path) -> (Agent, Arc<rustls::ClientConfig>) {
     fs::write(dir.join("ca.pem"), s.pki.ca_pem()).unwrap();
     let agent = Agent::connect(Config {
-        server: s.endpoint(),
+        servers: vec![s.endpoint()],
         kubelet_port: 0,
         runtime_endpoint: None,
         default_runtime_handler: "youki".into(),

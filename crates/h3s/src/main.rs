@@ -6,6 +6,7 @@ use clap::{Args, Parser, Subcommand, ValueEnum};
 use rustls::pki_types::pem::PemObject;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+mod agent_servers;
 mod leader;
 mod runtime_inspect;
 
@@ -229,7 +230,7 @@ impl ServerArgs {
     ) -> h3s_kubelet::Config {
         let (node_name, node_ip) = node;
         h3s_kubelet::Config {
-            server: endpoint,
+            servers: vec![endpoint],
             ca_file,
             node_name,
             node_ip,
@@ -271,8 +272,9 @@ struct AgentArgs {
     /// CRI runtime handler used when a Pod does not select a RuntimeClass.
     #[arg(long, default_value = h3s_kubelet::runtime_class::DEFAULT_RUNTIME_HANDLER, value_parser = runtime_inspect::parse_handler)]
     default_runtime_handler: String,
-    #[arg(long)]
-    server: String,
+    /// One or more HTTPS server origins; repeat or comma-separate.
+    #[arg(long, value_delimiter = ',', required = true)]
+    server: Vec<String>,
     /// Trusted CA. Omit only with a secure token-file that authenticates a fetched CA.
     #[arg(long)]
     server_ca_file: Option<std::path::PathBuf>,
@@ -1357,23 +1359,38 @@ fn restore(args: RestoreArgs) -> RunResult {
     Ok(())
 }
 
+/// # Errors
+/// Returns when every configured endpoint fails CA fetch or validation.
+async fn fetch_server_ca_any(
+    servers: &[String],
+    data_dir: &std::path::Path,
+    token: &str,
+) -> Result<std::path::PathBuf, Box<dyn std::error::Error + Send + Sync>> {
+    let path = agent_servers::try_servers(servers, |server| async move {
+        fetch_server_ca(&server, data_dir, token).await
+    })
+    .await?;
+    path.ok_or_else(|| input_error("CA fetch requires at least one --server endpoint").into())
+}
+
 async fn run_agent(args: AgentArgs) -> RunResult {
     let cluster_dns = args
         .cluster_dns
         .map(|ip| h3s_kubelet::ClusterDns::new(ip, args.cluster_domain))
         .transpose()?;
     let token = read_token(args.token.as_ref(), args.token_file.as_deref(), None)?;
+    let servers = h3s_kubelet::normalize_servers(&args.server)?;
     let ca_file = match args.server_ca_file {
         Some(path) => path,
         None => {
             let token = token
                 .as_deref()
                 .ok_or_else(|| input_error("CA fetch requires --token or --token-file"))?;
-            fetch_server_ca(&args.server, &args.data_dir, token).await?
+            fetch_server_ca_any(&servers, &args.data_dir, token).await?
         }
     };
     run_native_agent(h3s_kubelet::Config {
-        server: args.server,
+        servers,
         ca_file,
         node_name: args.node_name,
         node_ip: args.node_ip,
@@ -1653,7 +1670,7 @@ mod tests {
         else {
             panic!("agent arguments")
         };
-        assert_eq!(args.server, "https://config.example:6443");
+        assert_eq!(args.server, vec!["https://config.example:6443".to_owned()]);
         assert_eq!(
             args.server_ca_file.as_deref(),
             Some(std::path::Path::new("/config/ca.crt"))
@@ -1877,7 +1894,10 @@ mod tests {
             "token".into(),
             None,
         );
-        assert_eq!(config.server, "https://server.example:6443/");
+        assert_eq!(
+            config.servers,
+            vec!["https://server.example:6443/".to_owned()]
+        );
         assert_eq!(config.node_name, "config-node");
         assert_eq!(config.default_runtime_handler, "kata-clh");
         assert_eq!(config.token.as_deref(), Some("token"));
@@ -2312,5 +2332,132 @@ mod tests {
             ),
         };
         assert!(runtime_info(args).await.is_err());
+    }
+
+    /// # Panics
+    /// Panics when repeated or comma-separated server flags do not preserve order.
+    #[test]
+    fn agent_server_flag_accepts_repeated_and_comma_separated_endpoints() {
+        let parsed = Multicall::try_parse_from([
+            "h3s",
+            "agent",
+            "--server",
+            "https://a.example:6443,https://b.example:6443",
+            "--server",
+            "https://c.example:6443",
+            "--server-ca-file",
+            "/tmp/ca.crt",
+            "--node-name",
+            "worker",
+            "--node-ip",
+            "192.0.2.2",
+        ]);
+        assert!(parsed.is_ok(), "agent parse: {parsed:?}");
+        let Ok(parsed) = parsed else {
+            return;
+        };
+        let Multicall::H3s(H3sCli {
+            command: Command::Agent(args),
+        }) = parsed
+        else {
+            return;
+        };
+        assert_eq!(
+            args.server,
+            vec![
+                "https://a.example:6443".to_owned(),
+                "https://b.example:6443".to_owned(),
+                "https://c.example:6443".to_owned()
+            ],
+            "ordered endpoints"
+        );
+    }
+
+    /// # Panics
+    /// Panics when an inline YAML server list does not populate ordered endpoints.
+    #[test]
+    fn agent_config_accepts_inline_server_list() {
+        let file = tempfile::NamedTempFile::new();
+        assert!(file.is_ok(), "tempfile: {:?}", file.as_ref().err());
+        let Ok(file) = file else {
+            return;
+        };
+        let write = std::fs::write(
+            file.path(),
+            "agent:\n  server: [https://a.example:6443, https://b.example:6443]\n  server-ca-file: /config/ca.crt\n  token-file: /config/token\n  node-name: config-worker\n  node-ip: 192.0.2.20\n  data-dir: /config/data\n",
+        );
+        assert!(write.is_ok(), "write config: {write:?}");
+        let args = vec![
+            std::ffi::OsString::from("h3s"),
+            "agent".into(),
+            "--config".into(),
+            file.path().as_os_str().to_owned(),
+        ];
+        let configured = configured_args(args);
+        assert!(configured.is_ok(), "configured args: {configured:?}");
+        let Ok(configured) = configured else {
+            return;
+        };
+        let parsed = Multicall::try_parse_from(configured);
+        assert!(parsed.is_ok(), "agent parse: {parsed:?}");
+        let Ok(Multicall::H3s(H3sCli {
+            command: Command::Agent(args),
+        })) = parsed
+        else {
+            return;
+        };
+        assert_eq!(
+            args.server,
+            vec![
+                "https://a.example:6443".to_owned(),
+                "https://b.example:6443".to_owned()
+            ],
+            "config server list"
+        );
+    }
+
+    /// # Panics
+    /// Panics when CLI server flags do not override the configured server list.
+    #[test]
+    fn agent_server_flags_override_config_list() {
+        let file = tempfile::NamedTempFile::new();
+        assert!(file.is_ok(), "tempfile: {:?}", file.as_ref().err());
+        let Ok(file) = file else {
+            return;
+        };
+        let write = std::fs::write(
+            file.path(),
+            "agent:\n  server: [https://a.example:6443, https://b.example:6443]\n  server-ca-file: /config/ca.crt\n  token-file: /config/token\n  node-name: config-worker\n  node-ip: 192.0.2.20\n  data-dir: /config/data\n",
+        );
+        assert!(write.is_ok(), "write config: {write:?}");
+        let args = vec![
+            std::ffi::OsString::from("h3s"),
+            "agent".into(),
+            "--config".into(),
+            file.path().as_os_str().to_owned(),
+            "--server".into(),
+            "https://override.example:6443,https://second.example:6443".into(),
+        ];
+        let configured = configured_args(args);
+        assert!(configured.is_ok(), "configured args: {configured:?}");
+        let Ok(configured) = configured else {
+            return;
+        };
+        let parsed = Multicall::try_parse_from(configured);
+        assert!(parsed.is_ok(), "agent parse: {parsed:?}");
+        let Ok(Multicall::H3s(H3sCli {
+            command: Command::Agent(args),
+        })) = parsed
+        else {
+            return;
+        };
+        assert_eq!(
+            args.server,
+            vec![
+                "https://override.example:6443".to_owned(),
+                "https://second.example:6443".to_owned()
+            ],
+            "CLI server override"
+        );
     }
 }
