@@ -12,6 +12,7 @@
 //! notification. `LISTEN/NOTIFY` only wakes a watcher early; missing a
 //! notification costs latency, never an event.
 use std::{
+    future::Future,
     sync::Arc,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -23,6 +24,7 @@ use crate::*;
 
 /// Geode custody envelope marker; mirrors `geode::ENVELOPE`.
 const GEO_ENVELOPE: &[u8] = b"H3SGEO1:";
+const PRIMARY_CHECK: &str = "SELECT pg_is_in_recovery(), current_setting('transaction_read_only')";
 
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS registry_meta (
@@ -53,17 +55,56 @@ pub struct PostgresStore {
     secrets: Arc<dyn SecretsSealer>,
 }
 
+/// Drive the Postgres connection task and log a transport end without making
+/// connection loss a process panic.
+fn spawn_driver<F, E>(connection: F) -> tokio::task::JoinHandle<()>
+where
+    F: Future<Output = std::result::Result<(), E>> + Send + 'static,
+    E: std::fmt::Display + Send + 'static,
+{
+    tokio::spawn(async move {
+        if let Err(error) = connection.await {
+            eprintln!("postgres registry connection ended: {error}");
+        }
+    })
+}
+
+/// Refuse a hot standby or read-only transaction before schema writes.
+///
+/// # Errors
+/// Returns [`Error::Worker`] naming both `pg_is_in_recovery` and
+/// `transaction_read_only` when the server is not a writable primary.
+pub(crate) fn ensure_writable_primary(in_recovery: bool, read_only: &str) -> Result<()> {
+    if in_recovery || read_only.eq_ignore_ascii_case("on") {
+        return Err(Error::Worker(format!(
+            "postgres registry is a read-only replica (pg_is_in_recovery={in_recovery}, transaction_read_only={read_only}); refusing startup"
+        )));
+    }
+    Ok(())
+}
+
+/// Verify the connected Postgres server is writable before schema DDL.
+///
+/// # Errors
+/// Returns connection or query failures and refuses a read-only replica.
+async fn check_primary(client: &Client) -> Result<()> {
+    let row = client.query_one(PRIMARY_CHECK, &[]).await.map_err(db)?;
+    let in_recovery: bool = row.get(0);
+    let read_only: String = row.get(1);
+    ensure_writable_primary(in_recovery, &read_only)
+}
+
 impl PostgresStore {
     /// Connect to the registry named by a `postgres://` URL.
+    ///
+    /// # Errors
+    /// Rejects connection, read-only replica, schema and query failures.
     pub async fn open(url: &str) -> Result<Self> {
         let (client, connection) = tokio_postgres::connect(url, NoTls)
             .await
             .map_err(|e| Error::Worker(format!("postgres connect: {e}")))?;
-        tokio::spawn(async move {
-            if let Err(error) = connection.await {
-                eprintln!("postgres registry connection ended: {error}");
-            }
-        });
+        drop(spawn_driver(connection));
+        check_primary(&client).await?;
         let store = Self {
             client: Arc::new(tokio::sync::Mutex::new(client)),
             secrets: Arc::new(Unsealed),
@@ -120,6 +161,27 @@ fn open_row_value(sealer: &Arc<dyn SecretsSealer>, value: Vec<u8>) -> Result<Vec
     }
     Ok(value)
 }
+/// Compare an expected CAS revision with the stored object.
+///
+/// # Errors
+/// Returns the compare-and-set outcome for an expected revision and the
+/// currently stored object.
+fn validate_expected(
+    expected: Option<ResourceVersion>,
+    previous: Option<&StoredObject>,
+    key: &StoreKey,
+) -> Result<()> {
+    match (expected, previous) {
+        (None, Some(_)) => Err(Error::AlreadyExists(key.clone())),
+        (Some(_), None) => Err(Error::NotFound(key.clone())),
+        (Some(expected), Some(previous)) if previous.revision != expected => Err(Error::Conflict {
+            expected,
+            actual: previous.revision,
+        }),
+        _ => Ok(()),
+    }
+}
+
 fn revision_of(value: i64) -> Result<ResourceVersion> {
     u64::try_from(value).map_err(|_| Error::SchemaVersion(value))
 }
@@ -439,18 +501,14 @@ impl PostgresStore {
     ) -> Result<StoredObject> {
         let mut guard = self.client.lock().await;
         let tx = guard.transaction().await.map_err(db)?;
+        tx.query_one(
+            "SELECT revision FROM registry_meta WHERE singleton FOR UPDATE",
+            &[],
+        )
+        .await
+        .map_err(db)?;
         let previous = current(&tx, &obj.key).await?;
-        match (expected, previous.as_ref()) {
-            (None, Some(_)) => return Err(Error::AlreadyExists(obj.key)),
-            (Some(_), None) => return Err(Error::NotFound(obj.key)),
-            (Some(expected), Some(old)) if expected != old.revision => {
-                return Err(Error::Conflict {
-                    expected,
-                    actual: old.revision,
-                })
-            }
-            _ => {}
-        }
+        validate_expected(expected, previous.as_ref(), &obj.key)?;
         let kind = if delete {
             EventKind::Deleted
         } else if previous.is_some() {
@@ -600,6 +658,71 @@ fn now_ms() -> Result<i64> {
     i64::try_from(elapsed.as_millis())
         .map_err(|_| Error::Invalid("clock exceeds backend range".into()))
 }
+#[cfg(test)]
+mod unit_tests {
+    use super::*;
+
+    #[test]
+    /// Reject recovery and read-only states while accepting a writable primary.
+    ///
+    /// # Panics
+    /// Panics when a writable primary is refused or a replica is accepted.
+    fn writable_primary_refuses_recovery_and_read_only_status() {
+        assert!(ensure_writable_primary(false, "off").is_ok());
+        for (in_recovery, read_only) in [(false, "ON"), (false, "on"), (true, "off"), (true, "on")]
+        {
+            let error = ensure_writable_primary(in_recovery, read_only).unwrap_err();
+            let message = error.to_string();
+            assert!(message.contains("read-only replica"), "{message}");
+            assert!(message.contains("pg_is_in_recovery"), "{message}");
+            assert!(message.contains("transaction_read_only"), "{message}");
+        }
+    }
+
+    #[test]
+    /// Compare expected revisions across create, update, conflict and absence cases.
+    ///
+    /// # Panics
+    /// Panics when the CAS expectation check accepts or reports the wrong case.
+    fn validate_expected_covers_create_update_conflict_and_absence() {
+        let key = StoreKey::new("/registry/configmaps/default/a").unwrap();
+        let stored = StoredObject {
+            key: key.clone(),
+            value: b"one".to_vec(),
+            revision: 7,
+        };
+        assert!(validate_expected(None, None, &key).is_ok());
+        assert!(validate_expected(Some(7), Some(&stored), &key).is_ok());
+        assert!(matches!(
+            validate_expected(None, Some(&stored), &key),
+            Err(Error::AlreadyExists(_))
+        ));
+        assert!(matches!(
+            validate_expected(Some(7), None, &key),
+            Err(Error::NotFound(_))
+        ));
+        assert!(matches!(
+            validate_expected(Some(6), Some(&stored), &key),
+            Err(Error::Conflict {
+                expected: 6,
+                actual: 7
+            })
+        ));
+    }
+
+    #[tokio::test]
+    /// Complete the connection driver task for both clean end and transport error.
+    ///
+    /// # Panics
+    /// Panics when the connection driver task cannot be joined.
+    async fn driver_logs_connection_end_without_panicking() {
+        spawn_driver(async { Ok::<(), &str>(()) }).await.unwrap();
+        spawn_driver(async { Err::<(), &str>("fixture postgres disconnect") })
+            .await
+            .unwrap();
+    }
+}
+
 #[cfg(test)]
 mod live_tests {
     use super::*;
@@ -804,5 +927,55 @@ mod live_tests {
             matches!(loser, Error::Conflict { actual, .. } if actual == winner.revision),
             "{loser}"
         );
+    }
+
+    /// Two live connections concurrently update the same expected revision;
+    /// the meta-row lock must serialize them into one winner and one Conflict.
+    ///
+    /// # Panics
+    /// Panics when the two clients do not produce exactly one winner and one conflict.
+    #[tokio::test]
+    #[ignore = "needs a live Postgres"]
+    async fn concurrent_mutate_cas_conflicts_across_connections() {
+        reset().await;
+        let first = PostgresStore::open(&url()).await.unwrap();
+        let second = PostgresStore::open(&url()).await.unwrap();
+        let key = StoreKey::new(unique("concurrent")).unwrap();
+        let created = first.create(object(key.as_str(), "one")).await.unwrap();
+        let (left, right) = tokio::join!(
+            first.update(object(key.as_str(), "left"), created.revision),
+            second.update(object(key.as_str(), "right"), created.revision)
+        );
+        let left_conflict = matches!(&left, Err(Error::Conflict { .. }));
+        let right_conflict = matches!(&right, Err(Error::Conflict { .. }));
+        assert!(
+            left.is_ok() ^ right.is_ok() && left_conflict ^ right_conflict,
+            "expected one Ok and one Conflict, got ({left:?}, {right:?})"
+        );
+        let (winner, actual) = match (left, right) {
+            (Ok(winner), Err(Error::Conflict { actual, .. }))
+            | (Err(Error::Conflict { actual, .. }), Ok(winner)) => (winner, actual),
+            _ => unreachable!("asserted one winner and one conflict"),
+        };
+        assert_eq!(actual, winner.revision);
+        assert_eq!(first.get(&key).await.unwrap().unwrap().value, winner.value);
+    }
+
+    /// A hot standby / read-only replica URL is refused before schema writes.
+    ///
+    /// # Panics
+    /// Panics when the replica URL is absent or the read-only open unexpectedly succeeds.
+    #[tokio::test]
+    #[ignore = "needs H3S_POSTGRES_REPLICA_URL naming a live read-only replica"]
+    async fn read_only_replica_is_refused_before_schema() {
+        let replica = std::env::var("H3S_POSTGRES_REPLICA_URL")
+            .expect("H3S_POSTGRES_REPLICA_URL names the read-only replica");
+        let error = PostgresStore::open(&replica)
+            .await
+            .err()
+            .expect("a read-only replica must be refused");
+        let message = error.to_string();
+        assert!(message.contains("read-only replica"), "{message}");
+        assert!(message.contains("pg_is_in_recovery"), "{message}");
     }
 }

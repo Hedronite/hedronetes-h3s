@@ -2,6 +2,7 @@ mod common;
 use common::Server;
 use h3s_api::network::{NODE_CIDR_CONTROLLER_ID, NODE_CIDR_PATH};
 use serde_json::{json, Value};
+use std::{collections::BTreeSet, sync::Arc};
 
 fn node(name: &str) -> Value {
     json!({"apiVersion":"v1","kind":"Node","metadata":{"name":name}})
@@ -34,6 +35,105 @@ async fn assign(s: &Server, name: &str, cidr: &str) -> (u16, Value) {
     value["spec"] = json!({"podCIDR":cidr,"podCIDRs":[cidr]});
     s.json(s.admin(), "PUT", &format!("/api/v1/nodes/{name}"), value)
         .await
+}
+async fn assign_on(s: &Server, name: &str, cidr: &str) -> (u16, Value) {
+    let mut value = get(s, name).await;
+    if let Some(spec) = value.get_mut("spec") {
+        *spec = json!({"podCIDR":cidr,"podCIDRs":[cidr]});
+    }
+    s.json(s.admin(), "PUT", &format!("/api/v1/nodes/{name}"), value)
+        .await
+}
+
+/// Three shared APIs assign distinct node CIDRs concurrently through ledger retries.
+///
+/// # Panics
+///
+/// Panics when the shared fixture, Node creation or CIDR updates fail.
+#[tokio::test]
+async fn three_shared_apis_retry_distinct_node_cidrs_without_duplicates() {
+    let dir = tempfile::tempdir().unwrap();
+    let fixture = common::shared_registry(dir.path()).await;
+    assert!(fixture.is_some(), "shared registry fixture must open");
+    let Some((pki, store)) = fixture else {
+        return;
+    };
+    let config = || Some(("10.42.0.0/16".to_owned(), 24));
+    let first = Server::start_with_store(Arc::clone(&pki), Arc::clone(&store), config()).await;
+    let second = Server::start_with_store(Arc::clone(&pki), Arc::clone(&store), config()).await;
+    let third = Server::start_with_store(Arc::clone(&pki), Arc::clone(&store), config()).await;
+    for name in ["a", "b", "c"] {
+        let result = first
+            .json(first.admin(), "POST", "/api/v1/nodes", node(name))
+            .await;
+        assert_eq!(result.0, 201, "{}", result.1);
+    }
+    let (a, b, c) = tokio::join!(
+        assign_on(&first, "a", "10.42.10.0/24"),
+        assign_on(&second, "b", "10.42.11.0/24"),
+        assign_on(&third, "c", "10.42.12.0/24"),
+    );
+    for (result, expected) in [
+        (a, "10.42.10.0/24"),
+        (b, "10.42.11.0/24"),
+        (c, "10.42.12.0/24"),
+    ] {
+        assert_eq!(result.0, 200, "{}", result.1);
+        assert_eq!(
+            result.1.pointer("/spec/podCIDR").and_then(Value::as_str),
+            Some(expected)
+        );
+    }
+    let snapshot = ledger(&first).await;
+    let reservations = snapshot
+        .pointer("/reservations")
+        .and_then(Value::as_object)
+        .unwrap();
+    assert_eq!(reservations.len(), 3);
+    let unique: BTreeSet<_> = reservations.values().map(Value::as_str).collect();
+    assert_eq!(unique.len(), 3);
+}
+
+/// Three shared APIs contest one node CIDR and only one reservation wins cleanly.
+///
+/// # Panics
+///
+/// Panics when the shared fixture or Node CIDR requests fail unexpectedly.
+#[tokio::test]
+async fn three_shared_apis_reject_a_duplicate_node_cidr_without_500() {
+    let dir = tempfile::tempdir().unwrap();
+    let fixture = common::shared_registry(dir.path()).await;
+    assert!(fixture.is_some(), "shared registry fixture must open");
+    let Some((pki, store)) = fixture else {
+        return;
+    };
+    let config = || Some(("10.42.0.0/16".to_owned(), 24));
+    let first = Server::start_with_store(Arc::clone(&pki), Arc::clone(&store), config()).await;
+    let second = Server::start_with_store(Arc::clone(&pki), Arc::clone(&store), config()).await;
+    let third = Server::start_with_store(Arc::clone(&pki), Arc::clone(&store), config()).await;
+    for name in ["g", "h", "i"] {
+        let result = first
+            .json(first.admin(), "POST", "/api/v1/nodes", node(name))
+            .await;
+        assert_eq!(result.0, 201, "{}", result.1);
+    }
+    let (g, h, i) = tokio::join!(
+        assign_on(&first, "g", "10.42.20.0/24"),
+        assign_on(&second, "h", "10.42.20.0/24"),
+        assign_on(&third, "i", "10.42.20.0/24"),
+    );
+    let mut codes = vec![g.0, h.0, i.0];
+    codes.sort();
+    assert_eq!(codes, vec![200, 422, 422], "{g:?} {h:?} {i:?}");
+    let snapshot = ledger(&first).await;
+    assert_eq!(
+        snapshot
+            .pointer("/reservations")
+            .and_then(Value::as_object)
+            .unwrap()
+            .len(),
+        1
+    );
 }
 
 #[tokio::test]

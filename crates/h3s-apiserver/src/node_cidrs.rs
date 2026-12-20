@@ -11,6 +11,7 @@ use serde_json::Value;
 use std::sync::Arc;
 
 const KEY: &str = "/registry/h3s-node-cidrs/allocations";
+const ALLOCATION_RETRIES: usize = 32;
 fn invalid(message: &str) -> Failure {
     Failure::new(422, "Invalid", message)
 }
@@ -101,12 +102,11 @@ pub(crate) async fn initialize(
     }
     Ok(())
 }
-pub(crate) async fn admit(
-    store: &Arc<dyn Storage>,
-    configured: &NodeCidrAllocations,
-    value: &Value,
-    old: Option<&Value>,
-) -> Result<()> {
+/// Return a requested pod CIDR while enforcing immutability against the stored Node.
+///
+/// # Errors
+/// Returns a validation failure for malformed podCIDR fields or an immutable CIDR change.
+fn requested_cidr<'a>(value: &'a Value, old: Option<&Value>) -> Result<Option<&'a str>> {
     let cidr = node_cidr(value)?;
     if let Some(old) = old {
         if let Some(previous) = node_cidr(old)? {
@@ -115,22 +115,58 @@ pub(crate) async fn admit(
             }
         }
     }
-    let Some(cidr) = cidr else {
+    Ok(cidr)
+}
+
+/// Commit one ledger update, reporting a CAS conflict as retryable.
+///
+/// # Errors
+/// Returns serialization or non-conflict storage failures from the update.
+async fn update_ledger(
+    store: &Arc<dyn Storage>,
+    saved: &StoredObject,
+    state: NodeCidrAllocations,
+) -> Result<bool> {
+    let object = stored(saved.key.clone(), &serde_json::to_value(state)?)?;
+    match store.update(object, saved.revision).await {
+        Ok(_) => Ok(true),
+        Err(h3s_storage::Error::Conflict { .. }) => Ok(false),
+        Err(error) => Err(error.into()),
+    }
+}
+
+/// Record a Node pod CIDR in the durable ledger with bounded CAS retry.
+///
+/// # Errors
+/// Returns validation, contended-retry or storage failures.
+///
+/// # Panics
+/// Panics only when a Node request lacks the metadata name already validated by the request path.
+pub(crate) async fn admit(
+    store: &Arc<dyn Storage>,
+    configured: &NodeCidrAllocations,
+    value: &Value,
+    old: Option<&Value>,
+) -> Result<()> {
+    let Some(cidr) = requested_cidr(value, old)? else {
         return Ok(());
     };
-    let (saved, mut state) = load(store, configured).await?;
     let name = value["metadata"]["name"]
         .as_str()
         .expect("validated Node name");
-    if state.reserve(name, cidr).map_err(invalid)? {
-        store
-            .update(
-                stored(saved.key, &serde_json::to_value(state)?)?,
-                saved.revision,
-            )
-            .await?;
+    for _ in 0..ALLOCATION_RETRIES {
+        let (saved, mut state) = load(store, configured).await?;
+        if !state.reserve(name, cidr).map_err(invalid)?
+            || update_ledger(store, &saved, state).await?
+        {
+            return Ok(());
+        }
     }
-    Ok(())
+    Err(Failure::new(
+        409,
+        "Conflict",
+        "node CIDR allocation contended; retry",
+    ))
 }
 
 #[cfg(test)]
@@ -221,5 +257,23 @@ mod tests {
         assert_eq!(state.reservations.len(), 257);
         assert_eq!(state.next("node-0256").unwrap(), "172.17.0.0/24");
         assert_eq!(state.next("fresh").unwrap(), "172.17.1.0/24");
+    }
+
+    /// Return non-conflict ledger storage failures to the caller.
+    ///
+    /// # Panics
+    ///
+    /// Panics when the fixture store or ledger key cannot be created.
+    #[tokio::test]
+    async fn update_ledger_reports_non_conflict_storage_failures() {
+        let store: Arc<dyn Storage> = Arc::new(SqliteStore::open(":memory:").await.unwrap());
+        let configured = NodeCidrAllocations::new("10.42.0.0/16", 24).unwrap();
+        let missing = StoredObject {
+            key: key(KEY.into()).unwrap(),
+            value: Vec::new(),
+            revision: 0,
+        };
+        let outcome = update_ledger(&store, &missing, configured).await;
+        assert!(outcome.is_err(), "missing ledger update must fail");
     }
 }

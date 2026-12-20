@@ -401,21 +401,9 @@ impl Write<'_> {
         let k = named(self.target)?;
         let current = fetch(self.api, &k, "object not found").await?;
         let obj = object(current.clone())?;
+        let uid = object_uid(&obj);
         nodes::admit(self.user, self.target, self.verb, &obj, Some(&obj))?;
-        for (field, actual) in [
-            ("uid", obj["metadata"]["uid"].as_str().unwrap_or("")),
-            (
-                "resourceVersion",
-                obj["metadata"]["resourceVersion"].as_str().unwrap_or(""),
-            ),
-        ] {
-            if options["preconditions"][field]
-                .as_str()
-                .is_some_and(|v| v != actual)
-            {
-                return Err(Failure::new(409, "Conflict", "delete precondition failed"));
-            }
-        }
+        check_delete_preconditions(&options, &obj)?;
         if obj["metadata"]["finalizers"]
             .as_array()
             .is_some_and(|v| !v.is_empty())
@@ -429,16 +417,71 @@ impl Write<'_> {
         if self.target.resource.kind == "Namespace" {
             return delete_namespace(self.api, k, current, obj).await;
         }
-        if options["propagationPolicy"]
-            .as_str()
-            .is_some_and(|p| p != "Background")
-            || options["orphanDependents"] == true
-        {
-            return Err(Failure::new(422,"Invalid","only background deletion is implemented; foreground and orphan propagation are unsupported"));
-        }
+        check_delete_policy(&options)?;
         self.api.store.delete(&k, current.revision).await?;
+        services::release(&self.api.store, self.target.resource.kind, &uid).await?;
         Ok(success(200))
     }
+}
+
+/// Validate optional delete preconditions against the stored metadata.
+///
+/// # Errors
+/// Returns a conflict failure when a uid or resourceVersion precondition differs.
+fn check_delete_preconditions(options: &Value, obj: &Value) -> Result<()> {
+    let preconditions = options.get("preconditions");
+    for (field, actual) in [
+        (
+            "uid",
+            obj.pointer("/metadata/uid")
+                .and_then(Value::as_str)
+                .unwrap_or(""),
+        ),
+        (
+            "resourceVersion",
+            obj.pointer("/metadata/resourceVersion")
+                .and_then(Value::as_str)
+                .unwrap_or(""),
+        ),
+    ] {
+        if preconditions
+            .and_then(|value| value.get(field))
+            .and_then(Value::as_str)
+            .is_some_and(|value| value != actual)
+        {
+            return Err(Failure::new(409, "Conflict", "delete precondition failed"));
+        }
+    }
+    Ok(())
+}
+
+/// Reject delete propagation modes outside background deletion.
+///
+/// # Errors
+/// Returns an invalid failure for non-background propagation or orphan dependents.
+fn check_delete_policy(options: &Value) -> Result<()> {
+    let foreground = options
+        .get("propagationPolicy")
+        .and_then(Value::as_str)
+        .is_some_and(|policy| policy != "Background");
+    let orphan = options.get("orphanDependents").and_then(Value::as_bool) == Some(true);
+    if foreground || orphan {
+        return Err(Failure::new(
+            422,
+            "Invalid",
+            "only background deletion is implemented; foreground and orphan propagation are unsupported",
+        ));
+    }
+    Ok(())
+}
+
+/// Read the object UID without an indexing panic on malformed stored JSON.
+fn object_uid(obj: &Value) -> String {
+    obj.get("metadata")
+        .and_then(|metadata| metadata.get("uid"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_owned()
 }
 
 fn deletion_requested(obj: &Value) -> bool {

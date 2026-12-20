@@ -1,6 +1,6 @@
 //! Native agent enrollment. This API is the only owner of enrollment registry
 //! records; the supervisor and kubelet never receive registry access.
-use crate::{key, stored, Api, Failure, Result};
+use crate::{key, Api, Failure, Result};
 use axum::{
     body::{to_bytes, Body},
     http::Request,
@@ -38,6 +38,65 @@ struct Registration {
 }
 fn invalid() -> Failure {
     Failure::new(401, "Unauthorized", "invalid agent enrollment credentials")
+}
+
+/// Re-read a concurrently created enrollment record and verify its password.
+///
+/// # Errors
+/// Returns 409, 500 or 401 when the record is unavailable, malformed or carries a different password.
+async fn existing_registration(
+    store: &Arc<dyn h3s_storage::Storage>,
+    registry_key: &h3s_storage::StoreKey,
+    password: &str,
+) -> Result<()> {
+    let previous = store
+        .get(registry_key)
+        .await?
+        .ok_or_else(|| Failure::new(409, "Conflict", "enrollment was concurrently changed"))?;
+    let record: Registration = serde_json::from_slice(&previous.value)
+        .map_err(|_| Failure::new(500, "InternalError", "invalid enrollment record"))?;
+    if record.version != 1 {
+        return Err(Failure::new(
+            500,
+            "InternalError",
+            "unsupported enrollment record",
+        ));
+    }
+    if !matches(&record.password_hash, password) {
+        return Err(invalid());
+    }
+    Ok(())
+}
+
+/// Create an enrollment record or verify the winner of a concurrent create.
+///
+/// # Errors
+/// Returns storage or validation failures; an already-created record must match the password.
+///
+/// # Panics
+/// Panics only if the fixed enrollment registration record cannot serialize.
+async fn create_registration(
+    store: &Arc<dyn h3s_storage::Storage>,
+    registry_key: h3s_storage::StoreKey,
+    password: &str,
+) -> Result<bool> {
+    let record = Registration {
+        version: 1,
+        password_hash: digest(password),
+    };
+    let object = h3s_storage::StoredObject {
+        key: registry_key.clone(),
+        value: serde_json::to_vec(&record).expect("enrollment registration serializes"),
+        revision: 0,
+    };
+    match store.create(object).await {
+        Ok(_) => Ok(true),
+        Err(h3s_storage::Error::AlreadyExists(_)) => {
+            existing_registration(store, &registry_key, password).await?;
+            Ok(false)
+        }
+        Err(error) => Err(error.into()),
+    }
 }
 
 pub async fn join(api: &Api, request: Request<Body>) -> Result<Response> {
@@ -147,15 +206,13 @@ pub async fn join(api: &Api, request: Request<Body>) -> Result<Response> {
         .await
         .map_err(|_| Failure::new(500, "InternalError", "enrollment signer unavailable"))?
         .map_err(|_| Failure::new(400, "BadRequest", "invalid node CSR"))?;
-    if previous.is_none() {
-        let record = serde_json::to_value(Registration {
-            version: 1,
-            password_hash: digest(&joined.password),
-        })?;
-        api.store.create(stored(registry_key, &record)?).await?;
-    }
+    let created = if previous.is_none() {
+        create_registration(&api.store, registry_key, &joined.password).await?
+    } else {
+        false
+    };
     Ok((
-        if previous.is_none() {
+        if created {
             axum::http::StatusCode::CREATED
         } else {
             axum::http::StatusCode::OK
@@ -280,4 +337,78 @@ pub async fn serving(api: &Api, user: &h3s_auth::User, request: Request<Body>) -
         Json(h3s_api::ServingResponse { certificate_pem }),
     )
         .into_response())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::stored;
+
+    /// Cover create, duplicate-password verification and mismatched password rejection.
+    ///
+    /// # Panics
+    ///
+    /// Panics when the fixture store or enrollment record cannot be prepared.
+    #[tokio::test]
+    async fn create_registration_handles_existing_record_and_password_match() {
+        let store: Arc<dyn h3s_storage::Storage> =
+            Arc::new(h3s_storage::SqliteStore::open(":memory:").await.unwrap());
+        let registry_key = key("/registry/h3s-node-identities/worker".into()).unwrap();
+        assert!(matches!(
+            create_registration(&store, registry_key.clone(), "password").await,
+            Ok(true)
+        ));
+        assert!(matches!(
+            create_registration(&store, registry_key.clone(), "password").await,
+            Ok(false)
+        ));
+        let mismatch = create_registration(&store, registry_key, "other").await;
+        assert_eq!(mismatch.unwrap_err().code, 401);
+    }
+
+    /// Cover missing, corrupt, unsupported and mismatched enrollment records.
+    ///
+    /// # Panics
+    ///
+    /// Panics when the fixture store or enrollment records cannot be prepared.
+    #[tokio::test]
+    async fn existing_registration_rejects_missing_corrupt_version_and_password() {
+        let store: Arc<dyn h3s_storage::Storage> =
+            Arc::new(h3s_storage::SqliteStore::open(":memory:").await.unwrap());
+        let missing = key("/registry/h3s-node-identities/missing".into()).unwrap();
+        let error = existing_registration(&store, &missing, "password").await;
+        assert_eq!(error.unwrap_err().code, 409);
+        let corrupt = key("/registry/h3s-node-identities/corrupt".into()).unwrap();
+        let bad = stored(corrupt.clone(), &serde_json::json!({"wrong": true})).unwrap();
+        store.create(bad).await.unwrap();
+        let error = existing_registration(&store, &corrupt, "password").await;
+        assert_eq!(error.unwrap_err().code, 500);
+        let version = key("/registry/h3s-node-identities/version".into()).unwrap();
+        let record = serde_json::to_value(Registration {
+            version: 2,
+            password_hash: digest("password"),
+        })
+        .unwrap();
+        store
+            .create(stored(version.clone(), &record).unwrap())
+            .await
+            .unwrap();
+        let error = existing_registration(&store, &version, "password").await;
+        assert_eq!(error.unwrap_err().code, 500);
+        let mismatch = key("/registry/h3s-node-identities/mismatch".into()).unwrap();
+        let record = serde_json::to_value(Registration {
+            version: 1,
+            password_hash: digest("password"),
+        })
+        .unwrap();
+        store
+            .create(stored(mismatch.clone(), &record).unwrap())
+            .await
+            .unwrap();
+        let error = existing_registration(&store, &mismatch, "wrong").await;
+        assert_eq!(error.unwrap_err().code, 401);
+        assert!(existing_registration(&store, &mismatch, "password")
+            .await
+            .is_ok());
+    }
 }

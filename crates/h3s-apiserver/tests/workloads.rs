@@ -4,6 +4,7 @@ use http_body_util::BodyExt;
 use prost::Message;
 use prost_reflect::{DescriptorPool, DynamicMessage, Value as Pb};
 use serde_json::{json, Value};
+use std::{collections::BTreeSet, sync::Arc};
 
 fn pod(name: &str) -> Value {
     json!({"apiVersion":"v1","kind":"Pod","metadata":{"name":name},"spec":{"securityContext":{"runAsNonRoot":true,"runAsUser":65534,"seccompProfile":{"type":"RuntimeDefault"}},"containers":[{"name":"web","image":"example.invalid/web:v1","securityContext":{"allowPrivilegeEscalation":false,"capabilities":{"drop":["ALL"]}}}]}})
@@ -13,6 +14,81 @@ fn deployment(kind: &str, name: &str) -> Value {
 }
 fn service(name: &str) -> Value {
     json!({"apiVersion":"v1","kind":"Service","metadata":{"name":name},"spec":{"selector":{"app":"web"},"ports":[{"port":80}]}})
+}
+fn node_port_service(name: &str) -> Value {
+    json!({"apiVersion":"v1","kind":"Service","metadata":{"name":name},"spec":{"type":"NodePort","ports":[{"name":"http","port":80}]}})
+}
+
+/// Three shared APIs allocate six distinct ClusterIPs and NodePorts concurrently.
+///
+/// # Panics
+///
+/// Panics when the shared fixture or concurrent Service requests fail.
+#[tokio::test]
+async fn three_shared_apis_allocate_distinct_service_ips_and_node_ports() {
+    let dir = tempfile::tempdir().unwrap();
+    let fixture = common::shared_registry(dir.path()).await;
+    assert!(fixture.is_some(), "shared registry fixture must open");
+    let Some((pki, store)) = fixture else {
+        return;
+    };
+    let first = Server::start_with_store(Arc::clone(&pki), Arc::clone(&store), None).await;
+    first.namespace("team-a").await;
+    let second = Server::start_with_store(Arc::clone(&pki), Arc::clone(&store), None).await;
+    let third = Server::start_with_store(Arc::clone(&pki), Arc::clone(&store), None).await;
+    let path = "/api/v1/namespaces/team-a/services";
+    let (a, b, c, d, e, f) = tokio::join!(
+        first.json(first.admin(), "POST", path, node_port_service("a")),
+        second.json(second.admin(), "POST", path, node_port_service("b")),
+        third.json(third.admin(), "POST", path, node_port_service("c")),
+        first.json(first.admin(), "POST", path, node_port_service("d")),
+        second.json(second.admin(), "POST", path, node_port_service("e")),
+        third.json(third.admin(), "POST", path, node_port_service("f")),
+    );
+    let results = [a, b, c, d, e, f];
+    let mut ips = BTreeSet::new();
+    let mut ports = BTreeSet::new();
+    for (code, value) in results {
+        assert_eq!(code, 201, "{value}");
+        let ip = value
+            .pointer("/spec/clusterIP")
+            .and_then(Value::as_str)
+            .unwrap();
+        let port = value
+            .pointer("/spec/ports/0/nodePort")
+            .and_then(Value::as_u64)
+            .unwrap();
+        assert!((30000..=32767).contains(&port), "{port}");
+        assert!(ips.insert(ip.to_owned()), "duplicate ClusterIP {ip}");
+        assert!(ports.insert(port), "duplicate NodePort {port}");
+    }
+    assert_eq!(ips.len(), 6);
+    assert_eq!(ports.len(), 6);
+}
+
+/// ExternalName Services skip ClusterIP allocation and reject a requested IP.
+///
+/// # Panics
+///
+/// Panics when the Service fixture or API requests fail.
+#[tokio::test]
+async fn external_name_services_plan_without_ip_and_reject_an_ip() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = Server::start(dir.path()).await;
+    s.namespace("team-a").await;
+    let base = "/api/v1/namespaces/team-a/services";
+    let valid = json!({"apiVersion":"v1","kind":"Service","metadata":{"name":"external"},"spec":{"type":"ExternalName","externalName":"example.invalid"}});
+    let (code, created) = s.json(s.admin(), "POST", base, valid).await;
+    assert_eq!(code, 201, "{created}");
+    assert!(
+        created
+            .pointer("/spec/clusterIP")
+            .is_none_or(Value::is_null),
+        "{created}"
+    );
+    let invalid = json!({"apiVersion":"v1","kind":"Service","metadata":{"name":"external-ip"},"spec":{"type":"ExternalName","externalName":"example.invalid","clusterIP":"10.43.0.9"}});
+    let (code, rejected) = s.json(s.admin(), "POST", base, invalid).await;
+    assert_eq!(code, 422, "{rejected}");
 }
 
 #[tokio::test]
