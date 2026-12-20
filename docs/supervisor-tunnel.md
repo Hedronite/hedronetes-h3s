@@ -19,12 +19,13 @@ each stream. The transport preserves byte content and TCP-style half-close.
 The API establishes a second, mutually authenticated TLS connection through
 that byte stream before sending a kubelet request.
 
-**Current boundary:** the actual worker API serves process health and runtime
-readiness through authorized node proxy requests. `/healthz` returns 200;
-`/readyz` returns 503 while CRI/Pod execution is unfinished. Pod logs, exec,
-metrics, arbitrary proxy paths, and workload execution remain unimplemented.
-The worker reports RuntimeNotReady. An echo fixture in a transport test does
-not qualify as a functioning kubelet or workload.
+**Current boundary:** the private worker API serves `/healthz`, `/readyz`,
+`/containerLogs` and `/exec`; the public API exposes node-proxy health and
+readiness plus `pods/log` and `pods/exec` after RBAC checks. `/readyz` returns
+200 only when the configured CRI runtime and any enabled Service proxy are
+ready. Worker `/metrics`, arbitrary node-proxy paths and stdout/TTY streaming
+exec remain unimplemented; workload execution requires an explicit CRI
+endpoint and reports `RuntimeNotReady` without one.
 
 ## Private kubelet API
 
@@ -74,8 +75,12 @@ There is no additional external worker port to open.
 agent directory. It persists the separate key/CSR before signing, then validates
 and saves the returned certificate. Server/worker process restarts preserve it.
 A different node/CA, corrupt state, expired leaf or mismatched key fails without
-rewriting the saved identity. Serving certificates expire after one year;
-automatic renewal and hot reload remain unimplemented.
+rewriting the saved identity. Kubelet serving leaves expire after one year;
+automatic kubelet serving-certificate renewal, node/admin client-certificate
+rotation, and hot reload remain unimplemented. Separately, the API server's
+own serving leaf is renewed at server startup when it enters the final 30 days
+before expiry, keeping the cluster CA unchanged; see
+[`security-foundation.md`](security-foundation.md).
 
 ## Authentication and lifecycle
 
