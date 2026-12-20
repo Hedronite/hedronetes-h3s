@@ -83,15 +83,19 @@ pub(crate) fn ensure_writable_primary(in_recovery: bool, read_only: &str) -> Res
     Ok(())
 }
 
+/// Marker returned after the connected server passed the writable-primary check.
+struct WritablePrimary;
+
 /// Verify the connected Postgres server is writable before schema DDL.
 ///
 /// # Errors
 /// Returns connection or query failures and refuses a read-only replica.
-async fn check_primary(client: &Client) -> Result<()> {
+async fn check_primary(client: &Client) -> Result<WritablePrimary> {
     let row = client.query_one(PRIMARY_CHECK, &[]).await.map_err(db)?;
     let in_recovery: bool = row.get(0);
     let read_only: String = row.get(1);
-    ensure_writable_primary(in_recovery, &read_only)
+    let checked = ensure_writable_primary(in_recovery, &read_only);
+    checked.map(|()| WritablePrimary)
 }
 
 impl PostgresStore {

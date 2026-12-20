@@ -611,3 +611,50 @@ async fn bind(api: &Api, target: &Target, value: Value) -> Result<Response> {
     api.store.update(stored(k, &pod)?, revision).await?;
     Ok(success(201))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// # Panics
+    ///
+    /// Panics when UID extraction from metadata fails.
+    #[test]
+    fn object_uid_reads_metadata_uid() {
+        assert_eq!(object_uid(&json!({"metadata":{"uid":"abc"}})), "abc");
+        assert_eq!(object_uid(&json!({})), "");
+    }
+
+    /// # Panics
+    ///
+    /// Panics when delete preconditions accept a mismatch or reject a match.
+    #[test]
+    fn delete_preconditions_check_uid_and_resource_version() {
+        let obj = json!({"metadata":{"uid":"u","resourceVersion":"7"}});
+        assert!(check_delete_preconditions(&json!({}), &obj).is_ok());
+        let matching = json!({"preconditions":{"uid":"u","resourceVersion":"7"}});
+        assert!(check_delete_preconditions(&matching, &obj).is_ok());
+        let wrong_uid = json!({"preconditions":{"uid":"other"}});
+        let error = check_delete_preconditions(&wrong_uid, &obj).unwrap_err();
+        assert_eq!(error.code, 409);
+        let wrong_revision = json!({"preconditions":{"resourceVersion":"6"}});
+        let error = check_delete_preconditions(&wrong_revision, &obj).unwrap_err();
+        assert_eq!(error.code, 409);
+    }
+
+    /// # Panics
+    ///
+    /// Panics when delete propagation policy validation diverges from contract.
+    #[test]
+    fn delete_policy_allows_background_and_rejects_other_modes() {
+        assert!(check_delete_policy(&json!({})).is_ok());
+        assert!(check_delete_policy(&json!({"propagationPolicy":"Background"})).is_ok());
+        let foreground = json!({"propagationPolicy":"Foreground"});
+        assert_eq!(check_delete_policy(&foreground).unwrap_err().code, 422);
+        let orphan_policy = json!({"propagationPolicy":"Orphan"});
+        assert_eq!(check_delete_policy(&orphan_policy).unwrap_err().code, 422);
+        let orphan_flag = json!({"orphanDependents": true});
+        assert_eq!(check_delete_policy(&orphan_flag).unwrap_err().code, 422);
+        assert!(check_delete_policy(&json!({"orphanDependents": false})).is_ok());
+    }
+}

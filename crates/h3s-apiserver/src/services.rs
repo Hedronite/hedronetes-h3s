@@ -625,4 +625,133 @@ mod tests {
         let (_, ledger) = load_ledger(&store).await.unwrap();
         assert!(ledger.reservations.is_empty());
     }
+
+    /// # Panics
+    ///
+    /// Panics when the fixture ledger cannot be reserved or read.
+    #[test]
+    fn ledger_reservations_collects_other_owners_ips_and_ports() {
+        let mut ledger = Ledger::default();
+        ledger.reservations.insert(
+            "keep".into(),
+            Reservation {
+                cluster_ip: Some("10.43.0.2".into()),
+                node_ports: vec![30000],
+            },
+        );
+        ledger.reservations.insert(
+            "skip".into(),
+            Reservation {
+                cluster_ip: Some("10.43.0.3".into()),
+                node_ports: vec![30001],
+            },
+        );
+        ledger.reservations.insert(
+            "headless".into(),
+            Reservation {
+                cluster_ip: None,
+                node_ports: Vec::new(),
+            },
+        );
+        let (ips, ports) = ledger_reservations(&ledger, "skip").unwrap();
+        assert_eq!(ips, BTreeSet::from([Ipv4Addr::new(10, 43, 0, 2)]));
+        assert_eq!(ports, BTreeSet::from([30000]));
+    }
+
+    /// # Panics
+    ///
+    /// Panics when the in-memory registry or ledger setup fails.
+    #[tokio::test]
+    async fn release_only_removes_nonempty_service_reservations() {
+        let store: Arc<dyn Storage> =
+            Arc::new(h3s_storage::SqliteStore::open(":memory:").await.unwrap());
+        let mut ledger = Ledger::default();
+        ledger
+            .reservations
+            .insert("owned".into(), Reservation::default());
+        ledger
+            .reservations
+            .insert(String::new(), Reservation::default());
+        store.create(ledger_stored(&ledger)).await.unwrap();
+        release(&store, "ConfigMap", "owned").await.unwrap();
+        let (_, snapshot) = load_ledger(&store).await.unwrap();
+        assert_eq!(snapshot.reservations.len(), 2);
+        release(&store, "Service", "").await.unwrap();
+        let (_, snapshot) = load_ledger(&store).await.unwrap();
+        assert_eq!(snapshot.reservations.len(), 2);
+        release(&store, "Service", "owned").await.unwrap();
+        let (_, snapshot) = load_ledger(&store).await.unwrap();
+        assert!(!snapshot.reservations.contains_key("owned"));
+        assert!(snapshot.reservations.contains_key(""));
+    }
+
+    /// # Panics
+    ///
+    /// Panics when the fixture Service family policy does not match expectations.
+    #[test]
+    fn validate_family_accepts_only_ipv4_singlestack() {
+        let valid = json!({"ipFamilyPolicy":"SingleStack","ipFamilies":["IPv4"]});
+        assert!(validate_family(&valid).is_ok());
+        for spec in [
+            json!({"ipFamilyPolicy":"PreferDualStack","ipFamilies":["IPv4"]}),
+            json!({"ipFamilyPolicy":"SingleStack","ipFamilies":["IPv6"]}),
+        ] {
+            assert!(validate_family(&spec).is_err(), "{spec}");
+        }
+    }
+
+    /// # Panics
+    ///
+    /// Panics when filling or rejecting ClusterIP fields behaves unexpectedly.
+    #[test]
+    fn fill_cluster_ip_checks_existing_cluster_ips_and_writes_matching_fields() {
+        let mut mismatched = json!({"clusterIPs":["10.43.0.9"]});
+        assert!(fill_cluster_ip(&mut mismatched, "10.43.0.2").is_err());
+        let mut matching = json!({"clusterIPs":["10.43.0.2"]});
+        fill_cluster_ip(&mut matching, "10.43.0.2").unwrap();
+        assert_eq!(
+            matching.get("clusterIP").and_then(Value::as_str),
+            Some("10.43.0.2")
+        );
+        assert_eq!(matching.get("clusterIPs"), Some(&json!(["10.43.0.2"])));
+        let mut absent = json!({});
+        assert!(fill_cluster_ip(&mut absent, "10.43.0.2").is_ok());
+    }
+
+    /// # Panics
+    ///
+    /// Panics when ExternalName planning handles ClusterIP fields unexpectedly.
+    #[test]
+    fn external_name_plan_accepts_absent_ip_and_rejects_requested_ips() {
+        assert!(external_name_plan(&json!({})).is_ok());
+        assert!(external_name_plan(&json!({"clusterIP":"10.43.0.9"})).is_err());
+        assert!(external_name_plan(&json!({"clusterIPs":["10.43.0.9"]})).is_err());
+    }
+
+    /// # Panics
+    ///
+    /// Panics when reservation filtering or NodePort capture differs from expectations.
+    #[test]
+    fn reservation_for_spec_filters_headless_and_empty_ips_and_keeps_ports() {
+        let spec = json!({"clusterIP":"10.43.0.2"});
+        assert_eq!(
+            reservation_for_spec(&spec, vec![30000]),
+            Reservation {
+                cluster_ip: Some("10.43.0.2".into()),
+                node_ports: vec![30000],
+            }
+        );
+        for value in ["", "None"] {
+            let spec = json!({"clusterIP": value});
+            assert_eq!(reservation_for_spec(&spec, vec![]), Reservation::default());
+        }
+        let no_ip = json!({});
+        assert_eq!(
+            reservation_for_spec(&no_ip, vec![30001]),
+            Reservation {
+                cluster_ip: None,
+                node_ports: vec![30001],
+            }
+        );
+    }
 }
