@@ -2250,6 +2250,13 @@ mod tests {
             Err(h3s_certs::Error::Invalid("fixture".into()))
         )
         .is_err());
+        let denied =
+            || h3s_certs::Error::Io(std::io::Error::from(std::io::ErrorKind::PermissionDenied));
+        assert!(export_ca_result(&path, b"cluster-ca-pem", Err(denied())).is_err());
+        let large = private.join("large-ca.crt");
+        let large_ca = "x".repeat(4096);
+        ensure_ca_export(&large, &large_ca).unwrap();
+        ensure_ca_export(&large, &large_ca).unwrap();
     }
 
     fn write_shared_configs(
