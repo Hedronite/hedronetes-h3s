@@ -140,6 +140,9 @@ struct ServerArgs {
     /// Required PostgreSQL registry URL when --store=postgres.
     #[arg(long)]
     datastore_endpoint: Option<String>,
+    /// CA certificate file for PostgreSQL TLS verification modes.
+    #[arg(long)]
+    datastore_ca_file: Option<std::path::PathBuf>,
     /// Human-readable text or one-JSON-object-per-line logs.
     #[arg(long, value_enum, default_value = "text")]
     log_format: LogFormat,
@@ -394,6 +397,7 @@ fn allowed_config(command: &str, key: &str) -> bool {
                     | "node-cidr-mask-size"
                     | "disable-agent"
                     | "datastore-endpoint"
+                    | "datastore-ca-file"
                     | "disable"
                     | "traefik-http-port"
             ),
@@ -1009,7 +1013,11 @@ async fn run_server(args: ServerArgs) -> RunResult {
         "postgres" => {
             let endpoint =
                 postgres_endpoint.expect("postgres endpoint validated before opening store");
-            let store = h3s_storage::PostgresStore::open(endpoint).await?;
+            let store = h3s_storage::PostgresStore::open_with_tls(
+                endpoint,
+                args.datastore_ca_file.as_deref(),
+            )
+            .await?;
             match geode {
                 Some(sealer) => std::sync::Arc::new(store.with_secrets_sealer(sealer)),
                 None => std::sync::Arc::new(store),
@@ -1720,6 +1728,93 @@ mod tests {
         assert_eq!(postgres_endpoint("postgres", Some(url)).unwrap(), Some(url));
         assert_eq!(postgres_endpoint("sqlite", None).unwrap(), None);
         assert_eq!(postgres_secrets_dir(url), postgres_secrets_dir(url));
+    }
+
+    #[test]
+    /// Cover `--datastore-ca-file` CLI parsing.
+    ///
+    /// # Panics
+    /// Panics when parsing fails.
+    fn datastore_ca_file_flag_is_supported() {
+        let parsed = Multicall::try_parse_from([
+            "h3s",
+            "server",
+            "--store=postgres",
+            "--datastore-endpoint",
+            "postgres://h3s@127.0.0.1:5401/h3s?sslmode=verify-full",
+            "--datastore-ca-file",
+            "/tmp/ca.crt",
+        ])
+        .expect("parse server with datastore CA");
+        let Multicall::H3s(H3sCli {
+            command: Command::Server(args),
+        }) = parsed
+        else {
+            return;
+        };
+        assert_eq!(
+            args.datastore_ca_file.as_deref(),
+            Some(std::path::Path::new("/tmp/ca.crt"))
+        );
+    }
+
+    #[test]
+    /// Cover `config.yaml` `datastore-ca-file` wiring.
+    ///
+    /// # Panics
+    /// Panics when config injection fails.
+    fn datastore_ca_file_config_yaml_is_supported() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(
+            file.path(),
+            "server:\n  datastore-ca-file: /config/ca.crt\n",
+        )
+        .unwrap();
+        let raw = vec![
+            std::ffi::OsString::from("h3s"),
+            "server".into(),
+            "--config".into(),
+            file.path().as_os_str().to_owned(),
+        ];
+        let configured = configured_args(raw).unwrap();
+        let Multicall::H3s(H3sCli {
+            command: Command::Server(args),
+        }) = Multicall::try_parse_from(configured).unwrap()
+        else {
+            return;
+        };
+        assert_eq!(
+            args.datastore_ca_file.as_deref(),
+            Some(std::path::Path::new("/config/ca.crt"))
+        );
+    }
+
+    #[tokio::test]
+    /// Cover the Postgres store arm in `run_server` failing closed.
+    ///
+    /// # Panics
+    /// Panics when the refused connection is not reported.
+    async fn run_server_postgres_open_failure_returns_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let raw = vec![
+            std::ffi::OsString::from("h3s"),
+            "server".into(),
+            "--store=postgres".into(),
+            "--datastore-endpoint".into(),
+            "postgres://h3s@127.0.0.1:1/h3s?sslmode=disable".into(),
+            "--data-dir".into(),
+            dir.path().as_os_str().to_owned(),
+        ];
+        let parsed = Multicall::try_parse_from(raw).unwrap();
+        let Multicall::H3s(H3sCli {
+            command: Command::Server(args),
+        }) = parsed
+        else {
+            return;
+        };
+        let error = run_server(args).await.expect_err("postgres open failure");
+        let text = error.to_string();
+        assert!(text.contains("postgres connect"), "error: {text}");
     }
 
     #[test]

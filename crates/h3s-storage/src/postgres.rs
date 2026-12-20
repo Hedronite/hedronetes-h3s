@@ -13,6 +13,7 @@
 //! notification costs latency, never an event.
 use std::{
     future::Future,
+    path::Path,
     sync::Arc,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -104,17 +105,33 @@ impl PostgresStore {
     /// # Errors
     /// Rejects connection, read-only replica, schema and query failures.
     pub async fn open(url: &str) -> Result<Self> {
-        let (client, connection) = tokio_postgres::connect(url, NoTls)
-            .await
-            .map_err(|e| Error::Worker(format!("postgres connect: {e}")))?;
-        drop(spawn_driver(connection));
+        Self::open_with_tls(url, None).await
+    }
+
+    /// Connect using the DSN's `sslmode` policy and an optional CA file.
+    ///
+    /// The TLS handshake completes before the read-only replica check and any
+    /// schema DDL. Errors never include the DSN or password.
+    ///
+    /// # Errors
+    /// Rejects invalid `sslmode`/CA combinations, TLS or connection failures,
+    /// read-only replicas, schema and query failures.
+    pub async fn open_with_tls(url: &str, ca_file: Option<&Path>) -> Result<Self> {
+        let client = connect(url, ca_file).await?;
+        Self::initialize(client).await
+    }
+
+    /// Reject read-only replicas before running schema DDL and build the store.
+    ///
+    /// # Errors
+    /// Returns an error for a read-only replica or schema failure.
+    async fn initialize(client: Client) -> Result<Self> {
         check_primary(&client).await?;
         let store = Self {
             client: Arc::new(tokio::sync::Mutex::new(client)),
             secrets: Arc::new(Unsealed),
         };
-        store.schema().await?;
-        Ok(store)
+        store.schema().await.map(|()| store)
     }
 
     /// Run Secret payloads through custody (Geode) in addition to the registry.
@@ -153,6 +170,46 @@ fn db(error: tokio_postgres::Error) -> Error {
         None => Error::Worker(format!("postgres registry: {error}")),
     }
 }
+
+/// Prepare the TLS policy and open the Postgres connection.
+///
+/// # Errors
+/// Returns a worker error for invalid TLS configuration or connection failure.
+async fn connect(url: &str, ca_file: Option<&Path>) -> Result<Client> {
+    let prepared = crate::postgres_tls::prepare(url, ca_file).map_err(Error::Worker)?;
+    let tls =
+        crate::postgres_tls::build_client_config(prepared.mode, ca_file).map_err(Error::Worker)?;
+    match tls {
+        None => connect_plain(&prepared.dsn).await,
+        Some(config) => connect_tls(&prepared.dsn, config).await,
+    }
+}
+
+/// Connect without TLS after the DSN has been normalized to `sslmode=disable`.
+///
+/// # Errors
+/// Returns a worker error when the connection fails.
+async fn connect_plain(dsn: &str) -> Result<Client> {
+    let (client, connection) = tokio_postgres::connect(dsn, NoTls)
+        .await
+        .map_err(|e| Error::Worker(format!("postgres connect: {e}")))?;
+    drop(spawn_driver(connection));
+    Ok(client)
+}
+
+/// Connect with rustls using the selected certificate verifier.
+///
+/// # Errors
+/// Returns a worker error when the TLS handshake or connection fails.
+async fn connect_tls(dsn: &str, config: rustls::ClientConfig) -> Result<Client> {
+    let connector = tokio_postgres_rustls::MakeRustlsConnect::new(config);
+    let (client, connection) = tokio_postgres::connect(dsn, connector)
+        .await
+        .map_err(|e| Error::Worker(format!("postgres connect: {e}")))?;
+    drop(spawn_driver(connection));
+    Ok(client)
+}
+
 fn is_secret_key(key: &str) -> bool {
     key.strip_prefix("/registry/")
         .is_some_and(|tail| tail.split('/').next() == Some("secrets"))
@@ -794,6 +851,73 @@ mod unit_tests {
                 actual: 7
             })
         ));
+    }
+
+    #[tokio::test]
+    /// Invalid TLS configuration never echoes the DSN password.
+    ///
+    /// # Panics
+    /// Panics when an invalid configuration is accepted or leaks the password.
+    async fn open_with_tls_rejects_bad_configuration_without_echoing_password() {
+        let password = "sup3rsecret";
+        let ca = std::path::Path::new("/tmp/h3s-test-ca.pem");
+        let cases = [
+            (
+                format!("postgres://u:{password}@localhost/db?sslmode=bogus"),
+                None,
+            ),
+            (
+                format!("postgres://u:{password}@localhost/db?sslmode=verify-full"),
+                None,
+            ),
+            (
+                format!("postgres://u:{password}@localhost/db?sslmode=disable"),
+                Some(ca),
+            ),
+        ];
+        for (dsn, ca_file) in cases {
+            let error = match PostgresStore::open_with_tls(&dsn, ca_file).await {
+                Ok(_) => String::new(),
+                Err(error) => error.to_string(),
+            };
+            assert!(!error.is_empty(), "invalid TLS configuration must fail");
+            assert!(!error.contains(password), "password leaked: {error}");
+        }
+    }
+
+    #[tokio::test]
+    /// Connection failures never echo the DSN password.
+    ///
+    /// # Panics
+    /// Panics when a connection unexpectedly succeeds or leaks the password.
+    async fn open_with_tls_reports_connection_failures_without_echoing_password() {
+        let password = "sup3rsecret";
+        let connection_cases = [
+            (
+                format!("postgres://u:{password}@127.0.0.1:1/db?sslmode=disable"),
+                None,
+            ),
+            (
+                format!("postgres://u:{password}@127.0.0.1:1/db?sslmode=require"),
+                None,
+            ),
+            (
+                format!("postgres://u:{password}@localhost/db?sslmode=verify-full"),
+                Some(std::path::Path::new("/nonexistent/h3s-test-ca.pem")),
+            ),
+            (
+                format!("postgres://u:{password}@127.0.0.1:notaport/db?sslmode=disable"),
+                None,
+            ),
+        ];
+        for (dsn, ca_file) in connection_cases {
+            let error = match PostgresStore::open_with_tls(&dsn, ca_file).await {
+                Ok(_) => String::new(),
+                Err(error) => error.to_string(),
+            };
+            assert!(!error.is_empty(), "connection case must fail");
+            assert!(!error.contains(password), "password leaked: {error}");
+        }
     }
 
     #[tokio::test]
