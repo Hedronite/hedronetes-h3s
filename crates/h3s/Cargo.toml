@@ -16,6 +16,9 @@ path = "src/main.rs"
 clap.workspace = true
 rustls.workspace = true
 tokio.workspace = true
+tokio-util = { version = "0.7", features = ["rt"] }
+uuid = { version = "1", features = ["v4"] }
+k8s-openapi.workspace = true
 h3s-apiserver = { path = "../h3s-apiserver", version = "0.12.0" }
 h3s-certs = { path = "../h3s-certs", version = "0.12.0" }
 h3s-storage = { path = "../h3s-storage", version = "0.12.0" }
@@ -38,7 +41,6 @@ kube.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
 tonic = { version = "0.14.6", default-features = false, features = ["server", "router"] }
 tokio-stream = { version = "0.1", features = ["net"] }
-k8s-openapi.workspace = true
 http = "1"
 
 [lints]

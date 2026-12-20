@@ -6,6 +6,7 @@ use clap::{Args, Parser, Subcommand, ValueEnum};
 use rustls::pki_types::pem::PemObject;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+mod leader;
 mod runtime_inspect;
 
 const LONG_VERSION: &str = concat!(
@@ -1024,8 +1025,7 @@ async fn run_server(args: ServerArgs) -> RunResult {
     };
     // Bound the MVCC log before the API serves. A store error fails start.
     store.maintain(GC_WINDOW).await?;
-    tokio::spawn(maintain_forever(store.clone(), GC_WINDOW, GC_INTERVAL));
-    let api = h3s_apiserver::Api::new(store)
+    let api = h3s_apiserver::Api::new(store.clone())
         .await?
         .with_node_cidrs(&args.cluster_cidr, args.node_cidr_mask_size)
         .await?
@@ -1057,14 +1057,6 @@ async fn run_server(args: ServerArgs) -> RunResult {
     );
     let (traefik_on, servicelb_on) =
         parse_addons(&args.disable).map_err(|message| input_error(&message))?;
-    let gateway_listener = match traefik_on {
-        true => Some(tokio::net::TcpListener::bind((connect_ip, args.traefik_http_port)).await?),
-        false => None,
-    };
-    let gateway_local = match gateway_listener.as_ref() {
-        Some(listener) => Some(listener.local_addr()?),
-        None => None,
-    };
     let config = pki.kubeconfig(&endpoint, pki.admin())?;
     write_kubeconfig(&args.write_kubeconfig, &config)?;
     tracing::info!(
@@ -1075,94 +1067,28 @@ async fn run_server(args: ServerArgs) -> RunResult {
         "h3s server listening"
     );
     let observe = tokio::spawn(serve_observability(observe_listener, api.clone()));
-    let server = h3s_apiserver::serve(listener, pki.server_config()?, api.router(), async {
-        let _ = tokio::signal::ctrl_c().await;
-    });
-    // Every controller and the local agent is a supervised child: it restarts
-    // with backoff and never ends this process. Only the API and shutdown do.
-    let namespace_client =
-        client_for(&pki, &endpoint, h3s_controllers::NAMESPACE_CONTROLLER_ID).await?;
-    let ca_pem = pki.ca_pem().to_owned();
+    let shutdown = tokio_util::sync::CancellationToken::new();
+    let signals = tokio::spawn(leader::watch_shutdown(shutdown.clone()));
+    let leader_task = tokio::spawn(leader::run(
+        leader::LeaderConfig {
+            pki: std::sync::Arc::clone(&pki),
+            endpoint: endpoint.clone(),
+            node_name: node.as_ref().map(|(name, _)| name.clone()),
+            servicelb: servicelb_on,
+            traefik: traefik_on.then_some((connect_ip, args.traefik_http_port)),
+            store: std::sync::Arc::clone(&store),
+            timing: leader::Timing::default(),
+        },
+        shutdown.clone(),
+    ));
+    let server = h3s_apiserver::serve(
+        listener,
+        pki.server_config()?,
+        api.router(),
+        leader::server_shutdown(shutdown.clone(), leader_task),
+    );
+    // The local embedded agent is active-active and supervised on every server.
     let mut children = tokio::task::JoinSet::new();
-    children.spawn(supervise("namespace controller", move || {
-        h3s_controllers::run_namespace_controller(namespace_client.clone(), ca_pem.clone())
-    }));
-    macro_rules! controller {
-        ($name:literal, $id:expr, $run:path) => {{
-            let client = client_for(&pki, &endpoint, $id).await?;
-            children.spawn(supervise($name, move || $run(client.clone())));
-        }};
-    }
-    controller!(
-        "node CIDR controller",
-        h3s_controllers::NODE_CIDR_CONTROLLER_ID,
-        h3s_controllers::run_node_cidr_controller
-    );
-    controller!(
-        "endpoint controller",
-        h3s_controllers::ENDPOINT_CONTROLLER_ID,
-        h3s_controllers::run_endpoint_controller
-    );
-    controller!(
-        "deployment controller",
-        h3s_controllers::DEPLOYMENT_CONTROLLER_ID,
-        h3s_controllers::run_deployment_controller
-    );
-    controller!(
-        "replicaset controller",
-        h3s_controllers::REPLICASET_CONTROLLER_ID,
-        h3s_controllers::run_replicaset_controller
-    );
-    controller!(
-        "workload gc",
-        h3s_controllers::WORKLOAD_GC_ID,
-        h3s_controllers::run_workload_gc
-    );
-    // ServiceLB and Traefik ship default-on; --disable=traefik,servicelb
-    // takes each out before its client or listener exists.
-    if servicelb_on {
-        let client = client_for(&pki, &endpoint, h3s_controllers::SERVICELB_CONTROLLER_ID).await?;
-        let node_name = node.as_ref().map(|(name, _)| name.clone());
-        children.spawn(supervise("servicelb", move || {
-            h3s_controllers::run_servicelb(client.clone(), node_name.clone())
-        }));
-    }
-    if let Some(listener) = gateway_listener {
-        let client = client_for(&pki, &endpoint, h3s_controllers::TRAEFIK_CONTROLLER_ID).await?;
-        // The listener is non-cloneable; its controller owns it for the server
-        // lifetime. The server shutdown drops it with every other child.
-        children.spawn(async move {
-            if let Err(error) = h3s_controllers::run_traefik(client, listener).await {
-                eprintln!("traefik controller stopped: {error}");
-            }
-        });
-        if let Some(local) = gateway_local {
-            tracing::info!(gateway = %format!("http://{local}"), "h3s traefik listening");
-        }
-    }
-    let scheduler = client_for(&pki, &endpoint, h3s_scheduler::SCHEDULER_ID).await?;
-    children.spawn(supervise("scheduler", move || {
-        let client = scheduler.clone();
-        async move {
-            #[cfg(unix)]
-            {
-                let mut usr1 =
-                    tokio::signal::unix::signal(tokio::signal::unix::SignalKind::user_defined1())
-                        .expect("SIGUSR1");
-                tokio::select! {
-                    result = h3s_scheduler::run(client) => result,
-                    _ = usr1.recv() => {
-                        tracing::warn!("h3s scheduler received SIGUSR1; stopping for supervisor restart");
-                        Ok(())
-                    }
-                }
-            }
-            #[cfg(not(unix))]
-            {
-                h3s_scheduler::run(client).await
-            }
-        }
-    }));
     // Enrollment is polled alongside serving: awaiting it before the API is
     // driven would deadlock this process against its own TLS listener. The
     // agent may die and come back; the API does not follow it down.
@@ -1172,10 +1098,11 @@ async fn run_server(args: ServerArgs) -> RunResult {
             run_native_agent(config.clone())
         }));
     }
-    // Parent join: the API, whose shutdown future is Ctrl-C. Children are
-    // dropped with the process when it returns.
+    // API shutdown waits for leader children to stop and release the Lease.
     server.await?;
     observe.abort();
+    signals.abort();
+    shutdown.cancel();
     children.abort_all();
     Ok(())
 }
