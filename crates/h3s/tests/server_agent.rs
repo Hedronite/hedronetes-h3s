@@ -543,3 +543,64 @@ async fn second_server_on_the_same_registry_fails_closed() {
         .await
         .is_ok());
 }
+
+fn ca_failover_worker_args(dir: &Path, worker_dir: &Path, api_port: u16) -> Vec<String> {
+    let token_file = dir.join("runtime/server/node-token");
+    vec![
+        "agent".into(),
+        "--server".into(),
+        format!("https://127.0.0.1:1,https://127.0.0.1:{api_port}"),
+        "--token-file".into(),
+        token_file.display().to_string(),
+        "--data-dir".into(),
+        worker_dir.join("runtime").display().to_string(),
+        "--node-name".into(),
+        "ca-failover-worker".into(),
+        "--node-ip".into(),
+        "192.0.2.13".into(),
+        "--kubelet-port".into(),
+        port().to_string(),
+    ]
+}
+
+/// # Panics
+/// Panics when CA fetch failover or multi-endpoint agent enrollment fails.
+#[tokio::test]
+async fn agent_fetches_ca_and_enrolls_through_second_server_endpoint() {
+    let dir = tempfile::tempdir();
+    assert!(dir.is_ok(), "server root: {:?}", dir.as_ref().err());
+    let Ok(dir) = dir else {
+        return;
+    };
+    let worker_dir = tempfile::tempdir();
+    assert!(
+        worker_dir.is_ok(),
+        "worker root: {:?}",
+        worker_dir.as_ref().err()
+    );
+    let Ok(worker_dir) = worker_dir else {
+        return;
+    };
+    let api_port = port();
+    let mut server_args = server_args(dir.path(), api_port, port());
+    server_args.push("--disable-agent".into());
+    let mut server = Process::start(dir.path(), &server_args);
+    let client = client(dir.path(), &mut server).await;
+    let worker_args = ca_failover_worker_args(dir.path(), worker_dir.path(), api_port);
+    let mut worker = Process::start(worker_dir.path(), &worker_args);
+    let registered = node(&client, &mut worker, "ca-failover-worker", "192.0.2.13").await;
+    assert_eq!(
+        registered.metadata.name.as_deref(),
+        Some("ca-failover-worker"),
+        "node registered through second endpoint"
+    );
+    assert!(
+        worker_dir
+            .path()
+            .join("runtime/agent/server-ca.crt")
+            .is_file(),
+        "fetched CA persisted"
+    );
+    worker.assert_running();
+    server.assert_running();
+}

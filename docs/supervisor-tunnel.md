@@ -1,9 +1,14 @@
 # Supervisor WebSocket transport
 
-The native worker maintains a rustls WebSocket connection to
-`wss://<server>:6443/v1-h3s/connect`, negotiating `h3s.tunnel.v1`. Its certificate
-comes from native enrollment. No join token, administrator kubeconfig, browser
-Origin or user-selected node-name header is used for this connection.
+The native worker maintains one independent rustls WebSocket connection per
+configured API server endpoint at `wss://<server>:6443/v1-h3s/connect`,
+negotiating `h3s.tunnel.v1`. Each endpoint worker reconnects with independent
+1–30 second exponential backoff and resets after a connection stays up for at
+least a minute. Its certificate comes from native enrollment. No join token,
+administrator kubeconfig, browser Origin or user-selected node-name header is
+used for these connections. Because every surviving API server's Hub holds an
+active tunnel for the node, authorized `nodes/proxy` requests work through any
+surviving server without VIP session affinity or a broker.
 
 The transport multiplexes server-initiated byte streams for the worker's local
 kubelet service. The destination is the agent's own loopback TLS listener at
@@ -78,15 +83,17 @@ The API requires a verified certificate identifying `system:node:<name>` in
 `system:nodes`, a persisted native enrollment record, and a registered Node.
 Ordinary clients, administrators and valid but unenrolled node certificates
 cannot attach. Query parameters, Origin, unsupported/missing protocol headers,
-impersonation and bearer headers are rejected. Only one connection/reservation
-per node is permitted: duplicates get 409 until the earlier connection releases.
+impersonation and bearer headers are rejected. Only one connection/reservation per node per API server is permitted:
+duplicates get 409 until the earlier connection releases. A dropped server or
+closed tunnel releases its node reservation and active streams without affecting
+the other endpoint tunnels.
 
 TLS connection permits remain held across HTTP upgrade. API shutdown cancels
 upgraded sockets as well as ordinary HTTP connections. Failed upgrades,
 disconnects, malformed transport traffic and cancellation release the node
-reservation and its streams. The worker keeps its node identity, retries failed
-connections with 1–30 second exponential backoff, and resets the delay after a
-connection lasts at least a minute. Node/Lease heartbeats and tunnel I/O are
+reservation and its streams. Each endpoint worker keeps its node identity, retries failed connections with
+1–30 second exponential backoff, and resets the delay after a connection lasts
+at least a minute. Node/Lease heartbeats, Pod reconciliation and tunnel I/O are
 polled independently so either path can recover without starving the other.
 
 Both peers send WebSocket pings every ten seconds. Only a matching pong refreshes
@@ -117,8 +124,12 @@ The client uses its explicit pinned-CA rustls configuration.
 
 ## Verification and remaining work
 
-`cargo test -p h3s-apiserver --test supervisor --locked` uses actual TCP, rustls,
-WebSocket upgrades, the persisted API, native enrollment and real agent logic.
+`cargo test -p h3s-apiserver --test supervisor --locked` and the shared three-API
+bootstrap tests use actual TCP, rustls, WebSocket upgrades, the persisted API,
+native enrollment and real agent logic. The three-server test connects an agent
+with all three endpoints, verifies proxy health on all three simultaneously,
+drops the primary server, confirms its Hub reservation clears, and verifies the
+lease heartbeat and proxy health continue through the surviving endpoints.
 It verifies authentication/negotiation/duplicate denials; four concurrent streams
 each larger than their receive window; full duplex and half-close; no cross-talk;
 unknown-node and unavailable-target failures; admission capacity, stream churn

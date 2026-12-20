@@ -13,7 +13,11 @@ pub(crate) struct Snapshot {
     pub slices: List,
     pub nodes: List,
 }
-fn origin(endpoint: &Url, path: &str) -> Result<Url> {
+/// Validate an HTTPS API origin and join a fixed path.
+///
+/// # Errors
+/// Returns `Error::Invalid` for non-origin URLs or invalid paths.
+pub(crate) fn origin(endpoint: &Url, path: &str) -> Result<Url> {
     if endpoint.scheme() != "https"
         || endpoint.host_str().is_none()
         || endpoint.path() != "/"

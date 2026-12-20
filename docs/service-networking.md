@@ -2,10 +2,12 @@
 
 The server's local agent and each separate agent can run the native Service
 reconciler using `--service-proxy-nft /absolute/path/to/nft`. It uses the enrolled
-node's mTLS identity to list/watch Services, EndpointSlices and Nodes. The
-`h3s-service-discovery` role grants discovery reads to `system:nodes`; it grants
-no Service/EndpointSlice writes or Secret access. Node topology reads use the
-existing topology role. No privileged API credential is passed to the proxy.
+node's mTLS identity to list/watch Services, EndpointSlices and Nodes across the
+configured API endpoint list with sticky failover on transport errors and 5xx
+responses. The `h3s-service-discovery` role grants discovery reads to
+`system:nodes`; it grants no Service/EndpointSlice writes or Secret access. Node
+topology reads use the existing topology role. No privileged API credential is
+passed to the proxy.
 
 The reconciler handles IPv4 ClusterIP TCP/UDP Services and concrete EndpointSlice
 ports, including named target ports resolved by the EndpointSlice controller.
@@ -32,9 +34,9 @@ shell interpolation, include files or packet marks are used. The proxy routes
 host and Pod Service traffic, balances new connections, masquerades non-Pod
 sources and self-hairpin connections, and preserves ordinary cross-node Pod
 source addresses. Periodic comparison ignores counters/handles but repairs
-owned rule drift, table flushes and deletion. API loss preserves the last valid
-rules; process shutdown also retains the table. After process restart, readiness
-waits for a fresh API snapshot. Established conntrack flows can outlive a backend
+owned rule drift, table flushes and deletion. API loss or failover between endpoints preserves the last valid rules; process
+shutdown also retains the table. After process restart, readiness waits for a
+fresh API snapshot from a healthy endpoint. Established conntrack flows can outlive a backend
 change; a new connection is the membership-change test.
 
 Private generated rules live in the agent's `service-proxy/rules.nft` with a

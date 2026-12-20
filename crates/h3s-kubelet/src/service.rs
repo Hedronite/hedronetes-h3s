@@ -24,6 +24,20 @@ struct Serving {
     csr_pem: String,
     certificate_pem: Option<String>,
 }
+/// # Errors
+/// Returns transport, status or response decoding failures from serving certificate issuance.
+async fn fetch_serving(agent: &Agent, csr_pem: &str) -> Result<h3s_api::ServingResponse> {
+    let request = serde_json::json!({"csr_pem": csr_pem});
+    let (code, value) = agent
+        .request_with(reqwest::Method::POST, "v1-h3s/serving", Some(request), true)
+        .await?;
+    if code != 200 {
+        return Err(Error::Status(code));
+    }
+    serde_json::from_value(value)
+        .map_err(|error| Error::Io(std::io::Error::new(std::io::ErrorKind::InvalidData, error)))
+}
+
 /// Caller holds the agent directory's lifetime process lock.
 pub async fn configuration(agent: &Agent) -> Result<rustls::ServerConfig> {
     let path = agent.agent_dir.join("serving.json");
@@ -53,25 +67,7 @@ pub async fn configuration(agent: &Agent) -> Result<rustls::ServerConfig> {
         ));
     }
     if state.certificate_pem.is_none() {
-        let response = agent
-            .client
-            .post(
-                agent
-                    .endpoint
-                    .join("v1-h3s/serving")
-                    .expect("fixed serving path"),
-            )
-            .json(&h3s_api::ServingRequest {
-                csr_pem: state.csr_pem.clone(),
-            })
-            .send()
-            .await?;
-        let (code, value) = crate::body(response).await?;
-        if code != 200 {
-            return Err(Error::Status(code));
-        }
-        let certificate: h3s_api::ServingResponse = serde_json::from_value(value)
-            .map_err(|_| Error::Configuration("invalid serving certificate response"))?;
+        let certificate = fetch_serving(agent, &state.csr_pem).await?;
         let identity = Identity::from_pem(
             certificate.certificate_pem.clone(),
             state.private_key_pem.clone(),
@@ -313,5 +309,283 @@ async fn exec_sync(
             ),
         ),
         Err(_) => text(502, "exec failed\n"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn runtime(root: &std::path::Path) -> Option<runtime::Runtime> {
+        runtime::Runtime::new(
+            "unix:///nonexistent/h3s-cri.sock".into(),
+            root.join("pods"),
+            None,
+            "youki".into(),
+        )
+        .ok()
+    }
+
+    fn pairs(items: &[(&str, &str)]) -> Vec<(String, String)> {
+        items
+            .iter()
+            .map(|(key, value)| ((*key).to_owned(), (*value).to_owned()))
+            .collect()
+    }
+
+    /// # Panics
+    /// Panics when container log validation returns the wrong status.
+    #[test]
+    fn container_logs_validates_method_runtime_and_query() {
+        let dir = tempfile::tempdir();
+        assert!(dir.is_ok(), "tempdir: {:?}", dir.as_ref().err());
+        let Ok(dir) = dir else {
+            return;
+        };
+        let runtime = runtime(dir.path());
+        assert!(runtime.is_some(), "runtime fixture");
+        let Some(runtime) = runtime else {
+            return;
+        };
+        let ok = pairs(&[("uid", "u"), ("container", "c")]);
+        assert_eq!(
+            container_logs("POST".into(), &ok, Some(&runtime)).status(),
+            405
+        );
+        assert_eq!(container_logs("GET".into(), &ok, None).status(), 501);
+        let cases = [
+            (pairs(&[("uid", "a"), ("uid", "b")]), 400),
+            (pairs(&[("other", "x")]), 400),
+            (pairs(&[("uid", "../x"), ("container", "c")]), 400),
+            (
+                pairs(&[("uid", "u"), ("container", "c"), ("attempt", "x")]),
+                400,
+            ),
+            (
+                pairs(&[("uid", "u"), ("container", "c"), ("tailLines", "x")]),
+                400,
+            ),
+            (ok, 404),
+        ];
+        for (query, expected) in cases {
+            assert_eq!(
+                container_logs("GET".into(), &query, Some(&runtime)).status(),
+                expected,
+                "query status for {query:?}"
+            );
+        }
+    }
+
+    fn exec_error_cases(ok: Vec<(String, String)>) -> Vec<(Vec<(String, String)>, u16)> {
+        vec![
+            (
+                pairs(&[("containerId", "a"), ("containerId", "b"), ("command", "x")]),
+                400,
+            ),
+            (
+                pairs(&[
+                    ("containerId", "a"),
+                    ("timeoutSeconds", "1"),
+                    ("timeoutSeconds", "2"),
+                    ("command", "x"),
+                ]),
+                400,
+            ),
+            (
+                pairs(&[
+                    ("containerId", "a"),
+                    ("timeoutSeconds", "0"),
+                    ("command", "x"),
+                ]),
+                400,
+            ),
+            (pairs(&[("containerId", "a"), ("command", "")]), 400),
+            (pairs(&[("containerId", "a"), ("other", "x")]), 400),
+            (pairs(&[("command", "x")]), 400),
+            (ok, 502),
+        ]
+    }
+
+    /// # Panics
+    /// Panics when exec validation returns the wrong status.
+    #[tokio::test]
+    async fn exec_sync_validates_method_runtime_and_query() {
+        let dir = tempfile::tempdir();
+        assert!(dir.is_ok(), "tempdir: {:?}", dir.as_ref().err());
+        let Ok(dir) = dir else {
+            return;
+        };
+        let runtime = runtime(dir.path());
+        assert!(runtime.is_some(), "runtime fixture");
+        let Some(runtime) = runtime else {
+            return;
+        };
+        let ok = pairs(&[("containerId", "c"), ("command", "true")]);
+        assert_eq!(
+            exec_sync("GET".into(), &ok, Some(&runtime)).await.status(),
+            405
+        );
+        assert_eq!(exec_sync("POST".into(), &ok, None).await.status(), 501);
+        for (query, expected) in exec_error_cases(ok) {
+            assert_eq!(
+                exec_sync("POST".into(), &query, Some(&runtime))
+                    .await
+                    .status(),
+                expected,
+                "exec status for {query:?}"
+            );
+        }
+    }
+    fn tls_client(pki: &h3s_certs::ClusterPki) -> Option<reqwest::Client> {
+        let cert = reqwest::Certificate::from_pem(pki.ca_pem().as_bytes()).ok()?;
+        reqwest::Client::builder()
+            .https_only(true)
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .tls_certs_only([cert])
+            .build()
+            .ok()
+    }
+
+    async fn serve_status(
+        pki: &h3s_certs::ClusterPki,
+        status_line: &'static str,
+        body: &'static str,
+    ) -> Option<String> {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.ok()?;
+        let address = listener.local_addr().ok()?;
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(pki.server_config().ok()?));
+        tokio::spawn(async move {
+            let Ok((stream, _)) = listener.accept().await else {
+                return;
+            };
+            let Ok(mut tls) = acceptor.accept(stream).await else {
+                return;
+            };
+            let mut buffer = [0u8; 4096];
+            drop(tokio::io::AsyncReadExt::read(&mut tls, &mut buffer).await);
+            let response = format!(
+                "HTTP/1.1 {status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            drop(tokio::io::AsyncWriteExt::write_all(&mut tls, response.as_bytes()).await);
+            drop(tokio::io::AsyncWriteExt::shutdown(&mut tls).await);
+        });
+        Some(format!("https://{address}/"))
+    }
+
+    async fn agent_for_status(
+        pki: &h3s_certs::ClusterPki,
+        dir: &std::path::Path,
+        status_line: &'static str,
+        body: &'static str,
+    ) -> Option<Agent> {
+        let endpoint = serve_status(pki, status_line, body).await?;
+        let client = tls_client(pki)?;
+        crate::test_agent(dir, Some(&endpoint), client)
+    }
+
+    /// # Panics
+    /// Panics when configuration accepts wrong node/CA state or an unavailable serving API.
+    #[tokio::test]
+    async fn configuration_rejects_wrong_node_and_unavailable_serving_api() {
+        let dir = tempfile::tempdir();
+        assert!(dir.is_ok(), "tempdir: {:?}", dir.as_ref().err());
+        let Ok(dir) = dir else {
+            return;
+        };
+        let client = reqwest::Client::builder()
+            .https_only(true)
+            .no_proxy()
+            .build();
+        assert!(
+            client.is_ok(),
+            "client fixture: {:?}",
+            client.as_ref().err()
+        );
+        let Ok(client) = client else {
+            return;
+        };
+        let Some(agent) = crate::test_agent(dir.path(), None, client.clone()) else {
+            return;
+        };
+        let wrong = serde_json::json!({"version":1,"node":"other","ca_pem":"","private_key_pem":"","csr_pem":"","certificate_pem":null});
+        let write = std::fs::write(dir.path().join("serving.json"), wrong.to_string());
+        assert!(write.is_ok(), "write serving fixture: {write:?}");
+        let result = configuration(&agent).await;
+        assert!(result.is_err(), "wrong serving node rejected");
+        let fresh = tempfile::tempdir();
+        assert!(fresh.is_ok(), "fresh tempdir: {:?}", fresh.as_ref().err());
+        let Ok(fresh) = fresh else {
+            return;
+        };
+        let Some(fresh_agent) = crate::test_agent(fresh.path(), None, client) else {
+            return;
+        };
+        let result = configuration(&fresh_agent).await;
+        assert!(result.is_err(), "unavailable serving API rejected");
+        let direct = fetch_serving(&fresh_agent, "csr").await;
+        assert!(direct.is_err(), "fetch_serving fails without endpoints");
+    }
+
+    /// # Panics
+    /// Panics when fetch_serving accepts a non-success HTTP status.
+    #[tokio::test]
+    async fn fetch_serving_rejects_non_success_status() {
+        let root = tempfile::tempdir();
+        assert!(root.is_ok(), "pki root: {:?}", root.as_ref().err());
+        let Ok(root) = root else {
+            return;
+        };
+        let pki = h3s_certs::ClusterPki::open_or_create(
+            &root.path().join("tls"),
+            &["localhost".into(), "127.0.0.1".into()],
+        );
+        assert!(pki.is_ok(), "pki fixture: {:?}", pki.as_ref().err());
+        let Ok(pki) = pki else {
+            return;
+        };
+        let agent = agent_for_status(&pki, root.path(), "500 Internal Server Error", "{}").await;
+        assert!(agent.is_some(), "500 fixture");
+        let Some(agent) = agent else {
+            return;
+        };
+        let error = fetch_serving(&agent, "csr").await;
+        assert!(
+            matches!(error, Err(Error::Status(500))),
+            "500 status rejected: {:?}",
+            error.as_ref().err().map(ToString::to_string)
+        );
+    }
+
+    /// # Panics
+    /// Panics when fetch_serving does not parse a successful certificate response.
+    #[tokio::test]
+    async fn fetch_serving_parses_certificate() {
+        let root = tempfile::tempdir();
+        assert!(root.is_ok(), "pki root: {:?}", root.as_ref().err());
+        let Ok(root) = root else {
+            return;
+        };
+        let pki = h3s_certs::ClusterPki::open_or_create(
+            &root.path().join("tls"),
+            &["localhost".into(), "127.0.0.1".into()],
+        );
+        assert!(pki.is_ok(), "pki fixture: {:?}", pki.as_ref().err());
+        let Ok(pki) = pki else {
+            return;
+        };
+        let agent =
+            agent_for_status(&pki, root.path(), "200 OK", r#"{"certificate_pem":"cert"}"#).await;
+        assert!(agent.is_some(), "200 fixture");
+        let Some(agent) = agent else {
+            return;
+        };
+        let response = fetch_serving(&agent, "csr").await;
+        assert_eq!(
+            response.ok().map(|response| response.certificate_pem),
+            Some("cert".into()),
+            "certificate parsed"
+        );
     }
 }

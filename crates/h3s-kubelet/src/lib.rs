@@ -6,20 +6,31 @@
 mod capacity;
 mod dns;
 pub use dns::ClusterDns;
+pub use servers::normalize_servers;
 mod inputs;
 mod pod;
 mod probe;
 mod runtime;
 pub mod runtime_class;
+mod servers;
 mod service;
 mod volumes;
+use h3s_api::endpoint::EndpointSelector;
 use h3s_api::{JoinRequest, JoinResponse};
 use h3s_auth::bootstrap::{random_secret, valid_password, valid_token};
 use h3s_certs::{private, Identity};
 use reqwest::{Client, Method, Url};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::{fs, io::Read, net::IpAddr, path::PathBuf, sync::Arc, time::Duration};
+use servers::{failover_request, retryable_method, Endpoints};
+use std::{
+    fs,
+    io::Read,
+    net::IpAddr,
+    path::PathBuf,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 
 pub const CRATE_NAME: &str = env!("CARGO_PKG_NAME");
 #[derive(Debug, thiserror::Error)]
@@ -45,7 +56,8 @@ pub enum Error {
 type Result<T> = std::result::Result<T, Error>;
 #[derive(Clone)]
 pub struct Config {
-    pub server: String,
+    /// Ordered HTTPS server origins; the first is the initial bootstrap endpoint.
+    pub servers: Vec<String>,
     pub ca_file: PathBuf,
     pub node_name: String,
     pub node_ip: IpAddr,
@@ -63,7 +75,8 @@ pub struct Config {
 #[serde(deny_unknown_fields)]
 struct Enrollment {
     version: u32,
-    server: String,
+    #[serde(rename = "server")]
+    _server: String,
     node_name: String,
     ca_pem: String,
     private_key_pem: String,
@@ -74,11 +87,12 @@ struct Enrollment {
 pub struct Agent {
     _lock: fs::File,
     client: Client,
-    endpoint: Url,
+    endpoints: Vec<Url>,
+    selector: Mutex<EndpointSelector>,
     name: String,
     ip: IpAddr,
     tunnel_tls: Arc<rustls::ClientConfig>,
-    tunnel_url: String,
+    tunnel_urls: Vec<String>,
     ca_pem: String,
     agent_dir: PathBuf,
     kubelet_port: std::sync::atomic::AtomicU16,
@@ -132,6 +146,30 @@ async fn body(mut response: reqwest::Response) -> Result<(u16, Value)> {
     let value = serde_json::from_slice(&data).map_err(|_| invalid("API did not return JSON"))?;
     Ok((code, value))
 }
+/// Send one HTTP request to a chosen endpoint and decode its JSON body.
+///
+/// # Errors
+/// Returns invalid path, transport or response decoding errors.
+async fn send_request(
+    client: Client,
+    endpoint: Url,
+    method: Method,
+    path: String,
+    value: Option<Value>,
+) -> Result<(u16, Value)> {
+    let Ok(url) = endpoint.join(&path) else {
+        return Err(invalid("invalid API path"));
+    };
+    let mut request = client.request(method, url);
+    if let Some(value) = value {
+        request = request.json(&value);
+    }
+    match request.send().await {
+        Ok(response) => body(response).await,
+        Err(error) => Err(Error::Transport(error)),
+    }
+}
+
 impl Agent {
     pub async fn connect(config: Config) -> Result<Self> {
         if let Some(nft) = &config.service_proxy_nft {
@@ -139,7 +177,8 @@ impl Agent {
                 return Err(invalid("service proxy requires an absolute nft executable"));
             }
         }
-        let endpoint = endpoint(&config.server)?;
+        let endpoints = Endpoints::parse(&config.servers)?;
+        let endpoint = endpoints.primary();
         if !h3s_api::valid_node_name(&config.node_name) {
             return Err(invalid("invalid node name"));
         }
@@ -172,7 +211,7 @@ impl Agent {
             let (private_key_pem, csr_pem) = h3s_certs::node_key_and_csr()?;
             let value = Enrollment {
                 version: 1,
-                server: endpoint.to_string(),
+                _server: endpoint.to_string(),
                 node_name: config.node_name.clone(),
                 ca_pem: ca.clone(),
                 private_key_pem,
@@ -189,13 +228,15 @@ impl Agent {
             value
         };
         if enrollment.version != 1
-            || enrollment.server != endpoint.as_str()
             || enrollment.node_name != config.node_name
             || enrollment.ca_pem != ca
             || !valid_password(&enrollment.password)
         {
-            return Err(invalid("agent identity belongs to a different server, CA or node, or has an unsupported format"));
+            return Err(invalid(
+                "agent identity belongs to a different CA or node, or has an unsupported format",
+            ));
         }
+        let selector = Mutex::new(EndpointSelector::new(endpoints.urls().len()));
         if enrollment.certificate_pem.is_none() {
             let token = config
                 .token
@@ -203,18 +244,40 @@ impl Agent {
                 .filter(|v| valid_token(v))
                 .ok_or_else(|| invalid("initial enrollment requires a valid join token"))?;
             let anonymous = builder().tls_certs_only([ca_cert]).build()?;
-            let joined = JoinRequest {
-                node_name: config.node_name.clone(),
-                password: enrollment.password.clone(),
-                csr_pem: enrollment.csr_pem.clone(),
-            };
-            let response = anonymous
-                .post(endpoint.join("v1-h3s/join").expect("fixed path"))
-                .bearer_auth(token)
-                .json(&joined)
-                .send()
-                .await?;
-            let (code, value) = body(response).await?;
+            let token = token.to_owned();
+            let node_name = config.node_name.clone();
+            let password = enrollment.password.clone();
+            let csr_pem = enrollment.csr_pem.clone();
+            let joined = failover_request(&selector, true, |index| {
+                let anonymous = anonymous.clone();
+                let endpoint = endpoints.urls().get(index).cloned();
+                let token = token.clone();
+                let request = JoinRequest {
+                    node_name: node_name.clone(),
+                    password: password.clone(),
+                    csr_pem: csr_pem.clone(),
+                };
+                async move {
+                    let Some(endpoint) = endpoint else {
+                        return Err(invalid("missing server endpoint"));
+                    };
+                    let Ok(url) = endpoint.join("v1-h3s/join") else {
+                        return Err(invalid("invalid join path"));
+                    };
+                    match anonymous
+                        .post(url)
+                        .bearer_auth(token)
+                        .json(&request)
+                        .send()
+                        .await
+                    {
+                        Ok(response) => body(response).await,
+                        Err(error) => Err(Error::Transport(error)),
+                    }
+                }
+            })
+            .await?;
+            let (code, value) = joined;
             if !matches!(code, 200 | 201) {
                 return Err(Error::Status(code));
             }
@@ -238,10 +301,7 @@ impl Agent {
         )?;
         let tls = h3s_certs::node_client_config(&ca, &identity, &config.node_name)?;
         let client = builder().tls_backend_preconfigured(tls.clone()).build()?;
-        let mut tunnel_endpoint = endpoint.join("v1-h3s/connect").expect("fixed tunnel path");
-        tunnel_endpoint
-            .set_scheme("wss")
-            .map_err(|_| invalid("tunnel URL scheme"))?;
+        let tunnel_urls = endpoints.tunnel_urls()?;
         Ok(Self {
             runtime: config
                 .runtime_endpoint
@@ -260,15 +320,42 @@ impl Agent {
             proxy_ready: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             _lock: lock,
             client,
-            endpoint,
+            endpoints: endpoints.urls().to_vec(),
+            selector,
             name: config.node_name,
             ip: config.node_ip,
             tunnel_tls: Arc::new(tls),
-            tunnel_url: tunnel_endpoint.to_string(),
+            tunnel_urls,
             ca_pem: ca,
             agent_dir: dir,
             kubelet_port: std::sync::atomic::AtomicU16::new(config.kubelet_port),
         })
+    }
+    /// Send a request through the sticky endpoint failover selector.
+    ///
+    /// # Errors
+    /// Returns invalid path, transport or response decoding errors.
+    async fn request_with(
+        &self,
+        method: Method,
+        path: &str,
+        value: Option<Value>,
+        retry: bool,
+    ) -> Result<(u16, Value)> {
+        failover_request(&self.selector, retry, |index| {
+            let client = self.client.clone();
+            let endpoint = self.endpoints.get(index).cloned();
+            let method = method.clone();
+            let path = path.to_owned();
+            let value = value.clone();
+            async move {
+                let Some(endpoint) = endpoint else {
+                    return Err(invalid("missing server endpoint"));
+                };
+                send_request(client, endpoint, method, path, value).await
+            }
+        })
+        .await
     }
     async fn request(
         &self,
@@ -276,13 +363,8 @@ impl Agent {
         path: &str,
         value: Option<Value>,
     ) -> Result<(u16, Value)> {
-        let mut request = self
-            .client
-            .request(method, self.endpoint.join(path).expect("fixed API path"));
-        if let Some(value) = value {
-            request = request.json(&value);
-        }
-        body(request.send().await?).await
+        let retry = retryable_method(&method);
+        self.request_with(method, path, value, retry).await
     }
     /// Register and report observed CRI health; heartbeats are independent of Pod pulls.
     pub async fn reconcile(&self) -> Result<()> {
@@ -462,6 +544,7 @@ impl Agent {
                 "{:x}",
                 Sha256::digest(format!("{}\n{}", self.ca_pem, self.name).as_bytes())
             );
+            let endpoints = h3s_proxy::Endpoints::new(self.endpoints.clone())?;
             h3s_proxy::run(
                 h3s_proxy::Config {
                     nft_binary: nft_binary.clone(),
@@ -470,29 +553,15 @@ impl Agent {
                     owner,
                 },
                 self.client.clone(),
-                self.endpoint.clone(),
+                &endpoints,
                 self.proxy_ready.clone(),
             )
             .await?;
             Ok(())
         };
         let tunnel = async {
-            let mut delay = 1;
-            loop {
-                let started = tokio::time::Instant::now();
-                let result =
-                    h3s_supervisor::run_worker(&self.tunnel_url, self.tunnel_tls.clone(), target)
-                        .await;
-                if started.elapsed() > Duration::from_secs(60) {
-                    delay = 1;
-                }
-                match result {
-                    Ok(()) => eprintln!("h3s supervisor disconnected; reconnecting in {delay}s"),
-                    Err(error) => eprintln!("h3s supervisor: {error}; reconnecting in {delay}s"),
-                }
-                tokio::time::sleep(Duration::from_secs(delay)).await;
-                delay = (delay * 2).min(30);
-            }
+            h3s_supervisor::run_workers(&self.tunnel_urls, Arc::clone(&self.tunnel_tls), target)
+                .await;
         };
         // Network stalls on heartbeats must not stop polling the tunnel, and
         // a tunnel outage must not stop direct authenticated Node/Lease updates.
@@ -510,4 +579,100 @@ fn now() -> String {
     time::OffsetDateTime::now_utc()
         .format(&time::format_description::well_known::Rfc3339)
         .expect("UTC time")
+}
+
+#[cfg(test)]
+pub(crate) fn test_agent(
+    dir: &std::path::Path,
+    endpoint: Option<&str>,
+    client: Client,
+) -> Option<Agent> {
+    let lock = fs::File::create(dir.join("agent.lock")).ok()?;
+    let endpoints: Vec<Url> = endpoint
+        .map(Url::parse)
+        .transpose()
+        .ok()?
+        .into_iter()
+        .collect();
+    let selector = Mutex::new(EndpointSelector::new(endpoints.len()));
+    let tls = rustls::ClientConfig::builder()
+        .with_root_certificates(rustls::RootCertStore::empty())
+        .with_no_client_auth();
+    Some(Agent {
+        _lock: lock,
+        client,
+        endpoints,
+        selector,
+        name: "worker".into(),
+        ip: "192.0.2.2".parse().ok()?,
+        tunnel_tls: Arc::new(tls),
+        tunnel_urls: Vec::new(),
+        ca_pem: String::new(),
+        agent_dir: dir.to_owned(),
+        kubelet_port: std::sync::atomic::AtomicU16::new(0),
+        runtime: None,
+        ready: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        service_proxy_nft: None,
+        proxy_ready: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn client() -> Option<Client> {
+        Client::builder()
+            .https_only(true)
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .ok()
+    }
+
+    /// # Panics
+    /// Panics when run or requests succeed without configured endpoints.
+    #[tokio::test]
+    async fn run_and_requests_fail_without_configured_endpoints() {
+        let dir = tempfile::tempdir();
+        assert!(dir.is_ok(), "tempdir: {:?}", dir.as_ref().err());
+        let Ok(dir) = dir else {
+            return;
+        };
+        let Some(client) = client() else {
+            return;
+        };
+        let Some(agent) = test_agent(dir.path(), None, client) else {
+            return;
+        };
+        let request = agent
+            .request(Method::GET, "api/v1/nodes/worker", None)
+            .await;
+        assert!(request.is_err(), "request without endpoints fails");
+        let run = agent.run().await;
+        assert!(run.is_err(), "run without endpoints fails");
+    }
+
+    /// # Panics
+    /// Panics when send_request reports success on a transport failure.
+    #[tokio::test]
+    async fn send_request_reports_transport_failure() {
+        let Some(client) = client() else {
+            return;
+        };
+        let endpoint = Url::parse("https://127.0.0.1:1/");
+        assert!(endpoint.is_ok(), "endpoint fixture");
+        let Ok(endpoint) = endpoint else {
+            return;
+        };
+        let result = send_request(
+            client,
+            endpoint,
+            Method::GET,
+            "api/v1/nodes/worker".into(),
+            None,
+        )
+        .await;
+        assert!(result.is_err(), "transport failure returned");
+    }
 }

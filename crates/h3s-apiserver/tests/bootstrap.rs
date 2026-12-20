@@ -4,7 +4,8 @@ use h3s_certs::Identity;
 use h3s_kubelet::{Agent, Config};
 use http_body_util::BodyExt;
 use serde_json::{json, Value};
-use std::{fs, path::Path, sync::Arc};
+use std::{fs, path::Path, sync::Arc, time::Duration};
+use tokio::time::{sleep, timeout};
 
 fn request(name: &str, password: &str, csr: &str) -> Value {
     json!({"node_name":name,"password":password,"csr_pem":csr})
@@ -26,7 +27,7 @@ async fn join(s: &Server, token: &str, body: Value) -> (u16, Value) {
 fn config(s: &Server, root: &Path, token: bool) -> Config {
     fs::write(root.join("ca.pem"), s.pki.ca_pem()).unwrap();
     Config {
-        server: s.endpoint(),
+        servers: vec![s.endpoint()],
         kubelet_port: 0,
         runtime_endpoint: None,
         default_runtime_handler: "youki".into(),
@@ -490,7 +491,7 @@ async fn agent_rejects_invalid_token_ca_identity_rebinding_and_insecure_origins(
         "https://localhost?token=x",
     ] {
         let mut changed = config(&s, agent_root.path(), false);
-        changed.server = server.into();
+        changed.servers = vec![server.into()];
         assert!(Agent::connect(changed).await.is_err(), "{server}");
     }
     let fresh = tempfile::tempdir().unwrap();
@@ -500,4 +501,161 @@ async fn agent_rejects_invalid_token_ca_identity_rebinding_and_insecure_origins(
         Agent::connect(changed).await,
         Err(h3s_kubelet::Error::Transport(_))
     ));
+}
+
+const WORKER_LEASE: &str = "/apis/coordination.k8s.io/v1/namespaces/kube-node-lease/leases/worker";
+
+/// # Panics
+/// Panics when an existing identity does not survive a server list change with the same CA.
+#[tokio::test]
+async fn agent_identity_survives_server_list_changes_with_same_ca() {
+    let root = tempfile::tempdir();
+    assert!(root.is_ok(), "server root: {:?}", root.as_ref().err());
+    let Ok(root) = root else {
+        return;
+    };
+    let s = Server::start(root.path()).await;
+    let agent_root = tempfile::tempdir();
+    assert!(
+        agent_root.is_ok(),
+        "agent root: {:?}",
+        agent_root.as_ref().err()
+    );
+    let Ok(agent_root) = agent_root else {
+        return;
+    };
+    let initial = Agent::connect(config(&s, agent_root.path(), true)).await;
+    assert!(initial.is_ok(), "initial enrollment: {:?}", initial.err());
+    drop(initial);
+    let mut moved = config(&s, agent_root.path(), false);
+    moved.servers = vec![s.endpoint(), "https://other.example:6443/".to_owned()];
+    let migrated = Agent::connect(moved).await;
+    assert!(migrated.is_ok(), "server list change: {:?}", migrated.err());
+}
+
+fn lease_revision(value: &Value) -> Option<&str> {
+    value
+        .pointer("/metadata/resourceVersion")
+        .and_then(Value::as_str)
+}
+
+async fn proxy_health(server: &Server) -> (u16, String) {
+    let response = server
+        .raw(
+            server.admin(),
+            "GET",
+            "/api/v1/nodes/worker/proxy/healthz",
+            json!({}),
+            &[],
+        )
+        .await;
+    let code = response.status().as_u16();
+    let bytes = match response.into_body().collect().await {
+        Ok(body) => body.to_bytes(),
+        Err(_) => return (code, String::new()),
+    };
+    (code, String::from_utf8_lossy(&bytes).into_owned())
+}
+
+async fn wait_health(server: &Server) -> bool {
+    timeout(Duration::from_secs(10), async {
+        loop {
+            if proxy_health(server).await == (200, "ok\n".to_owned()) {
+                return;
+            }
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .is_ok()
+}
+
+async fn wait_disconnected(hub: &Arc<h3s_supervisor::Hub>) -> bool {
+    timeout(Duration::from_secs(5), async {
+        while hub.connected("worker") {
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .is_ok()
+}
+
+async fn connect_three(servers: [&Server; 3], root: &Path) -> Option<Arc<Agent>> {
+    let first = servers.first()?;
+    let mut cfg = config(first, root, true);
+    cfg.servers = servers.iter().map(|server| server.endpoint()).collect();
+    let agent = Agent::connect(cfg).await.ok()?;
+    Some(Arc::new(agent))
+}
+
+async fn lease_revision_at(server: &Server) -> Option<String> {
+    lease_revision(
+        &server
+            .json(server.admin(), "GET", WORKER_LEASE, json!({}))
+            .await
+            .1,
+    )
+    .map(str::to_owned)
+}
+
+/// # Panics
+/// Panics when dropping the primary server does not release its hub or advance the lease.
+async fn failover_heartbeat_phase(first: Server, second: &Server, agent: &Agent) {
+    let before = lease_revision_at(second).await;
+    let first_hub = Arc::clone(&first.supervisor);
+    drop(first);
+    assert!(
+        wait_disconnected(&first_hub).await,
+        "dropped server hub reservation clears"
+    );
+    let heartbeat = agent.reconcile().await;
+    assert!(heartbeat.is_ok(), "heartbeat failover: {heartbeat:?}");
+    let after = lease_revision_at(second).await;
+    assert!(
+        before.is_some() && after.is_some() && before != after,
+        "lease heartbeat advanced through surviving server: {before:?} -> {after:?}"
+    );
+}
+
+/// # Panics
+/// Panics when three-server tunnel fanout, heartbeat failover or release fails.
+#[tokio::test]
+async fn agent_fans_tunnels_to_three_shared_apis_and_fails_over_heartbeat() {
+    let fixture = shared_three().await;
+    assert!(fixture.is_some(), "three-server fixture must start");
+    let Some((_dir, [first, second, third])) = fixture else {
+        return;
+    };
+    let root = tempfile::tempdir();
+    assert!(root.is_ok(), "agent root: {:?}", root.as_ref().err());
+    let Ok(root) = root else {
+        return;
+    };
+    let agent = connect_three([&first, &second, &third], root.path()).await;
+    assert!(agent.is_some(), "multi-endpoint agent must connect");
+    let Some(agent) = agent else {
+        return;
+    };
+    let runner = tokio::spawn({
+        let agent = Arc::clone(&agent);
+        async move {
+            drop(agent.run().await);
+        }
+    });
+    let healthy =
+        wait_health(&first).await && wait_health(&second).await && wait_health(&third).await;
+    assert!(healthy, "proxy healthz must work on all three servers");
+    failover_heartbeat_phase(first, &second, &agent).await;
+    assert!(
+        wait_health(&second).await && wait_health(&third).await,
+        "surviving proxy healthz"
+    );
+    runner.abort();
+    let joined = runner.await;
+    assert!(joined.is_err(), "agent run task must stop on abort");
+    drop(agent);
+    assert!(
+        wait_disconnected(&second.supervisor).await && wait_disconnected(&third.supervisor).await,
+        "agent stop must release surviving tunnels"
+    );
 }

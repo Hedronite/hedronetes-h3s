@@ -40,17 +40,29 @@ Nix derivations, the Nix store, Git, evidence archives, or logs.
 
 ```sh
 h3s agent --server https://192.168.104.1:6443 \
+  --server https://192.168.104.2:6443,https://192.168.104.3:6443 \
   --server-ca-file /etc/hedronetes/ca.crt \
   --token-file /etc/hedronetes/node-token \
   --node-name hedronetes-worker --node-ip 192.168.104.3 \
   --data-dir /var/lib/hedronetes
 ```
 
-The server URL must be an HTTPS origin with no user information, extra path,
-query or fragment. Redirects, ambient proxies, system trust roots and TLS key
-logging are disabled for this client. The explicitly supplied CA pins trust;
-normal server hostname/IP verification remains enabled. The node name follows
-lowercase DNS subdomain syntax and the IP identifies its reachable interface.
+`--server` accepts repeated flags and comma-separated HTTPS origins; the ordered,
+deduplicated list is carried into the agent. In `config.yaml`, `server:` accepts
+either a single string or a YAML list; explicit CLI `--server` flags override
+the configured list. Each server URL must be an HTTPS origin with no user
+information, extra path, query or fragment. Redirects, ambient proxies, system
+trust roots and TLS key logging are disabled for this client. The explicitly
+supplied CA pins trust for every configured endpoint; normal server hostname/IP
+verification remains enabled. The node name follows lowercase DNS subdomain
+syntax and the IP identifies its reachable interface.
+
+Without `--server-ca-file`, CA fetch tries configured endpoints in order and
+persists the first CA that matches the secure token-file hash. Requests use a
+sticky active endpoint that advances round-robin on transport errors or 5xx
+responses with bounded backoff; non-idempotent creates are never silently
+retried on another server. Heartbeats, Pod reconciliation/status updates and the
+Service proxy follow the surviving endpoint list.
 
 ## Shared multi-server PKI and enrollment token
 
@@ -85,11 +97,15 @@ source control, Nix stores, or logs.
 
 ## Identity, restart and recovery
 
-`<data-dir>/agent/identity.json` (0600, in a 0700 directory) persists the server
-origin, CA, node name, private key, signed CSR, random node password, and issued
-certificate. A process lock prevents concurrent agents using this directory.
-Pending enrollment is saved atomically before the network exchange, so a lost
-response can be retried without losing the original node password.
+`<data-dir>/agent/identity.json` (0600, in a 0700 directory) persists the
+original server origin, CA, node name, private key, signed CSR, random node
+password, and issued certificate. The persisted identity binds to the cluster CA,
+node name and password format rather than a fixed server URL: an existing file
+remains valid when the configured endpoint moves or expands to the multi-server
+list, while a different CA, renamed node or unsupported format is rejected. A
+process lock prevents concurrent agents using this directory. Pending enrollment
+is saved atomically before the network exchange, so a lost response can be
+retried without losing the original node password.
 
 A separate `<data-dir>/agent/serving.json` persists the worker-generated kubelet
 serving key, CSR, node/CA binding and signed certificate with the same private

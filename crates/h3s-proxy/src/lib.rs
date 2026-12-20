@@ -4,10 +4,12 @@
 )]
 //! Native Service reconciliation with node-scoped API credentials and owned nftables.
 mod api;
+mod endpoint;
 mod nft;
 mod plan;
+pub use endpoint::Endpoints;
 pub use plan::{plan, Plan};
-use reqwest::{Client, Url};
+use reqwest::Client;
 use std::{
     path::PathBuf,
     sync::{
@@ -55,7 +57,7 @@ pub struct Config {
 pub async fn run(
     config: Config,
     client: Client,
-    endpoint: Url,
+    endpoints: &Endpoints,
     ready: Arc<AtomicBool>,
 ) -> Result<()> {
     h3s_certs::private::directory(&config.state_dir)?;
@@ -68,7 +70,7 @@ pub async fn run(
         // endpoints must never wait behind the maintenance work below: the
         // kernel's ruleset is only re-read when the new plan changed nothing.
         let mut replanned = false;
-        match api::snapshot(&client, &endpoint).await {
+        match endpoints.snapshot(&client).await {
             Ok(snapshot) => {
                 match plan(
                     &snapshot.services.items,
@@ -138,9 +140,9 @@ pub async fn run(
                     }
                 }
                 tokio::select! {
-                    _ = api::changed(&client, &endpoint, "api/v1/services", &snapshot.services.revision) => {},
-                    _ = api::changed(&client, &endpoint, "apis/discovery.k8s.io/v1/endpointslices", &snapshot.slices.revision) => {},
-                    _ = api::changed(&client, &endpoint, "api/v1/nodes", &snapshot.nodes.revision) => {},
+                    _ = endpoints.changed(&client, "api/v1/services", &snapshot.services.revision) => {},
+                    _ = endpoints.changed(&client, "apis/discovery.k8s.io/v1/endpointslices", &snapshot.slices.revision) => {},
+                    _ = endpoints.changed(&client, "api/v1/nodes", &snapshot.nodes.revision) => {},
                     _ = tokio::time::sleep(Duration::from_secs(5)) => {},
                 }
                 tokio::time::sleep(Duration::from_millis(100)).await;
