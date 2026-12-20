@@ -666,6 +666,88 @@ fn now_ms() -> Result<i64> {
 mod unit_tests {
     use super::*;
 
+    struct RejectSealer;
+
+    impl SecretsSealer for RejectSealer {
+        /// Return the fixture plaintext unchanged.
+        ///
+        /// # Errors
+        /// Never returns an error for the fixture sealer.
+        fn seal(&self, plaintext: &[u8]) -> Result<Vec<u8>> {
+            Ok(plaintext.to_vec())
+        }
+
+        /// Reject every envelope as corrupt custody material.
+        ///
+        /// # Errors
+        /// Always returns an invalid fixture custody error.
+        fn open(&self, _sealed: &[u8]) -> Result<Vec<u8>> {
+            Err(Error::Invalid("bad envelope".into()))
+        }
+    }
+
+    #[test]
+    /// Cover unsealed, sealed and corrupt custody row decoding.
+    ///
+    /// # Panics
+    /// Panics when row opening returns an unexpected value or error.
+    fn open_row_value_covers_unsealed_sealed_and_corrupt_rows() {
+        let unsealed = Arc::new(Unsealed) as Arc<dyn SecretsSealer>;
+        assert_eq!(
+            open_row_value(&unsealed, b"plain".to_vec()).unwrap(),
+            b"plain"
+        );
+        let sealed = [GEO_ENVELOPE, b"sealed"].concat();
+        assert_eq!(open_row_value(&unsealed, sealed.clone()).unwrap(), sealed);
+        let reject = Arc::new(RejectSealer) as Arc<dyn SecretsSealer>;
+        let error = open_row_value(&reject, sealed).unwrap_err();
+        assert!(matches!(error, Error::Custody(_)), "{error}");
+        assert!(error.to_string().contains("bad envelope"), "{error}");
+    }
+
+    #[test]
+    /// Cover revision conversion and range validation boundaries.
+    ///
+    /// # Panics
+    /// Panics when revision helpers classify in-range or out-of-range values wrongly.
+    fn revision_helpers_cover_conversion_and_range_boundaries() {
+        assert_eq!(revision_of(0).unwrap(), 0);
+        assert_eq!(revision_of(42).unwrap(), 42);
+        assert!(matches!(revision_of(-1), Err(Error::SchemaVersion(-1))));
+        assert_eq!(revision_i64(42).unwrap(), 42);
+        assert!(matches!(revision_i64(u64::MAX), Err(Error::Invalid(_))));
+        assert!(matches!(
+            validate_revision(3, 5, 4),
+            Err(Error::Compacted {
+                requested: 3,
+                floor: 4
+            })
+        ));
+        assert!(matches!(
+            validate_revision(6, 5, 4),
+            Err(Error::FutureRevision {
+                requested: 6,
+                current: 5
+            })
+        ));
+        assert!(validate_revision(4, 5, 4).is_ok());
+        assert!(validate_revision(5, 5, 4).is_ok());
+    }
+
+    #[test]
+    /// Cover secret-key detection, event kinds and clock output.
+    ///
+    /// # Panics
+    /// Panics when helper classifications or clock output are unexpected.
+    fn misc_helpers_cover_secret_kind_and_clock() {
+        assert!(is_secret_key("/registry/secrets/default/a"));
+        assert!(!is_secret_key("/registry/configmaps/default/a"));
+        assert_eq!(kind_number(EventKind::Added), 0);
+        assert_eq!(kind_number(EventKind::Modified), 1);
+        assert_eq!(kind_number(EventKind::Deleted), 2);
+        assert!(now_ms().unwrap() > 0);
+    }
+
     #[test]
     /// Reject recovery and read-only states while accepting a writable primary.
     ///

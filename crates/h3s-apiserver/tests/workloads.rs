@@ -66,6 +66,46 @@ async fn three_shared_apis_allocate_distinct_service_ips_and_node_ports() {
     assert_eq!(ports.len(), 6);
 }
 
+async fn service_reservation_count(store: &Arc<dyn h3s_storage::Storage>) -> Option<usize> {
+    let key = h3s_storage::StoreKey::new("/registry/h3s-service-allocations/ledger").ok()?;
+    let saved = h3s_storage::Storage::get(store.as_ref(), &key)
+        .await
+        .ok()??;
+    let ledger: Value = serde_json::from_slice(&saved.value).ok()?;
+    ledger
+        .pointer("/reservations")
+        .and_then(Value::as_object)
+        .map(serde_json::Map::len)
+}
+
+/// A duplicate Service create rolls back its reservation and keeps one ledger entry.
+///
+/// # Panics
+///
+/// Panics when the shared fixture, duplicate requests or ledger read fail.
+#[tokio::test]
+async fn duplicate_service_create_across_apis_releases_loser_reservation() {
+    let dir = tempfile::tempdir().unwrap();
+    let fixture = common::shared_registry(dir.path()).await;
+    assert!(fixture.is_some(), "shared registry fixture must open");
+    let Some((pki, store)) = fixture else {
+        return;
+    };
+    let first = Server::start_with_store(Arc::clone(&pki), Arc::clone(&store), None).await;
+    first.namespace("team-a").await;
+    let second = Server::start_with_store(Arc::clone(&pki), Arc::clone(&store), None).await;
+    let path = "/api/v1/namespaces/team-a/services";
+    let (a, b) = tokio::join!(
+        first.json(first.admin(), "POST", path, node_port_service("duplicate")),
+        second.json(second.admin(), "POST", path, node_port_service("duplicate")),
+    );
+    let mut codes = vec![a.0, b.0];
+    codes.sort();
+    assert_eq!(codes, vec![201, 409], "{a:?} {b:?}");
+    let reservations = service_reservation_count(&store).await;
+    assert_eq!(reservations, Some(1), "loser leaked a Service reservation");
+}
+
 /// ExternalName Services skip ClusterIP allocation and reject a requested IP.
 ///
 /// # Panics

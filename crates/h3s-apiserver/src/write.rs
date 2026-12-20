@@ -381,7 +381,7 @@ impl Write<'_> {
         let obj = stored(k.clone(), &value)?;
         let result = match expected {
             Some(rv) => self.api.store.update(obj, rv).await?,
-            None => self.api.store.create(obj).await?,
+            None => self.create_with_rollback(obj, &value).await?,
         };
         if self.target.resource.kind == "Namespace" && expected.is_some() {
             let current = object(result.clone())?;
@@ -396,6 +396,26 @@ impl Write<'_> {
             StatusCode::CREATED
         };
         Ok((code, Json(object(result)?)).into_response())
+    }
+    /// Create a new object and roll back a failed Service allocation reservation.
+    ///
+    /// # Errors
+    /// Returns the storage create failure; the reservation release is best effort.
+    async fn create_with_rollback(&self, obj: StoredObject, value: &Value) -> Result<StoredObject> {
+        match self.api.store.create(obj).await {
+            Ok(created) => Ok(created),
+            Err(error) => {
+                if self.target.resource.kind == "Service" {
+                    let uid = value
+                        .get("metadata")
+                        .and_then(|metadata| metadata.get("uid"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    let _rollback = services::release(&self.api.store, "Service", uid).await;
+                }
+                Err(error.into())
+            }
+        }
     }
     async fn delete(&self, options: Value) -> Result<Response> {
         let k = named(self.target)?;
