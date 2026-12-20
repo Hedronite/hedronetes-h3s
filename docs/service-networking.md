@@ -47,10 +47,14 @@ prerequisites until the declarative NixOS module supervises those dependencies.
 The opt-in flag is a development installation interface, not completion of that
 module or the single-binary deployment acceptance contract.
 
-Unsupported Service execution policies are rejected by the API: SCTP,
-ClientIP affinity, externalIPs, trafficDistribution, NodePort and LoadBalancer.
-IPv6/dual-stack forwarding and full Kubernetes conformance remain unimplemented.
-Do not interpret the bounded M1 fixture as full proxy conformance.
+The native Service proxy remains IPv4-only and rejects SCTP, ClientIP affinity,
+externalIPs, trafficDistribution, `externalTrafficPolicy: Local`,
+`healthCheckNodePort` and other unsupported execution fields. IPv6/dual-stack
+forwarding and full Kubernetes conformance remain unimplemented. NodePort
+Services (`v0.10.0`, `KP-21`) and LoadBalancer Services via the separate
+ServiceLB controller (`v0.11.0`, `KP-45`) are shipped and admitted; ServiceLB
+assigns an address while the native proxy keeps its IPv4 ClusterIP/NodePort
+scope. Do not interpret this bounded fixture as full proxy conformance.
 
 ## ClusterFirst DNS
 

@@ -85,23 +85,31 @@ packaging, configuration and the live KVM proof are documented in
 ## Current limits
 
 This is an implementation checkpoint toward the full M1 workload contract.
-Native [scheduling](scheduler.md) and [Deployment/ReplicaSet reconciliation](workload-controllers.md)
-now drive the supported fixture. Cross-node networking, ClusterFirst DNS and
-the server's embedded agent remain unfinished. A Ready Node
-means its configured CRI runtime and CNI plugin report ready; it does not certify
-cross-node Service/DNS or the complete Kubernetes behavior.
+Native [scheduling](scheduler.md), [Deployment/ReplicaSet reconciliation](workload-controllers.md),
+the server's local agent and [ClusterFirst DNS translation](service-networking.md#clusterfirst-dns)
+now ship. Cross-node Service/DNS traffic and complete Kubernetes conformance
+remain incomplete. A Ready Node means its configured CRI runtime (and any
+enabled Service proxy) report ready; it does not certify cross-node
+Service/DNS or complete Kubernetes behavior.
 
-The initial workload path requires `automountServiceAccountToken: false`,
-`enableServiceLinks: false`, and DNS policy Default or None. Optional
-`runtimeClassName` is validated and removed from the generated profile probe;
-the kubelet resolves it separately as the per-Pod CRI handler above. Service-account
-projection, service environment injection, unsupported volume types, init/ephemeral containers,
-private image credentials, liveness/startup probes, host networking/ports,
-custom security profiles and other unimplemented execution fields return a
-PodSyncError instead of being silently ignored. Termination grace is currently
-bounded to 0–30 seconds. Termination-message files and full Kubernetes status/
-backoff conventions remain to be completed. These limits do not waive any M1
-acceptance requirement or change M2's full-conformance scope.
+The supported `restricted-v1` profile requires explicit restricted security
+settings (non-root UID, `allowPrivilegeEscalation: false`, dropped ALL
+capabilities, RuntimeDefault seccomp), `enableServiceLinks: false`,
+ConfigMap/Secret (or the explicit local-path PVC) volumes, and a DNS policy of
+Default, None or configured ClusterFirst. Optional `runtimeClassName` is
+validated and removed from the generated profile probe; the kubelet resolves it
+as the per-Pod CRI handler above. Bound ServiceAccount token projection ships
+for the exact three-source projected volume (token, `kube-root-ca.crt`,
+namespace) and `automountServiceAccountToken: true`; see
+[ServiceAccount tokens](serviceaccounts.md). Service environment injection
+(`enableServiceLinks: true`), init/ephemeral containers, emptyDir/hostPath/CSI
+volumes, private image credentials, liveness/startup probes, host
+networking/ports, custom security profiles and other unimplemented execution
+fields return a PodSyncError instead of being silently ignored. Termination
+grace is bounded to 0–30 seconds. Graceful Pod deletion/finalizers,
+termination message files and full Kubernetes status/backoff conventions
+remain incomplete. These limits do not waive any M1 acceptance requirement or
+change M2's full-conformance scope.
 
 [ConfigMap and Secret directory volumes](configuration-volumes.md) now provide
 read-only CRI mounts, RAM-backed payloads, modes and eventual atomic updates.

@@ -1,4 +1,5 @@
-//! Embed containerd / youki / CNI / pause bits, and the NixOS persistence contract.
+//! NixOS module and external runtime layout metadata for h3s packaging.
+//! This crate does not embed containerd, youki, CNI plugins or pause bits.
 
 /// Package name, for workspace inventory and later `h3s --version` assembly.
 pub const CRATE_NAME: &str = env!("CARGO_PKG_NAME");
@@ -63,7 +64,8 @@ pub fn persistent_unit_dir() -> &'static str {
     "/etc/systemd/system"
 }
 
-/// Portable (non-Nix) layout for Debian/Fedora: binary plus CNI/runtime bits.
+/// Portable Debian/Fedora layout for h3s plus externally installed CNI/runtime bits.
+/// The runtime files themselves are installed outside this crate.
 pub fn portable_install_paths() -> &'static [&'static str] {
     &[
         "bin/h3s",

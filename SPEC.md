@@ -290,7 +290,7 @@ hedronetes/
     h3s-certs/                # cluster PKI
     h3s-deploy/               # auto-apply manifests (k3s AddOn analog)
     h3s-api/                  # thin helpers over k8s-openapi
-    h3s-packaging/            # embed containerd/youki/CNI/pause bits
+    h3s-packaging/            # NixOS module and external runtime layout metadata
 ```
 
 **Do not vendor Rūsternetes as a blob.** Reuse its *ideas* (storage trait,
@@ -360,8 +360,9 @@ in this table are required defaults.
 | `aya` / `aya-ebpf` | Optional feature `ebpf-proxy` |
 
 containerd itself remains a Go process. That is accepted. A Rust CRI *server*
-is a later optimization, not a v1 blocker. h3s MAY embed containerd the way
-k3s does (extract on boot into the data dir).
+is a later optimization, not a v1 blocker. h3s does not embed containerd; it
+uses an operator-managed external containerd (optionally installed by
+`integration/install-runtime.sh`).
 
 ### 5.5 Optional, not default
 
@@ -691,10 +692,12 @@ kubelet  --CRI v1 gRPC-->  containerd  --OCI runtime v2-->  youki
 ```
 
 - Default containerd socket: `/run/hedronetes/containerd/containerd.sock`
-  (or the extracted embed path under the data dir).
+  (operator-configured; external runtime under `/opt/hedronetes/runtime` by
+  convention with `integration/install-runtime.sh`).
 - Default OCI runtime: youki.
 - `--oci-runtime=runc|crun` is allowed.
-- Pause image is bundled and imported on first boot.
+- Pause image is external and digest-pinned in the operator's containerd
+  configuration (for example `registry.k8s.io/pause@sha256:f548e0e8e3dc1896ca956272154dde3314e8cc4fde0a57577ee9fa1c63f5baf4`).
 - RuntimeClass `wasm` MAY be added later using youki’s Wasm handlers or a
   Krustlet-style provider. Not v1.
 
@@ -744,28 +747,51 @@ Disable with `--disable=name` or `--disable=name1,name2`.
 
 ### 13.1 Binary
 
-One multicall binary. musl static for the release artifact on linux
-amd64/arm64. glibc builds allowed for distro packages.
+One multicall binary. Static `musl` release artifacts for Linux `amd64`
+(`x86_64-unknown-linux-musl`) and `arm64` (`aarch64-unknown-linux-musl`);
+glibc builds remain allowed for distro packages.
 
-On first server start, h3s extracts embedded bits into
-`/var/lib/hedronetes/data/<sha>/` the way k3s extracts `k3s-root`:
+The `h3s` release binary contains the control plane, local agent, scheduler,
+controllers, CRI client, supervisor tunnel and nftables Service proxy. It does
+**not** embed or extract containerd, youki, CNI plugins, the pause image,
+nftables or a guest kernel. Runtime components are explicit, operator-managed
+host dependencies:
 
-- containerd (or a documented external containerd)
-- youki
-- CNI plugins (flannel, bridge, host-local, portmap)
-- host utils as needed (nft, xtables-legacy compatibility only if required)
-- pause image
+- containerd `2.3.5` (or a compatible CRI v1 runtime)
+- youki `0.7.0` / `0.7.0-h3s.1` built with cgroup v2, systemd and libseccomp
+  (`v2,systemd,seccomp,cgroupsv2_devices`); the unpatched upstream static
+  `musl` release is not accepted
+- CNI plugins `1.9.1` (`bridge`, `host-local`, `loopback`, `portmap`) and
+  Flannel CNI plugin `v1.9.1-flannel3` (the Flannel daemon is a host service)
+- optional nftables for `--service-proxy-nft`
+- optional Kata Containers `4.4.0` `runtime-rs` Cloud Hypervisor subset for
+  RuntimeClass microVM Pods (`docs/microvm-runtime.md`)
+- a digest-pinned pause image available to containerd
+
+`integration/install-runtime.sh` is the opt-in, checksum-verified host installer
+for the pinned runtime bundle. It verifies a supplied or PATH `youki` for
+cgroup v2, systemd and libseccomp support, installs versioned binaries under
+`/opt/hedronetes/runtime` by default, and never edits `/etc/containerd` or
+enables systemd units. See [`docs/runtime-install.md`](./docs/runtime-install.md).
 
 ### 13.2 Install UX
 
 ```bash
-curl -sfL https://get.hedronetes.dev | sh -
+# Static release binary (Linux amd64/arm64; no runtime embedded)
+# Download h3s-<version>-linux-<arch> and SHA256SUMS from GitHub Releases,
+# verify with `sha256sum -c SHA256SUMS`, then:
+sudo install -m 0755 h3s-<version>-linux-amd64 /usr/local/bin/h3s
+h3s --version
+
+# Opt-in external runtime dependencies (containerd, youki, CNI, Flannel CNI)
+sudo integration/install-runtime.sh --prefix /opt/hedronetes/runtime \
+  --youki-path /usr/local/bin/youki
 
 # single node
 h3s server
 
-# multi-server store — shipped, not HA: two servers on one Postgres primary
-# (`--store=postgres --datastore-endpoint postgres://…`); etcd, MySQL, Xline not implemented
+# multi-server Postgres store (shipped; one primary, two or more servers with
+# v0.13.0 HA — etcd, MySQL and Xline are not implemented)
 h3s server --store=postgres --datastore-endpoint postgres://registry:5432/h3s
 h3s server --store=postgres --datastore-endpoint postgres://registry:5432/h3s --token "$TOKEN"
 
@@ -1085,7 +1111,7 @@ Not shipped. Nothing below is present tense.
 | Verified controllers | Optional reuse | Anvil |
 | Kubelet FSM | Own | Krustlet paper / “Fistful of States” |
 | CRI client | Own generated + thin | Kubernetes CRI |
-| containerd | Reuse (embed binary) | containerd |
+| containerd | Reuse (external process; optional installer) | containerd |
 | OCI runtime | Reuse youki | youki |
 | kube-proxy | Own | Kubernetes Service semantics, nftables |
 | CNI invocation | Own thin | libcni / rscni |
@@ -1328,8 +1354,9 @@ Prior art supplied pieces. The assembly is ours:
 - In-process SQLite MVCC *behind* `Storage`, not a separate Kine process
 - Compatibility contract that names the two rusternetes shortcuts
   (bollard, SSE) as bugs
-- Packaging / extract-on-boot of containerd + youki + CNI in a musl
-  `h3s` binary
+- Static `musl` `h3s` release automation for Linux amd64/arm64 plus an opt-in,
+  checksum-verified external runtime installer (`integration/install-runtime.sh`);
+  runtime components are external, not embedded in the `h3s` binary
 
 If a later design conflicts with one of the sources above, **k3s UX and
 the Kubernetes wire protocol win.** Prior art does not outrank §6.
