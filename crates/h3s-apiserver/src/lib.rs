@@ -244,6 +244,11 @@ impl Api {
         ));
         Ok(self)
     }
+    /// Replace the supervisor hub with an explicit node reservation cap.
+    pub fn with_max_nodes(mut self, limit: usize) -> Self {
+        self.supervisor = Arc::new(h3s_supervisor::Hub::with_max_nodes(limit));
+        self
+    }
     /// Internal handle for authorized kubelet requests and transport verification.
     pub fn supervisor(&self) -> Arc<h3s_supervisor::Hub> {
         self.supervisor.clone()
@@ -316,4 +321,32 @@ async fn dispatch(api: &Api, peer: Peer, request: Request<Body>) -> Result<Respo
         return Ok(response);
     }
     rest::execute(api, &user, &path, query, request).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// # Panics
+    /// Panics when `with_max_nodes` does not cap the supervisor hub.
+    #[tokio::test]
+    async fn with_max_nodes_caps_the_supervisor() {
+        let store: Arc<dyn Storage> = Arc::new(
+            h3s_storage::SqliteStore::open_backend("memory", "")
+                .await
+                .expect("memory store"),
+        );
+        let api = Api::new(store).await.expect("api seed").with_max_nodes(1);
+        let hub = api.supervisor();
+        let first = hub.reserve("a");
+        assert!(first.is_ok(), "first node fits");
+        let _first = first.expect("first reservation");
+        assert!(
+            matches!(
+                hub.reserve("b"),
+                Err(h3s_supervisor::ReserveError::Capacity)
+            ),
+            "second node hits the configured cap"
+        );
+    }
 }

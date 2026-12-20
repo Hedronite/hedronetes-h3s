@@ -169,6 +169,9 @@ struct ServerArgs {
     /// Each node receives one immutable subnet of the Pod network.
     #[arg(long, default_value_t = 24)]
     node_cidr_mask_size: u8,
+    /// Maximum supervisor node connections (1..=192).
+    #[arg(long, default_value_t = 64, value_parser = clap::value_parser!(u16).range(1..=192))]
+    max_nodes: u16,
     /// Run the control plane without registering or running a local agent.
     #[arg(long)]
     disable_agent: bool,
@@ -244,6 +247,10 @@ impl ServerArgs {
             default_runtime_handler: self.default_runtime_handler.clone(),
             service_proxy_nft: self.service_proxy_nft.clone(),
             cluster_dns,
+            join_mode: h3s_kubelet::JoinMode::H3s,
+            kubeconfig: None,
+            node_labels: Default::default(),
+            token_audience: None,
         }
     }
 }
@@ -275,11 +282,19 @@ struct AgentArgs {
     /// CRI runtime handler used when a Pod does not select a RuntimeClass.
     #[arg(long, default_value = h3s_kubelet::runtime_class::DEFAULT_RUNTIME_HANDLER, value_parser = runtime_inspect::parse_handler)]
     default_runtime_handler: String,
+    /// Private kubeconfig for stock Kubernetes/GKE join; conflicts with h3s flags.
+    #[arg(long, value_name = "PATH")]
+    kubeconfig: Option<std::path::PathBuf>,
     /// One or more HTTPS server origins; repeat or comma-separate.
-    #[arg(long, value_delimiter = ',', required = true)]
+    #[arg(
+        long,
+        value_delimiter = ',',
+        required_unless_present = "kubeconfig",
+        conflicts_with = "kubeconfig"
+    )]
     server: Vec<String>,
     /// Trusted CA. Omit only with a secure token-file that authenticates a fetched CA.
-    #[arg(long)]
+    #[arg(long, conflicts_with = "kubeconfig")]
     server_ca_file: Option<std::path::PathBuf>,
     #[arg(long)]
     node_name: String,
@@ -291,11 +306,17 @@ struct AgentArgs {
         long,
         env = "H3S_TOKEN",
         hide_env_values = true,
-        conflicts_with = "token_file"
+        conflicts_with_all = ["token_file", "kubeconfig"]
     )]
     token: Option<h3s_auth::bootstrap::Token>,
-    #[arg(long)]
+    #[arg(long, conflicts_with = "kubeconfig")]
     token_file: Option<std::path::PathBuf>,
+    /// Kubelet-allowed node labels as key=value; repeat or comma-separate.
+    #[arg(long, value_delimiter = ',', value_name = "KEY=VALUE")]
+    node_labels: Vec<String>,
+    /// Explicit TokenRequest audience; omit to use the API server default.
+    #[arg(long)]
+    token_audience: Option<String>,
 }
 
 #[derive(Debug, Args)]
@@ -366,44 +387,16 @@ fn config_values(value: &str) -> Result<Vec<String>, String> {
 }
 
 fn allowed_config(command: &str, key: &str) -> bool {
-    let common = matches!(
-        key,
-        "config"
-            | "data-dir"
-            | "node-name"
-            | "node-ip"
-            | "kubelet-port"
-            | "container-runtime-endpoint"
-            | "default-runtime-handler"
-            | "service-proxy-nft"
-            | "cluster-dns"
-            | "cluster-domain"
-            | "token"
-            | "token-file"
-            | "log-format"
-    );
-    common
-        || match command {
-            "server" => matches!(
-                key,
-                "store"
-                    | "bind-address"
-                    | "https-listen-port"
-                    | "observability-port"
-                    | "tls-san"
-                    | "pki-dir"
-                    | "write-kubeconfig"
-                    | "cluster-cidr"
-                    | "node-cidr-mask-size"
-                    | "disable-agent"
-                    | "datastore-endpoint"
-                    | "datastore-ca-file"
-                    | "disable"
-                    | "traefik-http-port"
-            ),
-            "agent" => matches!(key, "server" | "server-ca-file"),
-            _ => false,
-        }
+    const COMMON: &str = "config data-dir node-name node-ip kubelet-port container-runtime-endpoint default-runtime-handler service-proxy-nft cluster-dns cluster-domain token token-file log-format";
+    if COMMON.split_whitespace().any(|name| name == key) {
+        return true;
+    }
+    let allowed = match command {
+        "server" => "store bind-address https-listen-port observability-port tls-san pki-dir write-kubeconfig cluster-cidr node-cidr-mask-size disable-agent datastore-endpoint datastore-ca-file disable traefik-http-port max-nodes",
+        "agent" => "kubeconfig server server-ca-file node-labels token-audience",
+        _ => "",
+    };
+    allowed.split_whitespace().any(|name| name == key)
 }
 
 fn read_config(
@@ -1037,6 +1030,7 @@ async fn run_server(args: ServerArgs) -> RunResult {
     store.maintain(GC_WINDOW).await?;
     let api = h3s_apiserver::Api::new(store.clone())
         .await?
+        .with_max_nodes(usize::from(args.max_nodes))
         .with_node_cidrs(&args.cluster_cidr, args.node_cidr_mask_size)
         .await?
         .with_bootstrap(pki.clone(), &token)?;
@@ -1381,22 +1375,55 @@ async fn fetch_server_ca_any(
     path.ok_or_else(|| input_error("CA fetch requires at least one --server endpoint").into())
 }
 
-async fn run_agent(args: AgentArgs) -> RunResult {
+type AgentResult<T> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
+
+/// Parse common agent cluster DNS and node label configuration.
+///
+/// # Errors
+/// Returns an error for invalid cluster DNS or rejected node labels.
+fn agent_common(
+    args: &AgentArgs,
+) -> AgentResult<(
+    Option<h3s_kubelet::ClusterDns>,
+    std::collections::BTreeMap<String, String>,
+)> {
     let cluster_dns = args
         .cluster_dns
-        .map(|ip| h3s_kubelet::ClusterDns::new(ip, args.cluster_domain))
+        .map(|ip| h3s_kubelet::ClusterDns::new(ip, args.cluster_domain.clone()))
         .transpose()?;
+    let node_labels = h3s_kubelet::parse_node_labels(&args.node_labels)?;
+    Ok((cluster_dns, node_labels))
+}
+
+/// Use an explicit CA file or fetch the CA through the token-authenticated endpoints.
+///
+/// # Errors
+/// Returns an error when no CA file or token is supplied, or every CA fetch fails.
+async fn resolve_agent_ca(
+    args: &AgentArgs,
+    servers: &[String],
+    token: Option<&str>,
+) -> AgentResult<std::path::PathBuf> {
+    if let Some(path) = &args.server_ca_file {
+        return Ok(path.clone());
+    }
+    let token = token.ok_or_else(|| input_error("CA fetch requires --token or --token-file"))?;
+    fetch_server_ca_any(servers, &args.data_dir, token).await
+}
+
+/// Run the agent in kubeconfig or native h3s join mode.
+///
+/// # Errors
+/// Returns configuration, kubeconfig/credential, CA fetch, connect or run errors.
+async fn run_agent(args: AgentArgs) -> RunResult {
+    let (cluster_dns, node_labels) = agent_common(&args)?;
+    if let Some(kubeconfig) = args.kubeconfig.clone() {
+        let config = kubeconfig_agent_config(&args, kubeconfig, node_labels, cluster_dns);
+        return run_native_agent(config).await;
+    }
     let token = read_token(args.token.as_ref(), args.token_file.as_deref(), None)?;
     let servers = h3s_kubelet::normalize_servers(&args.server)?;
-    let ca_file = match args.server_ca_file {
-        Some(path) => path,
-        None => {
-            let token = token
-                .as_deref()
-                .ok_or_else(|| input_error("CA fetch requires --token or --token-file"))?;
-            fetch_server_ca_any(&servers, &args.data_dir, token).await?
-        }
-    };
+    let ca_file = resolve_agent_ca(&args, &servers, token.as_deref()).await?;
     run_native_agent(h3s_kubelet::Config {
         servers,
         ca_file,
@@ -1409,8 +1436,36 @@ async fn run_agent(args: AgentArgs) -> RunResult {
         default_runtime_handler: args.default_runtime_handler,
         service_proxy_nft: args.service_proxy_nft,
         cluster_dns,
+        join_mode: h3s_kubelet::JoinMode::H3s,
+        kubeconfig: None,
+        node_labels,
+        token_audience: args.token_audience,
     })
     .await
+}
+fn kubeconfig_agent_config(
+    args: &AgentArgs,
+    kubeconfig: std::path::PathBuf,
+    node_labels: std::collections::BTreeMap<String, String>,
+    cluster_dns: Option<h3s_kubelet::ClusterDns>,
+) -> h3s_kubelet::Config {
+    h3s_kubelet::Config {
+        servers: Vec::new(),
+        ca_file: std::path::PathBuf::new(),
+        node_name: args.node_name.clone(),
+        node_ip: args.node_ip,
+        data_dir: args.data_dir.clone(),
+        token: None,
+        kubelet_port: args.kubelet_port,
+        runtime_endpoint: args.container_runtime_endpoint.clone(),
+        default_runtime_handler: args.default_runtime_handler.clone(),
+        service_proxy_nft: args.service_proxy_nft.clone(),
+        cluster_dns,
+        join_mode: h3s_kubelet::JoinMode::Kubeconfig,
+        kubeconfig: Some(kubeconfig),
+        node_labels,
+        token_audience: args.token_audience.clone(),
+    }
 }
 async fn run_native_agent(config: h3s_kubelet::Config) -> RunResult {
     let agent = h3s_kubelet::Agent::connect(config).await?;
@@ -2554,5 +2609,259 @@ mod tests {
             ],
             "CLI server override"
         );
+    }
+    fn agent_raw(extra: &[&str]) -> Vec<String> {
+        let mut raw: Vec<String> = [
+            "h3s",
+            "agent",
+            "--kubeconfig",
+            "/tmp/config",
+            "--node-name",
+            "worker",
+            "--node-ip",
+            "192.0.2.2",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+        raw.extend(extra.iter().map(|value| (*value).to_owned()));
+        raw
+    }
+
+    fn parse_agent(extra: &[&str]) -> Option<AgentArgs> {
+        let parsed = Multicall::try_parse_from(agent_raw(extra)).ok()?;
+        let Multicall::H3s(H3sCli {
+            command: Command::Agent(args),
+        }) = parsed
+        else {
+            return None;
+        };
+        Some(args)
+    }
+
+    /// # Panics
+    /// Panics when `--kubeconfig` requires `--server`.
+    #[test]
+    fn agent_kubeconfig_parses_without_server() {
+        let args = parse_agent(&[]).unwrap();
+        assert_eq!(
+            args.kubeconfig.as_deref(),
+            Some(std::path::Path::new("/tmp/config"))
+        );
+        assert!(
+            args.server.is_empty(),
+            "kubeconfig mode needs no server list"
+        );
+    }
+
+    /// # Panics
+    /// Panics when kubeconfig conflicts are not rejected.
+    #[test]
+    fn agent_kubeconfig_rejects_h3s_flags() {
+        let token = "a".repeat(64);
+        let conflicts = [
+            vec!["--server", "https://a.example:6443"],
+            vec!["--token", token.as_str()],
+            vec!["--token-file", "/tmp/token"],
+            vec!["--server-ca-file", "/tmp/ca.crt"],
+        ];
+        for extra in conflicts {
+            assert!(
+                parse_agent(&extra).is_none(),
+                "conflict rejected: {extra:?}"
+            );
+        }
+    }
+
+    /// # Panics
+    /// Panics when node label or token audience flags do not parse.
+    #[test]
+    fn agent_node_labels_and_token_audience_parse() {
+        let args = parse_agent(&[
+            "--node-labels",
+            "example.com/team=blue,topology.kubernetes.io/zone=us-central1-a",
+            "--node-labels",
+            "node.kubernetes.io/instance-type=e2-standard-2",
+            "--token-audience",
+            "https://issuer.example/cluster",
+        ])
+        .unwrap();
+        assert_eq!(
+            args.node_labels.len(),
+            3,
+            "repeated/comma labels: {:?}",
+            args.node_labels
+        );
+        assert_eq!(
+            args.token_audience.as_deref(),
+            Some("https://issuer.example/cluster")
+        );
+    }
+
+    /// # Panics
+    /// Panics when kubeconfig agent config does not carry labels and audience.
+    #[test]
+    fn kubeconfig_agent_config_maps_labels_and_audience() {
+        let args = parse_agent(&[
+            "--node-labels",
+            "example.com/team=blue",
+            "--token-audience",
+            "https://issuer.example/cluster",
+        ])
+        .unwrap();
+        let labels = h3s_kubelet::parse_node_labels(&args.node_labels).unwrap();
+        let config =
+            kubeconfig_agent_config(&args, std::path::PathBuf::from("/tmp/config"), labels, None);
+        assert_eq!(config.join_mode, h3s_kubelet::JoinMode::Kubeconfig);
+        assert_eq!(
+            config.kubeconfig.as_deref(),
+            Some(std::path::Path::new("/tmp/config"))
+        );
+        assert!(
+            config.servers.is_empty(),
+            "kubeconfig mode has no h3s servers"
+        );
+        assert_eq!(
+            config
+                .node_labels
+                .get("example.com/team")
+                .map(String::as_str),
+            Some("blue")
+        );
+        assert_eq!(
+            config.token_audience.as_deref(),
+            Some("https://issuer.example/cluster")
+        );
+    }
+
+    /// # Panics
+    /// Panics when agent config.yaml keys do not populate kubeconfig and labels.
+    #[test]
+    fn agent_kubeconfig_node_labels_and_token_audience_config_yaml() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(
+            file.path(),
+            "agent:\n  kubeconfig: /config/kubeconfig\n  node-labels: [example.com/team=blue]\n  token-audience: https://issuer.example/cluster\n  node-name: config-worker\n  node-ip: 192.0.2.20\n",
+        )
+        .unwrap();
+        let raw = vec![
+            std::ffi::OsString::from("h3s"),
+            "agent".into(),
+            "--config".into(),
+            file.path().as_os_str().to_owned(),
+        ];
+        let configured = configured_args(raw).unwrap();
+        let parsed = Multicall::try_parse_from(configured);
+        assert!(parsed.is_ok(), "config parse: {parsed:?}");
+        let Ok(Multicall::H3s(H3sCli {
+            command: Command::Agent(args),
+        })) = parsed
+        else {
+            return;
+        };
+        assert_eq!(
+            args.kubeconfig.as_deref(),
+            Some(std::path::Path::new("/config/kubeconfig"))
+        );
+        assert_eq!(args.node_labels, vec!["example.com/team=blue".to_owned()]);
+        assert_eq!(
+            args.token_audience.as_deref(),
+            Some("https://issuer.example/cluster")
+        );
+    }
+
+    /// # Panics
+    /// Panics when agent_common fails to parse cluster DNS or labels.
+    #[test]
+    fn agent_common_validates_cluster_dns_and_labels() {
+        let args = parse_agent(&[
+            "--node-labels",
+            "example.com/team=blue",
+            "--cluster-dns",
+            "10.43.0.10",
+        ])
+        .unwrap();
+        let (dns, labels) = agent_common(&args).unwrap();
+        assert!(dns.is_some(), "cluster DNS parsed");
+        assert_eq!(
+            labels.get("example.com/team").map(String::as_str),
+            Some("blue")
+        );
+        let mut bad = parse_agent(&[]).unwrap();
+        bad.node_labels = vec!["k8s.io/private=x".into()];
+        assert!(agent_common(&bad).is_err(), "restricted label rejected");
+    }
+
+    /// # Panics
+    /// Panics when explicit CA resolution or missing-token failure differs.
+    #[tokio::test]
+    async fn resolve_agent_ca_uses_explicit_file_or_token() {
+        let mut args = parse_agent(&[]).unwrap();
+        args.server_ca_file = Some(std::path::PathBuf::from("/tmp/ca.crt"));
+        let path = resolve_agent_ca(&args, &["https://a.example:6443".into()], None)
+            .await
+            .unwrap();
+        assert_eq!(path, std::path::PathBuf::from("/tmp/ca.crt"));
+        args.server_ca_file = None;
+        assert!(
+            resolve_agent_ca(&args, &[], None).await.is_err(),
+            "CA fetch needs a token"
+        );
+    }
+
+    /// # Panics
+    /// Panics when `--max-nodes` accepts out-of-range values or rejects bounds.
+    #[test]
+    fn max_nodes_cli_range_is_enforced() {
+        let default = Multicall::try_parse_from(["h3s", "server"]);
+        assert!(default.is_ok(), "default parse: {default:?}");
+        let Ok(Multicall::H3s(H3sCli {
+            command: Command::Server(args),
+        })) = default
+        else {
+            return;
+        };
+        assert_eq!(args.max_nodes, 64, "default max-nodes");
+        for (value, expected) in [("1", 1u16), ("192", 192u16)] {
+            let parsed = Multicall::try_parse_from(["h3s", "server", "--max-nodes", value]);
+            assert!(parsed.is_ok(), "accepted {value}: {parsed:?}");
+            let Ok(Multicall::H3s(H3sCli {
+                command: Command::Server(args),
+            })) = parsed
+            else {
+                return;
+            };
+            assert_eq!(args.max_nodes, expected);
+        }
+        for value in ["0", "193"] {
+            assert!(
+                Multicall::try_parse_from(["h3s", "server", "--max-nodes", value]).is_err(),
+                "rejected {value}"
+            );
+        }
+    }
+
+    /// # Panics
+    /// Panics when server config.yaml max-nodes is not wired.
+    #[test]
+    fn max_nodes_config_yaml_is_supported() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(file.path(), "server:\n  max-nodes: 192\n").unwrap();
+        let raw = vec![
+            std::ffi::OsString::from("h3s"),
+            "server".into(),
+            "--config".into(),
+            file.path().as_os_str().to_owned(),
+        ];
+        let configured = configured_args(raw).unwrap();
+        let parsed = Multicall::try_parse_from(configured);
+        assert!(parsed.is_ok(), "config parse: {parsed:?}");
+        let Ok(Multicall::H3s(H3sCli {
+            command: Command::Server(args),
+        })) = parsed
+        else {
+            return;
+        };
+        assert_eq!(args.max_nodes, 192);
     }
 }

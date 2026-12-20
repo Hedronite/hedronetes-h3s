@@ -73,8 +73,29 @@ pub(super) async fn claim(agent: &Agent, ns: &str, claim: &str) -> Result<String
         .ok_or_else(|| invalid("invalid local volume path"))
 }
 
+/// Build a TokenRequest body; omitted audiences let Kubernetes/GKE use its
+/// cluster default issuer audience.
+fn token_request_body(agent: &Agent, pod_name: &str, uid: &str) -> Value {
+    let bound = serde_json::json!({"kind": "Pod", "name": pod_name, "uid": uid});
+    let spec = match &agent.token_audience {
+        Some(audience) => serde_json::json!({
+            "audiences": [audience],
+            "expirationSeconds": 3607,
+            "boundObjectRef": bound,
+        }),
+        None => serde_json::json!({
+            "expirationSeconds": 3607,
+            "boundObjectRef": bound,
+        }),
+    };
+    serde_json::json!({
+        "apiVersion": "authentication.k8s.io/v1",
+        "kind": "TokenRequest",
+        "spec": spec,
+    })
+}
+
 /// A bound token for this Pod, minted through the API as the node identity.
-/// The audience is the one the cluster API accepts.
 pub(super) async fn token(
     agent: &Agent,
     ns: &str,
@@ -89,22 +110,15 @@ pub(super) async fn token(
     {
         return Err(invalid("invalid token subject"));
     }
+    let body = token_request_body(agent, pod_name, uid);
     let (code, v) = agent
         .request(
             Method::POST,
             &format!("api/v1/namespaces/{ns}/serviceaccounts/{account}/token"),
-            Some(serde_json::json!({
-                "apiVersion": "authentication.k8s.io/v1",
-                "kind": "TokenRequest",
-                "spec": {
-                    "audiences": ["https://kubernetes.default.svc"],
-                    "expirationSeconds": 3607,
-                    "boundObjectRef": {"kind": "Pod", "name": pod_name, "uid": uid},
-                },
-            })),
+            Some(body),
         )
         .await?;
-    if code != 201 {
+    if !matches!(code, 200 | 201) {
         return Err(crate::Error::Status(code));
     }
     v["status"]["token"]
@@ -327,5 +341,34 @@ mod tests {
         assert_eq!(expand("$(unclosed", &vars), "$(unclosed");
         assert!(!env_name("bad=name"));
         assert!(env_value(b"secret\0value".to_vec()).is_err());
+    }
+    /// # Panics
+    /// Panics when TokenRequest body audience omission or override is wrong.
+    #[test]
+    fn token_request_body_omits_or_sets_audience() {
+        let dir = tempfile::tempdir().unwrap();
+        let client = reqwest::Client::builder()
+            .https_only(true)
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap();
+        let mut agent = crate::test_agent(dir.path(), None, client).unwrap();
+        let body = token_request_body(&agent, "pod-a", "uid-1");
+        assert!(
+            body.pointer("/spec/audiences").is_none(),
+            "omitted default audience: {body}"
+        );
+        assert_eq!(
+            body.pointer("/spec/boundObjectRef/name")
+                .and_then(Value::as_str),
+            Some("pod-a")
+        );
+        agent.token_audience = Some("https://issuer.example/cluster".into());
+        let body = token_request_body(&agent, "pod-a", "uid-1");
+        assert_eq!(
+            body.pointer("/spec/audiences"),
+            Some(&serde_json::json!(["https://issuer.example/cluster"]))
+        );
     }
 }

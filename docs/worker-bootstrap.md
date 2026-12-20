@@ -95,6 +95,58 @@ operator. It is not a public cluster configuration or a substitute for node
 credentials. Do not share PKI bundles, tokens, or admin kubeconfigs through
 source control, Nix stores, or logs.
 
+## Stock Kubernetes / GKE join (`--kubeconfig`)
+
+`h3s agent --kubeconfig <PATH>` selects `JoinMode::Kubeconfig` for a stock
+Kubernetes or GKE API server. The kubeconfig is a private regular file (mode
+0600; symlinks are rejected) whose `current-context` resolves to an HTTPS API
+origin, the cluster CA (`certificate-authority-data` or
+`certificate-authority`), and a client certificate/key pair
+(`client-certificate-data`/`client-certificate` and
+`client-key-data`/`client-key`). Relative file paths resolve against the
+kubeconfig directory. The client certificate must verify against the cluster CA
+and identify `system:node:<node_name>` in `system:nodes`; a missing or
+mismatched identity, malformed field or non-HTTPS origin fails closed. File
+contents, keys and certificates are never logged or included in errors.
+
+`--kubeconfig` conflicts with the h3s enrollment flags `--server`, `--token`,
+`--token-file` and `--server-ca-file`; `--server` is required only in the
+default `JoinMode::H3s`. `kubeconfig` is accepted as an agent `config.yaml` key.
+
+```sh
+h3s agent --kubeconfig /etc/hedronetes/kubeconfig \
+  --node-name hedronetes-gke-1 --node-ip 10.0.0.10 \
+  --data-dir /var/lib/hedronetes \
+  --container-runtime-endpoint unix:///run/containerd/containerd.sock
+```
+
+In `JoinMode::Kubeconfig` the agent never dials `/v1-h3s/join`,
+`/v1-h3s/serving` or `/v1-h3s/connect`, and does not start the h3s serving
+certificate flow, supervisor tunnel or loopback kubelet listener. Node
+registration, ten-second heartbeats, `kube-node-lease` Lease updates, Pod
+sweep/CRI execution, ConfigMap/Secret and bound ServiceAccount token projection,
+and Pod status updates all use the stock Kubernetes API.
+
+Node create/status carries standard `status.nodeInfo` fields
+(`kubeletVersion`, `operatingSystem`, `architecture`,
+`containerRuntimeVersion`, `kernelVersion`, `osImage`). Optional
+`--node-labels key=value` (repeatable or comma-separated; `node-labels` in
+`config.yaml`) adds kubelet-allowed labels such as
+`topology.kubernetes.io/zone` or `example.com/team` for scheduling selectors.
+Restricted `node-restriction.kubernetes.io/*` and administrative
+`kubernetes.io`/`k8s.io` labels, kubelet-managed hostname/OS/arch labels, and
+malformed or duplicate labels are rejected.
+
+Bound ServiceAccount `TokenRequest`s omit `audiences` by default so Kubernetes
+or GKE uses the cluster's default issuer audience; this satisfies GKE v1.34
+`ServiceAccountNodeAudienceRestriction` without hardcoding
+`https://kubernetes.default.svc`. An explicit `--token-audience <AUD>`
+(`token-audience` in `config.yaml`) sends exactly that audience instead. The
+request remains bound to the assigned Pod name and UID. Stock Kubernetes
+defaults `enableServiceLinks` to true, while the h3s `restricted-v1` Pod profile
+requires `enableServiceLinks: false`; GKE CNI, Service routing, DNS and CSI
+volumes are not provided by this join mode.
+
 ## Identity, restart and recovery
 
 `<data-dir>/agent/identity.json` (0600, in a 0700 directory) persists the

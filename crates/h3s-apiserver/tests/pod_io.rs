@@ -32,6 +32,10 @@ fn config(s: &Server, dir: &Path, runtime: bool) -> Config {
         default_runtime_handler: "youki".into(),
         service_proxy_nft: None,
         cluster_dns: None,
+        join_mode: h3s_kubelet::JoinMode::H3s,
+        kubeconfig: None,
+        node_labels: Default::default(),
+        token_audience: None,
     }
 }
 

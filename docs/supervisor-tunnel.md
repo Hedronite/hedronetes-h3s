@@ -114,8 +114,11 @@ Yamux 0.14.0 provides stream multiplexing and flow control. Each connection allo
 per stream). An admission semaphore permits only eight simultaneous caller-held
 streams, leaving headroom for closing streams. Excess opens return WouldBlock
 without opening another wire stream. Cancelled requests are dropped before
-opening a stream. The supervisor holds at most 64 node reservations, within the transport's
-256 TLS connection limit. Pending server opens use a bounded queue. Opening a
+opening a stream. The supervisor holds at most 64 node reservations by default. `h3s server
+--max-nodes <1..=192>` (`max-nodes` in `config.yaml`, default 64) tunes this
+cap while leaving headroom under the transport's 256 TLS connection permit
+budget, which is shared by API and tunnel connections. Pending server opens use
+a bounded queue. Opening a
 stream, its fixed-service handshake and acknowledgement have a five-second
 budget; the worker's initial request and local TCP connect each have three seconds.
 
