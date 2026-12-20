@@ -105,20 +105,8 @@ pub(crate) async fn resource(
     } else {
         false
     };
-    let node_constrained = user.node_name().is_some()
-        && matches!(target.resource.kind, "Pod" | "Secret" | "ConfigMap");
-    if node_constrained {
-        if !node_allowed {
-            return Err(Failure::new(
-                403,
-                "Forbidden",
-                format!(
-                    "user {} cannot {verb} {}",
-                    user.name, target.resource.plural
-                ),
-            ));
-        }
-    } else if !rbac_allowed && !node_allowed {
+    let allowed = node_resource_allowed(user, node_allowed, rbac_allowed, target, verb);
+    if !allowed {
         return Err(Failure::new(
             403,
             "Forbidden",
@@ -148,6 +136,22 @@ pub(crate) async fn resource(
         selection,
         read_guard,
     })
+}
+
+fn node_resource_allowed(
+    user: &User,
+    node_allowed: bool,
+    rbac_allowed: bool,
+    target: &Target,
+    verb: &str,
+) -> bool {
+    if user.node_name().is_none() {
+        return rbac_allowed;
+    }
+    node_allowed
+        || (rbac_allowed
+            && target.resource.kind == "Node"
+            && matches!(verb, "get" | "list" | "watch"))
 }
 
 /// The RBAC API group these objects live in.
