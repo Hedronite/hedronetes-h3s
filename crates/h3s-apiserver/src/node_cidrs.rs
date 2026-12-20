@@ -259,6 +259,12 @@ mod tests {
         assert_eq!(state.next("fresh").unwrap(), "172.17.1.0/24");
     }
 
+    fn ledger_fixture(configured: &NodeCidrAllocations) -> Option<StoredObject> {
+        let ledger_key = key(KEY.into()).ok()?;
+        let value = serde_json::to_value(configured).ok()?;
+        stored(ledger_key, &value).ok()
+    }
+
     /// Return non-conflict ledger storage failures to the caller.
     ///
     /// # Panics
@@ -273,7 +279,16 @@ mod tests {
             value: Vec::new(),
             revision: 0,
         };
-        let outcome = update_ledger(&store, &missing, configured).await;
+        let outcome = update_ledger(&store, &missing, configured.clone()).await;
         assert!(outcome.is_err(), "missing ledger update must fail");
+        let created = ledger_fixture(&configured);
+        assert!(created.is_some(), "ledger fixture must build");
+        let Some(created) = created else {
+            return;
+        };
+        let saved = store.create(created).await;
+        assert!(saved.is_ok(), "ledger fixture must store");
+        let conflict = update_ledger(&store, &missing, configured).await;
+        assert!(matches!(conflict, Ok(false)), "{conflict:?}");
     }
 }

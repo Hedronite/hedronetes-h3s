@@ -1,7 +1,7 @@
 //! API-owned relationship reads and node admission for M1. No node, controller,
 //! or authorizer opens the registry directly. Decisions use persisted Pod state.
 use crate::{key, object, resources::Target, Api, Failure, Result};
-use h3s_auth::{node_label_allowed, User};
+use h3s_auth::{node_annotation_allowed, node_label_allowed, User};
 use h3s_storage::ListSelect;
 use serde_json::Value;
 use std::collections::BTreeSet;
@@ -146,11 +146,8 @@ pub fn admit(
             let old = old.unwrap_or(&empty);
             if !node_spec_fields_allowed(value, old) {
                 return Err(deny(
-                    "node network allocation and configSource are administrator-managed",
+                    "Node taints, scheduling fields, network allocation and configSource are administrator-managed",
                 ));
-            }
-            if verb != "create" && !equivalent(&value["spec"]["taints"], &old["spec"]["taints"]) {
-                return Err(deny("nodes may not modify their taints"));
             }
             if !node_metadata_fields_allowed(value, old) {
                 return Err(deny(
@@ -160,6 +157,11 @@ pub fn admit(
             if !node_labels_allowed(value, old) {
                 return Err(deny(
                     "nodes may not modify administrative Kubernetes labels",
+                ));
+            }
+            if !node_annotations_allowed(value, old) {
+                return Err(deny(
+                    "nodes may not modify administrative Kubernetes annotations",
                 ));
             }
         }
@@ -183,44 +185,87 @@ pub fn admit(
                 return Err(deny("node may not alter Pod resource claim allocation"));
             }
         }
-        ("coordination.k8s.io", "Lease")
-            if target.namespace.as_deref() != Some("kube-node-lease")
-                || value["metadata"]["name"] != node =>
-        {
-            return Err(deny(
-                "node may modify only its named lease in kube-node-lease",
-            ));
+        ("coordination.k8s.io", "Lease") => {
+            let lease_name = value.pointer("/metadata/name").and_then(Value::as_str);
+            if target.namespace.as_deref() != Some("kube-node-lease") || lease_name != Some(node) {
+                return Err(deny(
+                    "node may modify only its named lease in kube-node-lease",
+                ));
+            }
         }
-        _ => {}
+        _ => {
+            return Err(deny(
+                "nodes may modify only their own Node, assigned Pods, and named lease",
+            ))
+        }
     }
     Ok(())
 }
 
+fn fields_equivalent(value: &Value, old: &Value, section: &str, fields: &[&str]) -> bool {
+    let null = Value::Null;
+    fields.iter().all(|field| {
+        let current = value.get(section).and_then(|v| v.get(*field));
+        let previous = old.get(section).and_then(|v| v.get(*field));
+        equivalent(current.unwrap_or(&null), previous.unwrap_or(&null))
+    })
+}
+
 fn node_spec_fields_allowed(value: &Value, old: &Value) -> bool {
-    ["podCIDR", "podCIDRs", "configSource"]
-        .iter()
-        .all(|field| equivalent(&value["spec"][field], &old["spec"][field]))
+    fields_equivalent(
+        value,
+        old,
+        "spec",
+        &[
+            "podCIDR",
+            "podCIDRs",
+            "configSource",
+            "taints",
+            "unschedulable",
+            "externalID",
+            "providerID",
+        ],
+    )
 }
 fn node_metadata_fields_allowed(value: &Value, old: &Value) -> bool {
-    [
-        "ownerReferences",
-        "finalizers",
-        "deletionTimestamp",
-        "deletionGracePeriodSeconds",
-    ]
-    .iter()
-    .all(|field| equivalent(&value["metadata"][field], &old["metadata"][field]))
+    fields_equivalent(
+        value,
+        old,
+        "metadata",
+        &[
+            "ownerReferences",
+            "finalizers",
+            "deletionTimestamp",
+            "deletionGracePeriodSeconds",
+        ],
+    )
 }
-fn node_labels_allowed(value: &Value, old: &Value) -> bool {
-    let labels: BTreeSet<_> = [value, old]
+fn metadata_map<'a>(value: &'a Value, field: &str) -> Option<&'a serde_json::Map<String, Value>> {
+    value
+        .get("metadata")
+        .and_then(|metadata| metadata.get(field))
+        .and_then(Value::as_object)
+}
+
+fn node_map_allowed(value: &Value, old: &Value, field: &str, allowed: fn(&str) -> bool) -> bool {
+    let keys: BTreeSet<&str> = [value, old]
         .into_iter()
-        .filter_map(|v| v["metadata"]["labels"].as_object())
-        .flat_map(|m| m.keys())
+        .filter_map(|v| metadata_map(v, field))
+        .flat_map(|map| map.keys().map(String::as_str))
         .collect();
-    labels.into_iter().all(|label| {
-        value["metadata"]["labels"][label] == old["metadata"]["labels"][label]
-            || node_label_allowed(label)
+    keys.into_iter().all(|key| {
+        metadata_map(value, field).and_then(|map| map.get(key))
+            == metadata_map(old, field).and_then(|map| map.get(key))
+            || allowed(key)
     })
+}
+
+fn node_labels_allowed(value: &Value, old: &Value) -> bool {
+    node_map_allowed(value, old, "labels", node_label_allowed)
+}
+
+fn node_annotations_allowed(value: &Value, old: &Value) -> bool {
+    node_map_allowed(value, old, "annotations", node_annotation_allowed)
 }
 
 #[cfg(test)]
@@ -372,6 +417,91 @@ mod tests {
         assert!(!node_labels_allowed(&denied, &base));
         let empty = json!({"metadata": {}, "spec": {}});
         assert!(node_labels_allowed(&empty, &empty));
+    }
+    fn with_annotation(base: &Value, key: &str, value: &str) -> Value {
+        let mut changed = base.clone();
+        if let Some(metadata) = changed.get_mut("metadata").and_then(Value::as_object_mut) {
+            let annotations = metadata.entry("annotations").or_insert_with(|| json!({}));
+            if let Some(map) = annotations.as_object_mut() {
+                map.insert(key.into(), json!(value));
+            }
+        }
+        changed
+    }
+    #[test]
+    /// # Panics
+    /// Panics when administrative Node spec fields or annotations can be added.
+    fn node_admit_helpers_cover_admin_fields_and_annotations() {
+        let base = json!({
+            "metadata": {"name": "a", "labels": {}, "annotations": {"preserved": "old"}},
+            "spec": {"podCIDR": "10.42.0.0/24", "taints": []}
+        });
+        for field in [
+            "podCIDR",
+            "podCIDRs",
+            "configSource",
+            "taints",
+            "unschedulable",
+            "externalID",
+            "providerID",
+        ] {
+            let changed = with_section_field(&base, "spec", field, json!("changed"));
+            assert!(!node_spec_fields_allowed(&changed, &base), "{field}");
+        }
+        for key in [
+            "node-restriction.kubernetes.io/trusted",
+            "corp.node-restriction.kubernetes.io/trusted",
+            "kubernetes.io/private",
+            "k8s.io/private",
+            "corp.kubernetes.io/private",
+        ] {
+            let changed = with_annotation(&base, key, "true");
+            assert!(!node_annotations_allowed(&changed, &base), "{key}");
+        }
+        for key in [
+            "flannel.alpha.coreos.com/backend-type",
+            "volumes.kubernetes.io/controller-managed-attach-detach",
+            "node.kubernetes.io/instance-type",
+            "custom",
+        ] {
+            let changed = with_annotation(&base, key, "true");
+            assert!(node_annotations_allowed(&changed, &base), "{key}");
+        }
+        assert!(node_annotations_allowed(&base, &base));
+    }
+    #[test]
+    /// # Panics
+    /// Panics when a Node identity can write an unlisted resource or admin Node field.
+    fn node_admit_default_denies_unlisted_writes_and_admin_create_fields() {
+        let user = node_user("a");
+        for kind in ["Service", "ConfigMap", "Deployment"] {
+            let target = target(kind, Some("team-a"), "x", None);
+            let value = json!({"metadata": {"name": "x"}});
+            assert!(
+                admit(&user, &target, "create", &value, None).is_err(),
+                "{kind}"
+            );
+        }
+        let nodes = target("Node", None, "a", None);
+        let base = node_object("a");
+        assert!(admit(&user, &nodes, "create", &base, None).is_ok());
+        for field in [
+            "podCIDR",
+            "podCIDRs",
+            "configSource",
+            "taints",
+            "unschedulable",
+            "externalID",
+            "providerID",
+        ] {
+            let value = with_section_field(&base, "spec", field, json!("value"));
+            assert!(
+                admit(&user, &nodes, "create", &value, None).is_err(),
+                "{field}"
+            );
+        }
+        let restricted = with_annotation(&base, "node-restriction.kubernetes.io/trusted", "true");
+        assert!(admit(&user, &nodes, "create", &restricted, None).is_err());
     }
     #[test]
     /// # Panics

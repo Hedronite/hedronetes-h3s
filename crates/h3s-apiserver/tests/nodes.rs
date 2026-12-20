@@ -398,10 +398,13 @@ async fn pod_status_and_deletion_are_bound_to_persisted_assignment() {
     ] {
         assert_eq!(s.json(s.admin(), "POST", base, p).await.0, 201);
     }
-    let (code, changed) = s.patch(worker(&s,"a"), &format!("{base}/owned/status"), "application/merge-patch+json", json!({"spec":{"nodeName":"b"},"metadata":{"labels":{"owner":"spoof"}},"status":{"phase":"Running"}})).await;
+    let (code, changed) = s.patch(worker(&s,"a"), &format!("{base}/owned/status"), "application/merge-patch+json", json!({"spec":{"nodeName":"b"},"metadata":{"labels":{"owner":"spoof"},"annotations":{"spoof":"yes"}},"status":{"phase":"Running"}})).await;
     assert_eq!(code, 200, "{changed}");
     assert_eq!(changed["spec"]["nodeName"], "a");
     assert!(changed["metadata"]["labels"].is_null());
+    assert!(changed
+        .pointer("/metadata/annotations")
+        .is_none_or(Value::is_null));
     broad_node_role(&s).await;
     for name in ["foreign", "unscheduled"] {
         assert_eq!(
@@ -704,6 +707,47 @@ fn at<'a>(value: &'a Value, path: &[&str]) -> &'a Value {
         .fold(value, |current, key| current.get(*key).unwrap_or(&NULL))
 }
 
+fn with_annotation(mut value: Value, key: &str, val: &str) -> Value {
+    if let Some(metadata) = value.get_mut("metadata").and_then(Value::as_object_mut) {
+        let annotations = metadata.entry("annotations").or_insert_with(|| json!({}));
+        if let Some(map) = annotations.as_object_mut() {
+            map.insert(key.into(), json!(val));
+        }
+    }
+    value
+}
+fn with_spec_field(mut value: Value, field: &str, val: Value) -> Value {
+    if let Some(object) = value.as_object_mut() {
+        let spec = object.entry("spec").or_insert_with(|| json!({}));
+        if let Some(map) = spec.as_object_mut() {
+            map.insert(field.into(), val);
+        }
+    }
+    value
+}
+fn with_metadata_field(mut value: Value, field: &str, val: Value) -> Value {
+    if let Some(metadata) = value.get_mut("metadata").and_then(Value::as_object_mut) {
+        metadata.insert(field.into(), val);
+    }
+    value
+}
+fn spec_patch(field: &str, value: Value) -> Value {
+    let mut spec = serde_json::Map::new();
+    spec.insert(field.into(), value);
+    let mut root = serde_json::Map::new();
+    root.insert("spec".into(), Value::Object(spec));
+    Value::Object(root)
+}
+fn annotation_patch(key: &str, value: Value) -> Value {
+    let mut annotations = serde_json::Map::new();
+    annotations.insert(key.into(), value);
+    let mut metadata = serde_json::Map::new();
+    metadata.insert("annotations".into(), Value::Object(annotations));
+    let mut root = serde_json::Map::new();
+    root.insert("metadata".into(), Value::Object(metadata));
+    Value::Object(root)
+}
+
 fn with_metadata_label(mut value: Value, key: &str, val: &str) -> Value {
     if let Some(meta) = value.get_mut("metadata").and_then(Value::as_object_mut) {
         let labels = meta.entry("labels").or_insert_with(|| json!({}));
@@ -712,6 +756,382 @@ fn with_metadata_label(mut value: Value, key: &str, val: &str) -> Value {
         }
     }
     value
+}
+
+/// Create an administrative Node with policy-owned fields and restricted annotations.
+///
+/// # Panics
+/// Panics when the administrative Node fixture cannot be created.
+async fn admin_policy_node(s: &Server) {
+    let admin_node = json!({"apiVersion":"v1","kind":"Node","metadata":{"name":"a","labels":{"kubernetes.io/hostname":"a","kubernetes.io/os":"linux","kubernetes.io/arch":"arm64"},"annotations":{"preserve":"value","node-restriction.kubernetes.io/trusted":"existing"}},"spec":{"podCIDR":"10.42.0.0/24","podCIDRs":["10.42.0.0/24"],"taints":[{"key":"admin","effect":"NoSchedule"}],"unschedulable":true,"externalID":"old","providerID":"old://id","configSource":{"configMap":{"name":"admin"}}}});
+    let (code, created) = s.json(s.admin(), "POST", "/api/v1/nodes", admin_node).await;
+    assert_eq!(code, 201, "{created}");
+}
+
+/// Seed read-only objects a node may inspect.
+///
+/// # Panics
+/// Panics when an administrative read-only fixture cannot be created.
+async fn seed_node_read_only_objects(s: &Server) {
+    for (path, body) in [
+        (
+            "/api/v1/namespaces/team-a/services",
+            json!({"apiVersion":"v1","kind":"Service","metadata":{"name":"svc"},"spec":{"ports":[{"port":80}]}}),
+        ),
+        (
+            "/apis/discovery.k8s.io/v1/namespaces/team-a/endpointslices",
+            json!({"apiVersion":"discovery.k8s.io/v1","kind":"EndpointSlice","metadata":{"name":"slice"},"addressType":"IPv4","endpoints":[]}),
+        ),
+        (
+            "/api/v1/persistentvolumes",
+            json!({"apiVersion":"v1","kind":"PersistentVolume","metadata":{"name":"pv"},"spec":{"capacity":{"storage":"1Gi"},"accessModes":["ReadWriteOnce"],"local":{"path":"/tmp/worker-pv"}}}),
+        ),
+        (
+            "/api/v1/namespaces/team-a/persistentvolumeclaims",
+            json!({"apiVersion":"v1","kind":"PersistentVolumeClaim","metadata":{"name":"claim"},"spec":{"accessModes":["ReadWriteOnce"],"resources":{"requests":{"storage":"1Gi"}}}}),
+        ),
+        (
+            "/apis/node.k8s.io/v1/runtimeclasses",
+            json!({"apiVersion":"node.k8s.io/v1","kind":"RuntimeClass","metadata":{"name":"kata-clh"},"handler":"kata-clh"}),
+        ),
+    ] {
+        let (code, response) = s.json(s.admin(), "POST", path, body).await;
+        assert_eq!(code, 201, "{path}: {response}");
+    }
+}
+
+/// # Panics
+/// Panics when a node can create a Node with administrative fields or annotations.
+#[tokio::test]
+async fn node_create_rejects_admin_fields_and_restricted_annotations() {
+    let Ok(dir) = tempfile::tempdir() else {
+        return;
+    };
+    let s = Server::start(dir.path()).await;
+    for (field, value) in [
+        (
+            "taints",
+            json!([{"key":"maintenance","effect":"NoSchedule"}]),
+        ),
+        ("unschedulable", json!(true)),
+        ("externalID", json!("node-1")),
+        ("providerID", json!("provider://node-1")),
+        ("podCIDR", json!("10.42.0.0/24")),
+        ("podCIDRs", json!(["10.42.0.0/24"])),
+        ("configSource", json!({"configMap":{"name":"admin"}})),
+    ] {
+        let body = with_spec_field(node("a"), field, value);
+        let (code, response) = s.json(worker(&s, "a"), "POST", "/api/v1/nodes", body).await;
+        assert_eq!(code, 403, "{field}: {response}");
+    }
+    for key in [
+        "node-restriction.kubernetes.io/trusted",
+        "corp.node-restriction.kubernetes.io/trusted",
+        "kubernetes.io/private",
+        "k8s.io/private",
+    ] {
+        let body = with_annotation(node("a"), key, "true");
+        let (code, response) = s.json(worker(&s, "a"), "POST", "/api/v1/nodes", body).await;
+        assert_eq!(code, 403, "{key}: {response}");
+    }
+}
+
+/// # Panics
+/// Panics when a node can create a Node with protected metadata.
+#[tokio::test]
+async fn node_create_rejects_protected_metadata() {
+    let Ok(dir) = tempfile::tempdir() else {
+        return;
+    };
+    let s = Server::start(dir.path()).await;
+    for (field, value) in [
+        (
+            "ownerReferences",
+            json!([{"apiVersion":"v1","kind":"Node","name":"b","uid":"foreign","controller":true}]),
+        ),
+        ("finalizers", json!(["example.test/hold"])),
+        ("deletionTimestamp", json!("2026-09-08T00:00:00Z")),
+        ("deletionGracePeriodSeconds", json!(0)),
+    ] {
+        let body = with_metadata_field(node("a"), field, value);
+        let (code, response) = s.json(worker(&s, "a"), "POST", "/api/v1/nodes", body).await;
+        assert_eq!(code, 403, "{field}: {response}");
+    }
+}
+
+/// # Panics
+/// Panics when a node can change administrative Node spec fields.
+#[tokio::test]
+async fn node_update_rejects_admin_spec_changes() {
+    let Ok(dir) = tempfile::tempdir() else {
+        return;
+    };
+    let s = Server::start(dir.path()).await;
+    admin_policy_node(&s).await;
+    for (field, value) in [
+        ("podCIDR", json!("10.42.9.0/24")),
+        ("podCIDRs", json!(["10.42.9.0/24"])),
+        ("configSource", Value::Null),
+        ("taints", json!([])),
+        ("unschedulable", json!(false)),
+        ("externalID", json!("other")),
+        ("providerID", json!("other://id")),
+    ] {
+        let patch = spec_patch(field, value);
+        let (code, response) = s
+            .patch(
+                worker(&s, "a"),
+                "/api/v1/nodes/a",
+                "application/merge-patch+json",
+                patch,
+            )
+            .await;
+        assert_eq!(code, 403, "{field}: {response}");
+    }
+}
+
+/// # Panics
+/// Panics when a node can change restricted annotations or flannel updates fail.
+#[tokio::test]
+async fn node_update_denies_restricted_annotations_and_allows_flannel() {
+    let Ok(dir) = tempfile::tempdir() else {
+        return;
+    };
+    let s = Server::start(dir.path()).await;
+    admin_policy_node(&s).await;
+    for (key, value) in [
+        ("node-restriction.kubernetes.io/trusted", Value::Null),
+        ("kubernetes.io/private", json!("true")),
+        ("k8s.io/private", json!("true")),
+    ] {
+        let patch = annotation_patch(key, value);
+        let (code, response) = s
+            .patch(
+                worker(&s, "a"),
+                "/api/v1/nodes/a",
+                "application/merge-patch+json",
+                patch,
+            )
+            .await;
+        assert_eq!(code, 403, "{key}: {response}");
+    }
+    let patch = annotation_patch("flannel.alpha.coreos.com/backend-type", json!("vxlan"));
+    let (code, updated) = s
+        .patch(
+            worker(&s, "a"),
+            "/api/v1/nodes/a",
+            "application/merge-patch+json",
+            patch,
+        )
+        .await;
+    assert_eq!(code, 200, "{updated}");
+    assert_eq!(
+        updated
+            .pointer("/metadata/annotations/preserve")
+            .and_then(Value::as_str),
+        Some("value")
+    );
+}
+
+/// # Panics
+/// Panics when broad additive RBAC opens node writes or unlisted resource access.
+#[tokio::test]
+async fn node_default_deny_holds_under_overbroad_rbac() {
+    let Ok(dir) = tempfile::tempdir() else {
+        return;
+    };
+    let s = Server::start(dir.path()).await;
+    broad_node_role(&s).await;
+    for (method, path) in [
+        ("GET", "/api/v1/namespaces"),
+        ("GET", "/api/v1/namespaces/team-a/serviceaccounts"),
+        ("GET", "/apis/apps/v1/namespaces/team-a/deployments"),
+        ("GET", "/apis/apps/v1/namespaces/team-a/replicasets"),
+        (
+            "GET",
+            "/apis/rbac.authorization.k8s.io/v1/namespaces/team-a/roles",
+        ),
+        ("GET", "/apis/rbac.authorization.k8s.io/v1/clusterroles"),
+        ("GET", "/apis/storage.k8s.io/v1/storageclasses"),
+        (
+            "GET",
+            "/apis/networking.k8s.io/v1/namespaces/team-a/ingresses",
+        ),
+        ("GET", "/api/v1/namespaces/team-a/secrets/unrelated"),
+        ("POST", "/api/v1/namespaces/team-a/secrets"),
+        ("POST", "/api/v1/namespaces/team-a/configmaps"),
+        ("DELETE", "/api/v1/persistentvolumes/pv"),
+        ("POST", "/api/v1/namespaces/team-a/persistentvolumeclaims"),
+        ("DELETE", "/api/v1/namespaces/team-a/services/svc"),
+        ("POST", "/apis/node.k8s.io/v1/runtimeclasses"),
+        (
+            "POST",
+            "/apis/coordination.k8s.io/v1/namespaces/default/leases",
+        ),
+        (
+            "GET",
+            "/apis/coordination.k8s.io/v1/namespaces/kube-node-lease/leases/other",
+        ),
+    ] {
+        let body = json!({"apiVersion":"v1","kind":"Secret","metadata":{"name":"probe"}});
+        let (code, response) = s.json(worker(&s, "a"), method, path, body).await;
+        assert_eq!(code, 403, "{method} {path}: {response}");
+    }
+}
+
+/// # Panics
+/// Panics when a node cannot read allowlisted resources.
+#[tokio::test]
+async fn node_read_only_resources_stay_available() {
+    let Ok(dir) = tempfile::tempdir() else {
+        return;
+    };
+    let s = Server::start(dir.path()).await;
+    s.namespace("team-a").await;
+    seed_node_read_only_objects(&s).await;
+    for path in [
+        "/api/v1/namespaces/team-a/services",
+        "/api/v1/namespaces/team-a/services/svc",
+        "/apis/discovery.k8s.io/v1/namespaces/team-a/endpointslices",
+        "/api/v1/persistentvolumes",
+        "/api/v1/persistentvolumes/pv",
+        "/api/v1/namespaces/team-a/persistentvolumeclaims",
+        "/api/v1/namespaces/team-a/persistentvolumeclaims/claim",
+        "/apis/node.k8s.io/v1/runtimeclasses",
+        "/apis/node.k8s.io/v1/runtimeclasses/kata-clh",
+    ] {
+        let (code, response) = s.json(worker(&s, "a"), "GET", path, json!({})).await;
+        assert_eq!(code, 200, "{path}: {response}");
+    }
+}
+
+/// # Panics
+/// Panics when a node can mutate allowlisted read-only resources.
+#[tokio::test]
+async fn node_read_only_resource_writes_are_denied() {
+    let Ok(dir) = tempfile::tempdir() else {
+        return;
+    };
+    let s = Server::start(dir.path()).await;
+    for (method, path) in [
+        ("POST", "/api/v1/namespaces/team-a/services"),
+        ("PATCH", "/api/v1/namespaces/team-a/services/svc"),
+        ("DELETE", "/api/v1/persistentvolumes/pv"),
+        (
+            "DELETE",
+            "/api/v1/namespaces/team-a/persistentvolumeclaims/claim",
+        ),
+        ("POST", "/apis/node.k8s.io/v1/runtimeclasses"),
+        ("DELETE", "/apis/node.k8s.io/v1/runtimeclasses/kata-clh"),
+    ] {
+        let body = json!({"apiVersion":"v1","kind":"Service","metadata":{"name":"denied"}});
+        let (code, response) = s.json(worker(&s, "a"), method, path, body).await;
+        assert_eq!(code, 403, "{method} {path}: {response}");
+    }
+}
+
+/// # Panics
+/// Panics when a node cannot mint a bound token for its assigned Pod.
+#[tokio::test]
+async fn node_bound_token_request_requires_its_assigned_pod() {
+    let Ok(dir) = tempfile::tempdir() else {
+        return;
+    };
+    let s = Server::start(dir.path()).await;
+    s.namespace("team-a").await;
+    let (code, owned) = s
+        .json(
+            s.admin(),
+            "POST",
+            "/api/v1/namespaces/team-a/pods",
+            pod("owned", "a"),
+        )
+        .await;
+    assert_eq!(code, 201, "{owned}");
+    let uid = owned
+        .pointer("/metadata/uid")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let base = "/api/v1/namespaces/team-a/serviceaccounts/default/token";
+    let bound = json!({"apiVersion":"authentication.k8s.io/v1","kind":"TokenRequest","spec":{"expirationSeconds":600,"boundObjectRef":{"apiVersion":"v1","kind":"Pod","name":"owned","uid":uid}}});
+    let (code, issued) = s.json(worker(&s, "a"), "POST", base, bound).await;
+    assert_eq!(code, 201, "{issued}");
+    assert!(
+        issued
+            .pointer("/status/token")
+            .and_then(Value::as_str)
+            .is_some_and(|token| token.len() >= 32),
+        "{issued}"
+    );
+    let unbound = json!({"apiVersion":"authentication.k8s.io/v1","kind":"TokenRequest","spec":{"expirationSeconds":600}});
+    assert_eq!(s.json(worker(&s, "a"), "POST", base, unbound).await.0, 403);
+    let wrong = json!({"apiVersion":"authentication.k8s.io/v1","kind":"TokenRequest","spec":{"expirationSeconds":600,"boundObjectRef":{"apiVersion":"v1","kind":"Pod","name":"owned","uid":"wrong"}}});
+    assert_eq!(s.json(worker(&s, "a"), "POST", base, wrong).await.0, 403);
+}
+
+/// # Panics
+/// Panics when a node can mutate foreign or own-delete Nodes.
+#[tokio::test]
+async fn node_rejects_foreign_node_mutations() {
+    let Ok(dir) = tempfile::tempdir() else {
+        return;
+    };
+    let s = Server::start(dir.path()).await;
+    for name in ["a", "b"] {
+        let (code, response) = s.json(s.admin(), "POST", "/api/v1/nodes", node(name)).await;
+        assert_eq!(code, 201, "{name}: {response}");
+    }
+    let foreign = spec_patch("podCIDR", json!("10.42.1.0/24"));
+    assert_eq!(
+        s.patch(
+            worker(&s, "a"),
+            "/api/v1/nodes/b",
+            "application/merge-patch+json",
+            foreign
+        )
+        .await
+        .0,
+        403
+    );
+    assert_eq!(
+        s.json(worker(&s, "a"), "DELETE", "/api/v1/nodes/b", json!({}))
+            .await
+            .0,
+        403
+    );
+    assert_eq!(
+        s.json(worker(&s, "a"), "DELETE", "/api/v1/nodes/a", json!({}))
+            .await
+            .0,
+        403
+    );
+}
+
+/// # Panics
+/// Panics when a node can write Secret or ConfigMap objects under broad RBAC.
+#[tokio::test]
+async fn node_rejects_secret_and_configmap_writes_under_overbroad_rbac() {
+    let Ok(dir) = tempfile::tempdir() else {
+        return;
+    };
+    let s = Server::start(dir.path()).await;
+    s.namespace("team-a").await;
+    broad_node_role(&s).await;
+    for (kind, path, body) in [
+        (
+            "Secret",
+            "/api/v1/namespaces/team-a/secrets",
+            json!({"apiVersion":"v1","kind":"Secret","metadata":{"name":"s"},"stringData":{"k":"v"}}),
+        ),
+        (
+            "ConfigMap",
+            "/api/v1/namespaces/team-a/configmaps",
+            json!({"apiVersion":"v1","kind":"ConfigMap","metadata":{"name":"c"},"data":{"k":"v"}}),
+        ),
+    ] {
+        let (code, response) = s.json(worker(&s, "a"), "POST", path, body).await;
+        assert_eq!(code, 403, "{kind}: {response}");
+    }
 }
 
 /// # Panics

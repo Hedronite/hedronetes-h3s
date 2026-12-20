@@ -4,7 +4,7 @@
 //! This crate neither reads the database nor grants permissions from HTTP headers.
 pub mod bootstrap;
 mod node;
-pub use node::{node_allows, node_label_allowed};
+pub use node::{node_allows, node_annotation_allowed, node_label_allowed};
 
 use k8s_openapi::api::rbac::v1::{
     ClusterRole, ClusterRoleBinding, PolicyRule, Role, RoleBinding, Subject,

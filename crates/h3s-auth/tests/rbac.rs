@@ -1,5 +1,6 @@
 use h3s_auth::{
-    node_allows, node_label_allowed, rule_allows, Rbac, Request, ResourceRequest, User,
+    node_allows, node_annotation_allowed, node_label_allowed, rule_allows, Rbac, Request,
+    ResourceRequest, User,
 };
 use serde_json::json;
 fn user() -> User {
@@ -306,4 +307,215 @@ fn node_authorizer_identity_and_relationship_boundaries() {
     assert!(!node_label_allowed(
         "node-restriction.kubernetes.io/trusted"
     ));
+}
+
+#[test]
+/// Read-only resources, Node/Pod status and token create are explicit scopes.
+///
+/// # Panics
+/// Panics when an allowed or denied node request differs from policy.
+fn node_authorizer_allowlist_is_explicit_and_scoped() {
+    let node = node_user("worker");
+    for (group, resource) in [
+        ("", "services"),
+        ("", "persistentvolumes"),
+        ("", "persistentvolumeclaims"),
+        ("discovery.k8s.io", "endpointslices"),
+        ("node.k8s.io", "runtimeclasses"),
+    ] {
+        for verb in ["get", "list", "watch"] {
+            let request = node_request(verb, group, resource, None, Some("item"));
+            assert!(
+                node_allows(&node, &request, None, false),
+                "{verb} {group}/{resource}"
+            );
+        }
+        for verb in ["create", "update", "patch", "delete"] {
+            let request = node_request(verb, group, resource, None, Some("item"));
+            assert!(
+                !node_allows(&node, &request, None, false),
+                "{verb} {group}/{resource}"
+            );
+        }
+    }
+    let status = node_request("update", "", "nodes", Some("status"), Some("worker"));
+    assert!(node_allows(&node, &status, None, false));
+    let foreign = node_request("patch", "", "nodes", Some("status"), Some("other"));
+    assert!(!node_allows(&node, &foreign, None, false));
+    let pod_status = node_request("patch", "", "pods", Some("status"), Some("owned"));
+    assert!(node_allows(&node, &pod_status, None, true));
+    assert!(!node_allows(&node, &pod_status, None, false));
+}
+
+#[test]
+/// Bound token create is the only allowlisted ServiceAccount operation for nodes.
+///
+/// # Panics
+/// Panics when a token allowlist decision differs.
+fn node_authorizer_tokens_are_create_only() {
+    let node = node_user("worker");
+    for (verb, expected) in [
+        ("create", true),
+        ("get", false),
+        ("list", false),
+        ("watch", false),
+        ("update", false),
+        ("patch", false),
+        ("delete", false),
+    ] {
+        let request = ResourceRequest {
+            verb,
+            group: "",
+            resource: "serviceaccounts",
+            subresource: Some("token"),
+            namespace: Some("team-a"),
+            name: Some("default"),
+        };
+        assert_eq!(
+            node_allows(&node, &request, None, false),
+            expected,
+            "{verb}"
+        );
+    }
+}
+
+#[test]
+/// Named lease operations stay in kube-node-lease and never widen to other scopes.
+///
+/// # Panics
+/// Panics when a lease allowlist decision differs.
+fn node_authorizer_leases_are_named_and_scoped() {
+    let node = node_user("worker");
+    for (namespace, verb, name, expected) in [
+        (Some("kube-node-lease"), "create", None, true),
+        (Some("kube-node-lease"), "get", Some("worker"), true),
+        (Some("kube-node-lease"), "patch", Some("worker"), true),
+        (Some("kube-node-lease"), "delete", Some("worker"), true),
+        (Some("kube-node-lease"), "get", Some("other"), false),
+        (Some("default"), "create", None, false),
+        (Some("kube-node-lease"), "list", None, false),
+    ] {
+        let request = ResourceRequest {
+            verb,
+            group: "coordination.k8s.io",
+            resource: "leases",
+            subresource: None,
+            namespace,
+            name,
+        };
+        assert_eq!(
+            node_allows(&node, &request, None, false),
+            expected,
+            "{namespace:?} {verb} {name:?}"
+        );
+    }
+}
+
+#[test]
+/// Administrative annotations are denied while kubelet and custom domains remain allowed.
+///
+/// # Panics
+/// Panics when an annotation classification differs from policy.
+fn node_annotation_policy_protects_administrative_prefixes() {
+    for key in [
+        "volumes.kubernetes.io/controller-managed-attach-detach",
+        "flannel.alpha.coreos.com/backend-type",
+        "node.kubernetes.io/instance-type",
+        "kubelet.kubernetes.io/foo",
+        "custom",
+    ] {
+        assert!(node_annotation_allowed(key), "{key}");
+    }
+    for key in [
+        "node-restriction.kubernetes.io/trusted",
+        "corp.node-restriction.kubernetes.io/trusted",
+        "kubernetes.io/private",
+        "corp.kubernetes.io/private",
+        "k8s.io/private",
+        "corp.k8s.io/private",
+        "volumes.kubernetes.io/other",
+    ] {
+        assert!(!node_annotation_allowed(key), "{key}");
+    }
+}
+
+#[test]
+/// Namespaced Secret/ConfigMap reads require a typed Pod relationship.
+///
+/// # Panics
+/// Panics when a relationship scope decision differs.
+fn node_authorizer_relationship_reads_are_scoped() {
+    let node = node_user("worker");
+    for resource in ["configmaps", "secrets"] {
+        for verb in [
+            "get", "list", "watch", "create", "update", "patch", "delete",
+        ] {
+            let request = ResourceRequest {
+                verb,
+                group: "",
+                resource,
+                subresource: None,
+                namespace: Some("team-a"),
+                name: Some("item"),
+            };
+            let related = node_allows(&node, &request, None, true);
+            assert_eq!(
+                related,
+                matches!(verb, "get" | "list" | "watch"),
+                "{resource} {verb}"
+            );
+            assert!(
+                !node_allows(&node, &request, None, false),
+                "{resource} {verb}"
+            );
+        }
+    }
+}
+
+#[test]
+/// Pod list/watch, status and delete stay scoped to assignment relationships.
+///
+/// # Panics
+/// Panics when a Pod read or delete scope decision differs.
+fn node_authorizer_pod_reads_and_deletes_are_scoped() {
+    let node = node_user("worker");
+    let list = node_request("list", "", "pods", None, None);
+    assert!(node_allows(&node, &list, Some("worker"), false));
+    assert!(!node_allows(&node, &list, Some("other"), false));
+    assert!(node_allows(&node, &list, None, true));
+    let watch = node_request("watch", "", "pods", None, Some("owned"));
+    assert!(node_allows(&node, &watch, Some("worker"), false));
+    assert!(!node_allows(&node, &watch, Some("other"), false));
+    assert!(node_allows(&node, &watch, None, true));
+    let status_get = node_request("get", "", "pods", Some("status"), Some("owned"));
+    assert!(!node_allows(&node, &status_get, None, true));
+    let delete = node_request("delete", "", "pods", None, Some("owned"));
+    assert!(node_allows(&node, &delete, None, true));
+    assert!(!node_allows(&node, &delete, None, false));
+}
+
+#[test]
+/// Kubelet labels stay allowed while administrative label domains are denied.
+///
+/// # Panics
+/// Panics when a label classification differs from policy.
+fn node_label_policy_keeps_kubelet_exceptions_and_denies_admin_domains() {
+    for key in [
+        "kubernetes.io/hostname",
+        "node.kubernetes.io/instance-type",
+        "kubelet.kubernetes.io/foo",
+        "custom",
+    ] {
+        assert!(node_label_allowed(key), "{key}");
+    }
+    for key in [
+        "node-restriction.kubernetes.io/trusted",
+        "corp.node-restriction.kubernetes.io/trusted",
+        "kubernetes.io/private",
+        "corp.kubernetes.io/private",
+        "k8s.io/private",
+        "corp.k8s.io/private",
+    ] {
+        assert!(!node_label_allowed(key), "{key}");
+    }
 }
