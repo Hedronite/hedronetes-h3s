@@ -131,7 +131,7 @@ async fn load_ledger(store: &Arc<dyn Storage>) -> Result<(Option<StoredObject>, 
         return Ok((None, Ledger::default()));
     };
     let ledger: Ledger = serde_json::from_slice(&saved.value)
-        .map_err(|_| corrupt("invalid Service allocation ledger"))?;
+        .map_err(|err| corrupt(&format!("invalid Service allocation ledger: {err}")))?;
     if ledger.version != 1 {
         return Err(corrupt("unsupported Service allocation ledger"));
     }
@@ -152,7 +152,7 @@ fn ledger_reservations(ledger: &Ledger, uid: &str) -> Result<(BTreeSet<Ipv4Addr>
         if let Some(text) = &reserved.cluster_ip {
             let ip = text
                 .parse::<Ipv4Addr>()
-                .map_err(|_| corrupt("invalid Service allocation ledger"))?;
+                .map_err(|err| corrupt(&format!("invalid Service allocation ledger: {err}")))?;
             ips.insert(ip);
         }
         ports.extend(reserved.node_ports.iter().copied());
@@ -350,7 +350,7 @@ fn next_cluster_ip(used: &BTreeSet<Ipv4Addr>) -> Result<String> {
 fn requested_cluster_ip(requested: &str, used: &BTreeSet<Ipv4Addr>) -> Result<String> {
     let ip = requested
         .parse::<Ipv4Addr>()
-        .map_err(|_| invalid("invalid ClusterIP"))?;
+        .map_err(|err| invalid(&format!("invalid ClusterIP: {err}")))?;
     let number = u32::from(ip);
     if !(SERVICE_IPV4_BASE + 2..SERVICE_IPV4_BASE + 65535).contains(&number) {
         return Err(invalid("ClusterIP outside allocatable 10.43.0.0/16 range"));

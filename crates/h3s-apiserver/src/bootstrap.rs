@@ -53,8 +53,13 @@ async fn existing_registration(
         .get(registry_key)
         .await?
         .ok_or_else(|| Failure::new(409, "Conflict", "enrollment was concurrently changed"))?;
-    let record: Registration = serde_json::from_slice(&previous.value)
-        .map_err(|_| Failure::new(500, "InternalError", "invalid enrollment record"))?;
+    let record: Registration = serde_json::from_slice(&previous.value).map_err(|err| {
+        Failure::new(
+            500,
+            "InternalError",
+            format!("invalid enrollment record: {err}"),
+        )
+    })?;
     if record.version != 1 {
         return Err(Failure::new(
             500,

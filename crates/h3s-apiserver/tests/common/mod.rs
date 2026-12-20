@@ -87,8 +87,19 @@ impl Server {
             ClusterPki::open_or_create(&dir.join("tls"), &["localhost".into(), "127.0.0.1".into()])
                 .unwrap(),
         );
-        let store: Arc<dyn h3s_storage::Storage> =
-            Arc::new(SqliteStore::open(dir.join("registry.db")).await.unwrap());
+        let opened = SqliteStore::open(dir.join("registry.db")).await;
+        assert!(
+            opened.is_ok(),
+            "open fixture sqlite store: {}",
+            opened
+                .as_ref()
+                .err()
+                .map(ToString::to_string)
+                .unwrap_or_default()
+        );
+        let store: Arc<dyn h3s_storage::Storage> = Arc::new(
+            opened.unwrap_or_else(|_| unreachable!("asserted fixture sqlite store opened")),
+        );
         Self::launch(pki, store, address, node_cidrs, controllers).await
     }
     /// # Panics
