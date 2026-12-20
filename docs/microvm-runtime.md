@@ -1,6 +1,6 @@
 # MicroVM Pods with Cloud Hypervisor
 
-h3s `0.12.0` can run a `restricted-v1` Pod inside a Cloud Hypervisor microVM
+h3s `0.13.0` can run a `restricted-v1` Pod inside a Cloud Hypervisor microVM
 through the `node.k8s.io/v1` `RuntimeClass` API and Kata Containers `4.4.0`
 `runtime-rs` (`kata-clh`). The control plane, scheduler, admission and kubelet
 remain the same native Rust components used for ordinary containers.

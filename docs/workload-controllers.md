@@ -18,7 +18,8 @@ changes; writes and deletes use resource-version/UID preconditions. A racing
 parent change is re-read on the next cycle. These loops are gated by the
 `kube-system/h3s-controller-leader` Lease: losing leadership cancels them and
 the next elected server resynchronizes from the API (see
-[leader-election](leader-election.md)).
+[leader-election](leader-election.md)). Multi-server topology and failover are described in
+[ha-control-plane](ha-control-plane.md).
 
 ReplicaSets count active owned Pods, claim matching orphans and release owned
 Pods whose labels no longer match. Another controller's ownership is preserved.

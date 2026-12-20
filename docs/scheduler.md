@@ -14,7 +14,8 @@ The loop runs only while this process holds the `kube-system/h3s-controller-lead
 Lease; losing leadership cancels it, and a standby starts a fresh cycle after
 acquiring the Lease. The API server itself remains active on every server. A
 `SIGUSR1` restarts the scheduler through its leader-child supervisor without
-dropping the API or leader Lease. See [leader-election](leader-election.md).
+dropping the API or leader Lease. See [leader-election](leader-election.md). Multi-server topology and failover are described in
+[ha-control-plane](ha-control-plane.md).
 
 Only pending, nonterminating Pods for `default-scheduler` are candidates. Named
 other schedulers and preassigned Pods are left alone. Priority then creation time

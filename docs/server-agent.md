@@ -22,6 +22,17 @@ enable the agent while retaining the same bind address, port, TLS SANs, data
 directory and kubeconfig path. Do not run a second agent against that same
 agent directory or node name.
 
+For a separate `h3s agent`, `--server` accepts repeated flags or a
+comma-separated list (for example `--server https://s1:6443
+--server https://s2:6443,https://s3:6443`); `config.yaml` accepts a single
+string or YAML list with CLI flags overriding config. With a shared
+`--pki-dir` / `--token-file` multi-server cluster, list every API endpoint:
+CA fetch, enrollment, heartbeats, Pod sweep/status and the Service proxy use
+sticky endpoint failover, and the supervisor keeps one WSS tunnel to each
+server so node-proxy requests work through any survivor. See
+[`ha-control-plane.md`](ha-control-plane.md) and
+[`worker-bootstrap.md`](worker-bootstrap.md).
+
 `--disable-agent` retains the API-only path and skips local hostname/IP
 discovery, enrollment, agent state and kubelet listener creation. A default
 server without a CRI endpoint registers **NotReady**, with reason
