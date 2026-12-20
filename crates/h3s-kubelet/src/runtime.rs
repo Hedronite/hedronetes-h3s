@@ -1310,6 +1310,9 @@ mod tests {
             ready: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             service_proxy_nft: None,
             proxy_ready: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            join_mode: crate::JoinMode::H3s,
+            node_labels: std::collections::BTreeMap::new(),
+            token_audience: None,
         }
     }
 

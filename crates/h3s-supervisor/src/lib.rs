@@ -92,9 +92,14 @@ struct Entry {
     stop: CancellationToken,
 }
 /// One active transport per authenticated node, bounded independently of HTTP.
-#[derive(Default)]
 pub struct Hub {
     nodes: Mutex<HashMap<String, Entry>>,
+    max_nodes: usize,
+}
+impl Default for Hub {
+    fn default() -> Self {
+        Self::with_max_nodes(MAX_NODES)
+    }
 }
 #[derive(Debug, thiserror::Error)]
 pub enum ReserveError {
@@ -123,12 +128,23 @@ impl Drop for Registration {
     }
 }
 impl Hub {
+    /// Create a hub capped at `limit` node reservations; zero rejects every node.
+    pub fn with_max_nodes(limit: usize) -> Self {
+        Self {
+            nodes: Mutex::new(HashMap::new()),
+            max_nodes: limit,
+        }
+    }
+    /// Reserve the single transport slot for `node`.
+    ///
+    /// # Errors
+    /// Returns `AlreadyConnected` for a duplicate node and `Capacity` at the cap.
     pub fn reserve(self: &Arc<Self>, node: &str) -> Result<Registration, ReserveError> {
         let mut nodes = self.nodes.lock().expect("supervisor lock");
         if nodes.contains_key(node) {
             return Err(ReserveError::AlreadyConnected);
         }
-        if nodes.len() >= MAX_NODES {
+        if nodes.len() >= self.max_nodes {
             return Err(ReserveError::Capacity);
         }
         let (tx, rx) = mpsc::channel(MAX_STREAMS);
@@ -254,5 +270,52 @@ impl Registration {
             result=mux=>result,
             result=bridge(socket,pipe)=>result,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// # Panics
+    /// Panics when capacity, duplicate, release or zero-limit behavior differs.
+    #[test]
+    fn hub_with_max_nodes_enforces_capacity_duplicates_release_and_zero() {
+        let hub = Arc::new(Hub::with_max_nodes(2));
+        let first = hub.reserve("a");
+        assert!(first.is_ok(), "first slot must reserve");
+        let Ok(first) = first else {
+            return;
+        };
+        let second = hub.reserve("b");
+        assert!(second.is_ok(), "second slot must reserve");
+        let Ok(second) = second else {
+            return;
+        };
+        assert!(
+            matches!(hub.reserve("a"), Err(ReserveError::AlreadyConnected)),
+            "duplicate node"
+        );
+        assert!(
+            matches!(hub.reserve("c"), Err(ReserveError::Capacity)),
+            "cap reached"
+        );
+        drop(first);
+        assert!(!hub.connected("a"), "released slot is gone");
+        let third = hub.reserve("c");
+        assert!(third.is_ok(), "release-then-reserve must reserve");
+        let Ok(third) = third else {
+            return;
+        };
+        assert!(hub.connected("c"), "new slot is connected");
+        drop(second);
+        drop(third);
+        let zero = Arc::new(Hub::with_max_nodes(0));
+        assert!(
+            matches!(zero.reserve("a"), Err(ReserveError::Capacity)),
+            "zero limit rejects all"
+        );
+        let default = Arc::new(Hub::default());
+        assert!(default.reserve("a").is_ok(), "default hub accepts a node");
     }
 }
