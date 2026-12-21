@@ -227,6 +227,7 @@ impl WatchTask {
 mod tests {
     use super::*;
     use crate::resources::{Target, RESOURCES};
+    use crate::Api;
     use h3s_storage::{EventKind, SqliteStore, StoredObject};
     use serde_json::json;
 
@@ -538,5 +539,37 @@ mod tests {
         dropped
             .recover(&h3s_storage::Error::Worker("gone".into()))
             .await;
+    }
+    /// # Panics
+    /// Panics when Api::cache_write does not refresh every local cache family.
+    #[tokio::test]
+    async fn api_cache_write_updates_every_local_cache() {
+        let store = memory_store().await;
+        let api = Api::new(Arc::clone(&store)).await.unwrap();
+        let before = api.caches.rbac.snapshot().unwrap().roles.len();
+        let role_key = StoreKey::new("/registry/roles/team-a/reader").unwrap();
+        api.cache_write(&role_key, Some(&role_value()));
+        assert_eq!(api.caches.rbac.snapshot().unwrap().roles.len(), before + 1);
+        let sa_key = StoreKey::new("/registry/serviceaccounts/team-a/default").unwrap();
+        api.cache_write(&sa_key, Some(&sa_value("uid-9")));
+        assert_eq!(
+            api.caches
+                .sa_uids
+                .uid(&store, "team-a", "default")
+                .await
+                .unwrap(),
+            Some("uid-9".into())
+        );
+        let pod_key = StoreKey::new("/registry/pods/team-a/owned").unwrap();
+        api.cache_write(&pod_key, Some(&pod_value()));
+        assert!(api
+            .caches
+            .pod_refs
+            .related("node-a", &secret_target(), "team-a", "pull"));
+        api.cache_write(&pod_key, None);
+        assert!(!api
+            .caches
+            .pod_refs
+            .related("node-a", &secret_target(), "team-a", "pull"));
     }
 }

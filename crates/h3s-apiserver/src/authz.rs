@@ -718,4 +718,125 @@ mod tests {
             },
         ));
     }
+    fn rbac_json(kind: &str, namespace: Option<&str>, name: &str) -> Value {
+        match kind {
+            "roles" => {
+                json!({"apiVersion":"rbac.authorization.k8s.io/v1","kind":"Role","metadata":{"name":name,"namespace":namespace},"rules":[]})
+            }
+            "rolebindings" => {
+                json!({"apiVersion":"rbac.authorization.k8s.io/v1","kind":"RoleBinding","metadata":{"name":name,"namespace":namespace},"roleRef":{"apiGroup":"rbac.authorization.k8s.io","kind":"Role","name":"reader"},"subjects":[]})
+            }
+            "clusterroles" => {
+                json!({"apiVersion":"rbac.authorization.k8s.io/v1","kind":"ClusterRole","metadata":{"name":name},"rules":[]})
+            }
+            _ => {
+                json!({"apiVersion":"rbac.authorization.k8s.io/v1","kind":"ClusterRoleBinding","metadata":{"name":name},"roleRef":{"apiGroup":"rbac.authorization.k8s.io","kind":"ClusterRole","name":"reader"},"subjects":[]})
+            }
+        }
+    }
+
+    fn apply_local_item(
+        cache: &RbacCache,
+        kind: &str,
+        namespace: Option<&str>,
+        name: &str,
+        value: Option<&Value>,
+    ) -> bool {
+        let key = match namespace {
+            Some(namespace) => format!("/registry/{kind}/{namespace}/{name}"),
+            None => format!("/registry/{kind}/{name}"),
+        };
+        cache.apply_local(&StoreKey::new(key).unwrap(), value)
+    }
+
+    /// # Panics
+    /// Panics when local RBAC deletion removes unrelated entries or misses its kind.
+    #[test]
+    fn local_rbac_deletes_keep_unrelated_roles_and_bindings() {
+        let cache = RbacCache::empty();
+        cache.replace(Rbac::default());
+        let role = rbac_json("roles", Some("team-a"), "reader");
+        let writer = rbac_json("roles", Some("team-a"), "writer");
+        let other = rbac_json("roles", Some("team-b"), "reader");
+        assert!(apply_local_item(
+            &cache,
+            "roles",
+            Some("team-a"),
+            "reader",
+            Some(&role)
+        ));
+        assert!(apply_local_item(
+            &cache,
+            "roles",
+            Some("team-a"),
+            "writer",
+            Some(&writer)
+        ));
+        assert!(apply_local_item(
+            &cache,
+            "roles",
+            Some("team-b"),
+            "reader",
+            Some(&other)
+        ));
+        assert!(apply_local_item(
+            &cache,
+            "roles",
+            Some("team-a"),
+            "reader",
+            None
+        ));
+        let snapshot = cache.snapshot().unwrap();
+        assert_eq!(snapshot.roles.len(), 2);
+        assert!(snapshot
+            .roles
+            .iter()
+            .any(|role| role.metadata.name.as_deref() == Some("writer")));
+        assert!(snapshot
+            .roles
+            .iter()
+            .any(|role| role.metadata.namespace.as_deref() == Some("team-b")));
+        let binding = rbac_json("rolebindings", Some("team-a"), "reader");
+        assert!(apply_local_item(
+            &cache,
+            "rolebindings",
+            Some("team-a"),
+            "reader",
+            Some(&binding)
+        ));
+        assert!(apply_local_item(
+            &cache,
+            "rolebindings",
+            Some("team-a"),
+            "reader",
+            None
+        ));
+        assert!(cache.snapshot().unwrap().role_bindings.is_empty());
+        let clusterrole = rbac_json("clusterroles", None, "all");
+        assert!(apply_local_item(
+            &cache,
+            "clusterroles",
+            None,
+            "all",
+            Some(&clusterrole)
+        ));
+        assert!(apply_local_item(&cache, "clusterroles", None, "all", None));
+        assert!(cache.snapshot().unwrap().cluster_roles.is_empty());
+        let clusterbinding = rbac_json("clusterrolebindings", None, "all");
+        assert!(apply_local_item(
+            &cache,
+            "clusterrolebindings",
+            None,
+            "all",
+            Some(&clusterbinding)
+        ));
+        assert!(apply_local_item(
+            &cache,
+            "clusterrolebindings",
+            None,
+            "all",
+            None
+        ));
+        assert!(cache.snapshot().unwrap().cluster_role_bindings.is_empty());
+    }
 }
