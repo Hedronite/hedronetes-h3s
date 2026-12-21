@@ -76,7 +76,8 @@ pub(super) async fn claim(agent: &Agent, ns: &str, claim: &str) -> Result<String
 /// Build a TokenRequest body; omitted audiences let Kubernetes/GKE use its
 /// cluster default issuer audience.
 fn token_request_body(agent: &Agent, pod_name: &str, uid: &str) -> Value {
-    let bound = serde_json::json!({"kind": "Pod", "name": pod_name, "uid": uid});
+    let bound =
+        serde_json::json!({"apiVersion": "v1", "kind": "Pod", "name": pod_name, "uid": uid});
     let spec = match &agent.token_audience {
         Some(audience) => serde_json::json!({
             "audiences": [audience],
@@ -363,6 +364,11 @@ mod tests {
             body.pointer("/spec/boundObjectRef/name")
                 .and_then(Value::as_str),
             Some("pod-a")
+        );
+        assert_eq!(
+            body.pointer("/spec/boundObjectRef/apiVersion")
+                .and_then(Value::as_str),
+            Some("v1")
         );
         agent.token_audience = Some("https://issuer.example/cluster".into());
         let body = token_request_body(&agent, "pod-a", "uid-1");
