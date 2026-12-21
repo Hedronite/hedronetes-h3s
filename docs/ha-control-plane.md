@@ -1,6 +1,6 @@
 # Multi-server HA control plane
 
-`h3s` 0.13.0 runs up to three active-active `h3s server` processes against one
+`h3s` 0.14.0 runs up to three active-active `h3s server` processes against one
 Postgres primary. Every server serves the authenticated Kubernetes API, TLS
 watches, `/livez`, `/readyz` and `/metrics`; one server holds the
 `coordination.k8s.io/v1` Lease `kube-system/h3s-controller-leader` and runs all
@@ -152,3 +152,17 @@ standby, three shared-PKI API servers, cross-server namespace/ConfigMap/watch,
 single leader, `kill -9` failover and old-leader rejoin, 3-endpoint agent
 heartbeats/proxy health through surviving servers, and live NodeRestriction
 denials with the joined node certificate.
+
+The live GCE 3-server proof (0.14.0, reproducible with
+`integration/soak/gce-soak.sh`) ran three `h3s server` VMs against one
+Postgres `18.7` primary with `sslmode=verify-full` (`ssl=t`, `TLSv1.3` on all
+three connections) plus two `h3s agent` VMs joined to the three server
+endpoints. Three `kill -9` leader cycles took over in **11,443 ms**,
+**11,703 ms** and **10,811 ms** (`leaseTransitions` `1 -> 4`), with surviving
+`/readyz` and node `proxy/healthz` checks `ok`. Idle RSS (60 s, excluding
+containerd/youki/workloads) had a server+agent median sum of **35.6 MiB**
+against the `<= 250 MiB` target, and a 660 s Pod/ConfigMap/Secret churn soak
+plus 120 s settle completed **299/299 operations with 0 errors** (Pod Ready
+p50 4,454 ms, p95 5,123 ms, max 6,124 ms; worst server+agent peak RSS sum
+41.8 MiB). This topology is **2 agents + 3 HA servers** — not a 50-node soak
+and not Kubernetes conformance.
