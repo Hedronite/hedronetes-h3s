@@ -195,8 +195,13 @@ async fn read_join(request: Request<Body>) -> Result<JoinRequest> {
 /// # Errors
 /// Returns an error when the operation or validation fails.
 fn verify_existing_password(previous: &h3s_storage::StoredObject, password: &str) -> Result<()> {
-    let record: Registration = serde_json::from_slice(&previous.value)
-        .map_err(|_| Failure::new(500, "InternalError", "invalid enrollment record"))?;
+    let record: Registration = serde_json::from_slice(&previous.value).map_err(|error| {
+        Failure::new(
+            500,
+            "InternalError",
+            format!("invalid enrollment record: {error}"),
+        )
+    })?;
     if record.version != 1 {
         return Err(Failure::new(
             500,
@@ -250,7 +255,7 @@ async fn sign_join(state: &Bootstrap, node: String, csr: String) -> Result<Strin
     tokio::task::spawn_blocking(move || pki.sign_node_csr(&node, &csr))
         .await
         .map_err(|_| Failure::new(500, "InternalError", "enrollment signer unavailable"))?
-        .map_err(|_| Failure::new(400, "BadRequest", "invalid node CSR"))
+        .map_err(|error| Failure::new(400, "BadRequest", format!("invalid node CSR: {error}")))
 }
 
 fn join_response(created: bool, certificate_pem: String) -> Response {
@@ -275,7 +280,13 @@ async fn prepare_join(
     join_http(&request, state)?;
     let permit = Arc::clone(&state.slots)
         .try_acquire_owned()
-        .map_err(|_| Failure::new(429, "TooManyRequests", "enrollment capacity reached"))?;
+        .map_err(|error| {
+            Failure::new(
+                429,
+                "TooManyRequests",
+                format!("enrollment capacity reached: {error}"),
+            )
+        })?;
     let joined = read_join(request).await?;
     Ok((permit, joined))
 }

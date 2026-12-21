@@ -21,8 +21,12 @@ impl Drop for Driver {
         self.0.abort();
     }
 }
-fn gateway() -> Failure {
-    Failure::new(502, "BadGateway", "verified kubelet request failed")
+fn gateway(error: impl std::fmt::Display) -> Failure {
+    Failure::new(
+        502,
+        "BadGateway",
+        format!("verified kubelet request failed: {error}"),
+    )
 }
 
 /// # Errors
@@ -97,7 +101,7 @@ fn kubelet_path(route: &str, query: &[(String, String)]) -> Result<String> {
     }
     Ok(format!(
         "/{route}?{}",
-        serde_urlencoded::to_string(query).map_err(|_| bad_query())?
+        serde_urlencoded::to_string(query).map_err(|error| bad_query(error))?
     ))
 }
 
@@ -111,7 +115,7 @@ fn kubelet_request(method: &str, path: &str) -> Result<Request<Empty<axum::body:
         .header("host", "kubelet")
         .header("connection", "close")
         .body(Empty::<axum::body::Bytes>::new())
-        .map_err(|_| gateway())
+        .map_err(|error| gateway(error))
 }
 
 fn response_content_type(response: &hyper::Response<hyper::body::Incoming>) -> String {
@@ -172,7 +176,8 @@ fn kubelet_response(
             .into_response());
     }
     let message = String::from_utf8_lossy(&bytes).trim().to_string();
-    let (code, reason) = failure_status(status).ok_or_else(gateway)?;
+    let (code, reason) =
+        failure_status(status).ok_or_else(|| gateway("invalid kubelet response status"))?;
     Err(Failure::new(
         code,
         reason,
@@ -195,11 +200,11 @@ async fn kubelet_tls(
         .supervisor
         .open_kubelet(node)
         .await
-        .map_err(|_| gateway())?;
+        .map_err(|error| gateway(error))?;
     tokio_rustls::TlsConnector::from(Arc::clone(&state.kubelet_client))
         .connect(h3s_certs::kubelet_server_name(node), stream)
         .await
-        .map_err(|_| gateway())
+        .map_err(|error| gateway(error))
 }
 
 /// # Errors
@@ -214,12 +219,15 @@ async fn send_kubelet_request(
     let tls = kubelet_tls(api, state, node).await?;
     let (mut sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(tls))
         .await
-        .map_err(|_| gateway())?;
+        .map_err(|error| gateway(error))?;
     let driver = Driver(tokio::spawn(async move {
         let _ = connection.await;
     }));
     let outgoing = kubelet_request(method, path)?;
-    let response = sender.send_request(outgoing).await.map_err(|_| gateway())?;
+    let response = sender
+        .send_request(outgoing)
+        .await
+        .map_err(|error| gateway(error))?;
     Ok((response, driver))
 }
 
@@ -246,7 +254,7 @@ async fn kubelet_exchange(
     let content_type = response_content_type(&response);
     let bytes = to_bytes(Body::new(response.into_body()), call.max_bytes)
         .await
-        .map_err(|_| gateway())?;
+        .map_err(|error| gateway(error))?;
     kubelet_response(call.route, status, &content_type, bytes)
 }
 
@@ -263,7 +271,10 @@ pub async fn forward(
     max_bytes: usize,
 ) -> Result<Response> {
     ensure_node(api, node).await?;
-    let state = api.bootstrap.as_ref().ok_or_else(gateway)?;
+    let state = api
+        .bootstrap
+        .as_ref()
+        .ok_or_else(|| gateway("bootstrap kubelet client unavailable"))?;
     let path = kubelet_path(route, query)?;
     let call = KubeletCall {
         node,
@@ -279,8 +290,8 @@ pub async fn forward(
         Err(_) => Err(Failure::new(504, "Timeout", "kubelet request timed out")),
     }
 }
-fn bad_query() -> Failure {
-    Failure::new(400, "BadRequest", "invalid kubelet query")
+fn bad_query(error: impl std::fmt::Display) -> Failure {
+    Failure::new(400, "BadRequest", format!("invalid kubelet query: {error}"))
 }
 
 #[cfg(test)]

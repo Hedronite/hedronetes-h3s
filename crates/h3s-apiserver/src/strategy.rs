@@ -1164,7 +1164,7 @@ mod tests {
         assert!(ingress(&mut json!({"spec":{"defaultBackend":"x"}})).is_err());
         let mut node_value = json!({});
         assert!(node(&mut node_value).is_ok());
-        assert_eq!(node_value["spec"], json!({}));
+        assert_eq!(crate::json_at(&node_value, &["spec"]), &json!({}));
         assert!(node(&mut json!({"spec":{"podCIDR":"bad"}})).is_err());
         assert!(node(&mut json!({"spec":{"podCIDR":"10.0.0.0/24"}})).is_ok());
         assert!(lease(&json!({"spec":{"leaseDurationSeconds":0}})).is_err());
@@ -1223,6 +1223,23 @@ mod tests {
         );
     }
 
+    fn set_container(value: &mut Value, field: &str, new: Value) {
+        let containers = crate::json_at_mut(value, &["spec", "containers"]);
+        if let Some(container) = containers
+            .as_array_mut()
+            .and_then(|items| items.first_mut())
+        {
+            crate::json_set(container, &[field], new);
+        }
+    }
+
+    fn set_template_container(value: &mut Value, field: &str, new: Value) {
+        let template = crate::json_at_mut(value, &["spec", "template", "spec", "containers"]);
+        if let Some(container) = template.as_array_mut().and_then(|items| items.first_mut()) {
+            crate::json_set(container, &[field], new);
+        }
+    }
+
     /// # Panics
     /// Panics when prepare defaults, updates or immutability guards break.
     #[test]
@@ -1230,25 +1247,39 @@ mod tests {
         let deployment = resource("Deployment");
         let old = json!({"metadata":{"generation":1},"spec":{"replicas":1,"selector":{"matchLabels":{"app":"web"}},"template":{"metadata":{"labels":{"app":"web"}},"spec":{"securityContext":{"runAsNonRoot":true,"runAsUser":65534,"seccompProfile":{"type":"RuntimeDefault"}},"containers":[{"name":"web","image":"x:v1","securityContext":{"allowPrivilegeEscalation":false,"capabilities":{"drop":["ALL"]}}}]},"strategy":{"type":"Recreate"}}}});
         let mut new = old.clone();
-        new["spec"]["template"]["spec"]["containers"][0]["image"] = json!("x:v2");
-        new["spec"]["strategy"] = json!({"type":"Recreate"});
+        set_template_container(&mut new, "image", json!("x:v2"));
+        crate::json_set(&mut new, &["spec", "strategy"], json!({"type":"Recreate"}));
         let prepared = prepare(deployment, new, Some(&old), false).unwrap();
-        assert_eq!(prepared["metadata"]["generation"], 2);
+        assert_eq!(
+            crate::json_at(&prepared, &["metadata", "generation"]),
+            &json!(2)
+        );
         let mut changed = old.clone();
-        changed["spec"]["replicas"] = json!(2);
+        crate::json_set(&mut changed, &["spec", "replicas"], json!(2));
         assert!(prepare(deployment, changed, Some(&old), false).is_ok());
         let mut bad_selector = old.clone();
-        bad_selector["spec"]["selector"] = json!({"matchLabels":{"app":"other"}});
+        crate::json_set(
+            &mut bad_selector,
+            &["spec", "selector"],
+            json!({"matchLabels":{"app":"other"}}),
+        );
         assert!(prepare(deployment, bad_selector, Some(&old), false).is_err());
         let mut bad_strategy = old.clone();
-        bad_strategy["spec"]["strategy"] =
-            json!({"type":"Recreate","rollingUpdate":{"maxSurge":"1"}});
+        crate::json_set(
+            &mut bad_strategy,
+            &["spec", "strategy"],
+            json!({"type":"Recreate","rollingUpdate":{"maxSurge":"1"}}),
+        );
         assert!(prepare(deployment, bad_strategy, None, false).is_err());
         let mut rolling = old.clone();
-        rolling["spec"]["strategy"] = json!({"type":"RollingUpdate"});
+        crate::json_set(
+            &mut rolling,
+            &["spec", "strategy"],
+            json!({"type":"RollingUpdate"}),
+        );
         assert!(prepare(deployment, rolling, None, false).is_ok());
         let mut status = old;
-        status["status"] = json!({"phase":"Running"});
+        crate::json_set(&mut status, &["status"], json!({"phase":"Running"}));
         assert!(prepare(deployment, status, None, true).is_err());
         let pod_resource = resource("Pod");
         let pod_old = prepare(
@@ -1259,18 +1290,21 @@ mod tests {
         )
         .unwrap();
         let mut pod_status = pod_old.clone();
-        pod_status["metadata"]["labels"] = json!({"a":"2"});
-        pod_status["status"] = json!({"phase":"Running"});
+        crate::json_set(&mut pod_status, &["metadata", "labels"], json!({"a":"2"}));
+        crate::json_set(&mut pod_status, &["status"], json!({"phase":"Running"}));
         let prepared_status = prepare(pod_resource, pod_status, Some(&pod_old), true).unwrap();
-        assert_eq!(prepared_status["metadata"]["labels"], json!({"a":"1"}));
+        assert_eq!(
+            crate::json_at(&prepared_status, &["metadata", "labels"]),
+            &json!({"a":"1"})
+        );
         let mut bad_phase = pod_old.clone();
-        bad_phase["status"] = json!({"phase":"Bogus"});
+        crate::json_set(&mut bad_phase, &["status"], json!({"phase":"Bogus"}));
         assert!(prepare(pod_resource, bad_phase, Some(&pod_old), true).is_err());
         let mut pod_changed = pod_old.clone();
-        pod_changed["spec"]["containers"][0]["args"] = json!(["x"]);
+        set_container(&mut pod_changed, "args", json!(["x"]));
         assert!(prepare(pod_resource, pod_changed, Some(&pod_old), false).is_err());
         let mut pod_image = pod_old.clone();
-        pod_image["spec"]["containers"][0]["image"] = json!("x:v2");
+        set_container(&mut pod_image, "image", json!("x:v2"));
         assert!(prepare(pod_resource, pod_image, Some(&pod_old), false).is_ok());
         let secret = resource("Secret");
         let secret_old =

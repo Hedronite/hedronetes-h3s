@@ -323,7 +323,7 @@ fn observed_revision(value: &Value) -> Result<Option<u64>> {
         Some(version) => version
             .parse::<u64>()
             .map(Some)
-            .map_err(|_| bad("invalid resourceVersion")),
+            .map_err(|error| bad(format!("invalid resourceVersion: {error}"))),
         None => Ok(None),
     }
 }

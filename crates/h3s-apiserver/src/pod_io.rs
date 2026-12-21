@@ -54,7 +54,7 @@ fn tail_lines(q: &BTreeMap<String, String>) -> Result<Option<u32>> {
         Some(value) => value
             .parse::<u32>()
             .map(Some)
-            .map_err(|_| bad("invalid tailLines")),
+            .map_err(|error| bad(format!("invalid tailLines: {error}"))),
     }
 }
 
@@ -469,7 +469,7 @@ mod tests {
     /// Panics when a precondition or fixture check fails.
     fn frame_id(frame: &Message) -> u8 {
         match frame {
-            Message::Binary(bytes) => bytes[0],
+            Message::Binary(bytes) => bytes.first().copied().unwrap_or_default(),
             _ => unreachable!("expected binary frame"),
         }
     }
@@ -497,11 +497,11 @@ mod tests {
         let json_error = exec_frames(response(409, r#"{"kind":"Status","status":"Failure"}"#))
             .await
             .unwrap();
-        assert_eq!(frame_id(&json_error[0]), 3);
+        assert_eq!(json_error.first().map(frame_id), Some(3));
         let text_error = exec_frames(response(500, "kubelet exploded"))
             .await
             .unwrap();
-        assert_eq!(frame_id(&text_error[0]), 3);
+        assert_eq!(text_error.first().map(frame_id), Some(3));
         assert_eq!(
             exec_frames(response(200, "not-json"))
                 .await
@@ -621,7 +621,7 @@ mod tests {
         let api = Api::new(store).await.unwrap();
         let frames = exec_forward_frames(&api, "missing", &[("command".into(), "sh".into())]).await;
         assert_eq!(frames.len(), 1);
-        assert_eq!(frame_id(&frames[0]), 3);
+        assert_eq!(frames.first().map(frame_id), Some(3));
     }
     /// # Panics
     /// Panics when log request assembly misses assigned node or uid validation.
@@ -640,7 +640,10 @@ mod tests {
         .unwrap();
         assert_eq!(request.node, "node-a");
         assert_eq!(request.query.len(), 5);
-        assert_eq!(request.query[2], ("attempt".to_string(), "0".to_string()));
+        assert_eq!(
+            request.query.get(2),
+            Some(&("attempt".to_string(), "0".to_string()))
+        );
         assert!(log_request(
             &json!({"metadata":{},"spec":{"nodeName":"node-a","containers":[{"name":"web"}]}}),
             &query(&[])

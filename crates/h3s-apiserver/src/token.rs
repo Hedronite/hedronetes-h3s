@@ -33,7 +33,7 @@ const PREFIX: &str = "/registry/h3s-bound-tokens/";
 fn invalid(message: impl Into<String>) -> Failure {
     Failure::new(422, "Invalid", message)
 }
-fn unauthorized(message: &'static str) -> Failure {
+fn unauthorized(message: impl Into<String>) -> Failure {
     Failure::new(401, "Unauthorized", message)
 }
 fn denied(message: &'static str) -> Failure {
@@ -523,8 +523,13 @@ async fn mint_token(
     account_object: &Value,
     spec: &TokenSpec,
 ) -> Result<(String, i64)> {
-    let issued = h3s_auth::bootstrap::random_secret()
-        .map_err(|_| Failure::new(500, "InternalError", "token generation unavailable"))?;
+    let issued = h3s_auth::bootstrap::random_secret().map_err(|error| {
+        Failure::new(
+            500,
+            "InternalError",
+            format!("token generation unavailable: {error}"),
+        )
+    })?;
     let expires = seconds()
         .checked_add(spec.expiration)
         .ok_or_else(|| invalid("invalid token lifetime"))?;
@@ -580,7 +585,8 @@ fn validate_token_shape(token: &str) -> Result<()> {
 /// # Errors
 /// Returns an error when the operation or validation fails.
 fn parse_record(raw: &[u8]) -> Result<Value> {
-    serde_json::from_slice(raw).map_err(|_| unauthorized("bound token is not valid"))
+    serde_json::from_slice(raw)
+        .map_err(|error| unauthorized(format!("bound token is not valid: {error}")))
 }
 
 /// # Errors

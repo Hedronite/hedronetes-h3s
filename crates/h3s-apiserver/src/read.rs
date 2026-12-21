@@ -55,7 +55,7 @@ struct ListQuery {
 fn decode_continue(token: &str) -> Result<Continue> {
     let bytes = URL_SAFE_NO_PAD
         .decode(token)
-        .map_err(|_| bad("invalid continue token"))?;
+        .map_err(|error| bad(format!("invalid continue token: {error}")))?;
     Ok(serde_json::from_slice(&bytes)?)
 }
 
@@ -133,13 +133,18 @@ async fn selected_object(
     selection: &crate::selectors::Selection,
     read_guard: Option<&nodes::ReadGuard>,
 ) -> std::io::Result<Option<serde_json::Value>> {
-    let value = object(stored).map_err(|_| std::io::Error::other("invalid stored list object"))?;
+    let value = object(stored).map_err(|error| {
+        std::io::Error::other(format!("invalid stored list object: {}", error.value()))
+    })?;
     if !selection.matches(&value) {
         return Ok(None);
     }
     if let Some(guard) = read_guard {
-        guard.check(api).await.map_err(|_| {
-            std::io::Error::other("node object relationship revoked or unavailable")
+        guard.check(api).await.map_err(|error| {
+            std::io::Error::other(format!(
+                "node object relationship revoked or unavailable: {}",
+                error.value()
+            ))
         })?;
     }
     Ok(Some(value))
@@ -285,7 +290,7 @@ pub(crate) async fn list(
             if step.done { next = step.next; break; }
             let Some(cursor) = step.page_next else { break; };
             select.start_after = Some(cursor);
-            page = store.list(select.clone()).await.map_err(|_| std::io::Error::other("registry snapshot unavailable during list"))?;
+            page = store.list(select.clone()).await.map_err(|error| std::io::Error::other(format!("registry snapshot unavailable during list: {error}")))?;
         }
         let token = continue_token(revision, next.as_ref(), &prefix, &labels, &fields);
         yield Bytes::from(format!("],\"metadata\":{}}}", json!({"resourceVersion":revision.to_string(),"continue":token})));

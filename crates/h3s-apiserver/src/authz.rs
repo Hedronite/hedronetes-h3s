@@ -27,10 +27,13 @@ impl RbacCache {
     /// # Errors
     /// Returns an error when the operation or validation fails.
     pub(crate) fn snapshot(&self) -> Result<Arc<Rbac>> {
-        let guard = self
-            .snapshot
-            .read()
-            .map_err(|_| Failure::new(503, "ServiceUnavailable", "RBAC cache is unavailable"))?;
+        let guard = self.snapshot.read().map_err(|error| {
+            Failure::new(
+                503,
+                "ServiceUnavailable",
+                format!("RBAC cache is unavailable: {error}"),
+            )
+        })?;
         guard.as_ref().cloned().ok_or_else(|| {
             Failure::new(503, "ServiceUnavailable", "RBAC cache is not synchronized")
         })

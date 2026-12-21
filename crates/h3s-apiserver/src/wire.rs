@@ -408,11 +408,13 @@ fn time_json(message: &DynamicMessage) -> Result<Value> {
     let seconds = timestamp_seconds(message)?;
     let nanos = timestamp_nanos(message)?;
     let time = time::OffsetDateTime::from_unix_timestamp(seconds)
-        .map_err(|_| bad("timestamp out of range"))?
+        .map_err(|error| bad(format!("timestamp out of range: {error}")))?
         + time::Duration::nanoseconds(nanos.into());
     Ok(json!(time
         .format(&time::format_description::well_known::Rfc3339)
-        .map_err(|_| bad("invalid timestamp"))?))
+        .map_err(|error| bad(format!(
+            "invalid timestamp: {error}"
+        )))?))
 }
 
 /// # Errors

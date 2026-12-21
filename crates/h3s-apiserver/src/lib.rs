@@ -132,7 +132,7 @@ impl From<serde_json::Error> for Failure {
         Self::new(422, "Invalid", "invalid Kubernetes JSON object")
     }
 }
-fn bad(message: &str) -> Failure {
+fn bad(message: impl Into<String>) -> Failure {
     Failure::new(400, "BadRequest", message)
 }
 /// # Errors

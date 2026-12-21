@@ -285,8 +285,9 @@ pub(crate) async fn load_pods_at(
         let page = store.list(select.clone()).await?;
         snapshot.get_or_insert(page.revision);
         for stored in page.items {
-            let value = serde_json::from_slice::<Value>(&stored.value)
-                .map_err(|_| Failure::new(500, "InternalError", "invalid stored Pod"))?;
+            let value = serde_json::from_slice::<Value>(&stored.value).map_err(|error| {
+                Failure::new(500, "InternalError", format!("invalid stored Pod: {error}"))
+            })?;
             state.upsert(stored.key.as_str(), &value);
         }
         let Some(next) = page.next_after else {
@@ -802,11 +803,15 @@ mod tests {
         let key = StoreKey::new("/registry/pods/team-a/owned").unwrap();
         let target = target("Secret", Some("team-a"), "pull", None);
         let mut pod = pod("owned", "a");
-        pod["metadata"]["namespace"] = json!("team-a");
-        pod["spec"]["volumes"] = json!([{"name":"pull","secret":{"secretName":"pull"}}]);
+        crate::json_set(&mut pod, &["metadata", "namespace"], json!("team-a"));
+        crate::json_set(
+            &mut pod,
+            &["spec", "volumes"],
+            json!([{"name":"pull","secret":{"secretName":"pull"}}]),
+        );
         assert!(index.apply_local(&key, Some(&pod)));
         assert!(index.related("a", &target, "team-a", "pull"));
-        pod["spec"]["nodeName"] = json!("b");
+        crate::json_set(&mut pod, &["spec", "nodeName"], json!("b"));
         assert!(index.apply_local(&key, Some(&pod)));
         assert!(!index.related("a", &target, "team-a", "pull"));
         assert!(index.related("b", &target, "team-a", "pull"));
