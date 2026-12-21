@@ -296,6 +296,20 @@ mod tests {
         assert!(restore(&root.path().join("other"), &empty).is_err());
     }
 
+    /// A directory or symlink at a registry member path is refused before copying.
+    ///
+    /// # Panics
+    /// Panics only when a checked invariant or test fixture assertion fails.
+    #[test]
+    fn non_regular_members_are_rejected() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("runtime");
+        fs::create_dir_all(dir.join(REGISTRY)).unwrap();
+        let error = member_entry(&dir, REGISTRY).unwrap_err();
+        assert!(error.to_string().contains("not a regular file"), "{error}");
+        assert!(backup(&dir, &root.path().join("backup")).is_err());
+    }
+
     /// Member paths are the ones the SPEC spells.
     #[test]
     fn member_paths_are_the_spec_paths() {

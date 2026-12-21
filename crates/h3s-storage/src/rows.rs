@@ -209,8 +209,21 @@ mod tests {
         let reject: Arc<dyn SecretsSealer> = Arc::new(Reject);
         assert!(decode_row_value(&reject, sealed.clone()).is_err());
         let secret = StoreKey::new("/registry/secrets/default/s").unwrap();
-        assert!(decode_pre_image(&reject, &secret, sealed).is_err());
+        assert!(decode_pre_image(&reject, &secret, sealed.clone()).is_err());
+        let plain_secret = StoreKey::new("/registry/secrets/default/plain").unwrap();
+        assert_eq!(
+            decode_pre_image(&reject, &plain_secret, b"plain".to_vec()).unwrap(),
+            b"plain".to_vec()
+        );
+        let config = StoreKey::new("/registry/configmaps/default/a").unwrap();
+        assert_eq!(
+            decode_pre_image(&reject, &config, sealed).unwrap(),
+            [GEO_ENVELOPE, b"x"].concat()
+        );
         assert!(is_secret_key("/registry/secrets/default/s"));
         assert!(!is_secret_key("/registry/configmaps/default/s"));
+        assert_eq!(event_kind(0), EventKind::Added);
+        assert_eq!(event_kind(1), EventKind::Modified);
+        assert_eq!(event_kind(2), EventKind::Deleted);
     }
 }

@@ -1224,6 +1224,22 @@ impl Storage for SqliteStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::rows::GEO_ENVELOPE;
+
+    struct PrefixSealer;
+
+    impl SecretsSealer for PrefixSealer {
+        fn seal(&self, plaintext: &[u8]) -> Result<Vec<u8>> {
+            Ok([GEO_ENVELOPE, plaintext].concat())
+        }
+
+        fn open(&self, sealed: &[u8]) -> Result<Vec<u8>> {
+            sealed
+                .strip_prefix(GEO_ENVELOPE)
+                .map(<[u8]>::to_vec)
+                .ok_or_else(|| Error::Invalid("missing envelope".into()))
+        }
+    }
 
     /// # Panics
     /// Panics only when a checked invariant or test fixture assertion fails.
@@ -1421,5 +1437,119 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(event.object, Some(updated));
+    }
+
+    /// # Panics
+    /// Panics when debug output hides types or writer pragmas are not applied.
+    #[tokio::test]
+    async fn debug_and_writer_pragmas_are_observable() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SqliteStore::open(dir.path().join("pragmas.db"))
+            .await
+            .unwrap();
+        assert!(format!("{store:?}").contains("SqliteStore"));
+        assert!(format!("{:?}", store.readers).contains("ReaderPool"));
+        let writer = store.writer.lock().unwrap();
+        let mode: String = writer
+            .pragma_query_value(None, "journal_mode", |row| row.get(0))
+            .unwrap();
+        assert_eq!(mode.to_ascii_lowercase(), "wal");
+        let sync: i64 = writer
+            .pragma_query_value(None, "synchronous", |row| row.get(0))
+            .unwrap();
+        assert_eq!(sync, 2);
+        drop(writer);
+        assert!(matches!(store.readers.kind, ReaderKind::Pool(_)));
+    }
+
+    /// # Panics
+    /// Panics when a foreign application id is accepted or misreported.
+    #[tokio::test]
+    async fn existing_schema_with_foreign_application_id_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("foreign.db");
+        let old = Connection::open(&path).unwrap();
+        old.execute_batch(
+            "CREATE TABLE registry_meta (singleton INTEGER PRIMARY KEY CHECK(singleton=1), revision INTEGER NOT NULL, compacted INTEGER NOT NULL);
+             INSERT INTO registry_meta VALUES(1,0,0);
+             CREATE TABLE registry_versions (key TEXT NOT NULL, revision INTEGER NOT NULL UNIQUE, value BLOB NOT NULL, kind INTEGER NOT NULL CHECK(kind BETWEEN 0 AND 2), PRIMARY KEY(key,revision));
+             CREATE TABLE registry_leases (id INTEGER PRIMARY KEY AUTOINCREMENT, ttl_ms INTEGER NOT NULL, expires_ms INTEGER NOT NULL);
+             PRAGMA user_version=1; PRAGMA application_id=123456;",
+        )
+        .unwrap();
+        drop(old);
+        let error = SqliteStore::open(&path).await.unwrap_err();
+        assert!(matches!(error, Error::ForeignDatabase), "{error}");
+    }
+
+    /// # Panics
+    /// Panics when list bounds or 256-row change pagination misclassify a boundary.
+    #[test]
+    fn list_validation_page_limit_and_change_pagination_boundaries() {
+        let mut select = ListSelect::new("/registry/pods/");
+        assert!(validate_list(&select).is_ok());
+        select.limit = 0;
+        assert!(validate_list(&select).is_err());
+        select.limit = 4096;
+        assert!(validate_list(&select).is_ok());
+        select.limit = 4097;
+        assert!(validate_list(&select).is_err());
+        select.limit = 10;
+        assert_eq!(page_limit(&select).unwrap(), 11);
+        select.limit = 10;
+        select.start_after = Some(StoreKey::new("/registry/configmaps/x").unwrap());
+        assert!(validate_list(&select).is_err());
+        select.start_after = Some(StoreKey::new("/registry/pods/default/x").unwrap());
+        assert!(validate_list(&select).is_ok());
+        let sealer = Arc::new(Unsealed) as Arc<dyn SecretsSealer>;
+        let row = |revision: u64| RawChange {
+            key: format!("/registry/pods/default/{revision}"),
+            revision,
+            value: b"x".to_vec(),
+            kind: 0,
+            previous_revision: None,
+            previous_value: None,
+            previous_kind: None,
+        };
+        let rows: Vec<_> = (1..=256).map(row).collect();
+        let (events, next) = build_changes(rows, 300, &sealer).unwrap();
+        assert_eq!(events.len(), 256);
+        assert_eq!(next, 256);
+        let rows: Vec<_> = (1..=255).map(row).collect();
+        let (events, next) = build_changes(rows, 300, &sealer).unwrap();
+        assert_eq!(events.len(), 255);
+        assert_eq!(next, 300);
+    }
+
+    /// # Panics
+    /// Panics when a secret mutation returns the sealed envelope instead of plaintext.
+    #[tokio::test]
+    async fn secret_mutations_return_plaintext_and_store_envelopes() {
+        let store = SqliteStore::open(":memory:")
+            .await
+            .unwrap()
+            .with_secrets_sealer(PrefixSealer);
+        let key = StoreKey::new("/registry/secrets/default/s").unwrap();
+        let created = store
+            .create(StoredObject {
+                key: key.clone(),
+                value: b"plain".to_vec(),
+                revision: 0,
+            })
+            .await
+            .unwrap();
+        assert_eq!(created.value, b"plain");
+        let raw: Vec<u8> = {
+            let writer = store.writer.lock().unwrap();
+            writer
+                .query_row(
+                    "SELECT value FROM registry_current WHERE key=?1",
+                    [key.as_str()],
+                    |row| row.get(0),
+                )
+                .unwrap()
+        };
+        assert!(raw.starts_with(GEO_ENVELOPE));
+        assert_eq!(store.get(&key).await.unwrap().unwrap().value, b"plain");
     }
 }

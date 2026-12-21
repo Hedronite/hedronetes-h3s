@@ -279,11 +279,16 @@ mod tests {
                 .await
                 .is_ok()
         );
-        let waiter = {
+        let mut waiter = {
             let hub = hub.clone();
             tokio::spawn(async move { hub.wait_for_change(3).await })
         };
-        tokio::task::yield_now().await;
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), &mut waiter)
+                .await
+                .is_err(),
+            "waiting at the current revision must block for a later change"
+        );
         assert!(hub.publish(event(4, "wake")).await);
         assert!(tokio::time::timeout(Duration::from_secs(1), waiter)
             .await

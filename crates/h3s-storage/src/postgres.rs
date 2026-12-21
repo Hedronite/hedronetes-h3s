@@ -1743,6 +1743,21 @@ mod unit_tests {
         }
     }
 
+    struct PrefixSealer;
+
+    impl SecretsSealer for PrefixSealer {
+        fn seal(&self, plaintext: &[u8]) -> Result<Vec<u8>> {
+            Ok([GEO_ENVELOPE, plaintext].concat())
+        }
+
+        fn open(&self, sealed: &[u8]) -> Result<Vec<u8>> {
+            sealed
+                .strip_prefix(GEO_ENVELOPE)
+                .map(<[u8]>::to_vec)
+                .ok_or_else(|| Error::Invalid("missing envelope".into()))
+        }
+    }
+
     #[test]
     /// Cover unsealed, sealed and corrupt custody row decoding.
     ///
@@ -1803,7 +1818,187 @@ mod unit_tests {
         assert_eq!(kind_number(EventKind::Modified), 1);
         assert_eq!(kind_number(EventKind::Deleted), 2);
         assert_eq!(kind_number(EventKind::Bookmark), 3);
-        assert!(now_ms().unwrap() > 0);
+        assert!(now_ms().unwrap() > 1_600_000_000_000);
+        let params = [p_i64(1), p_i64(2), p_text("x"), p_bytes(vec![3])];
+        let refs = param_refs(&params);
+        assert_eq!(refs.len(), 4);
+        assert!(param_refs(&[]).is_empty());
+    }
+
+    #[test]
+    /// Reject invalid list boundaries and accept exactly the documented limit.
+    ///
+    /// # Panics
+    /// Panics when validation accepts or refuses a boundary limit.
+    fn list_validation_and_page_limits_cover_boundaries() {
+        let mut select = ListSelect::new("/registry/configmaps/");
+        assert!(validate_list_select(&select).is_ok());
+        select.limit = 4096;
+        assert!(validate_list_select(&select).is_ok());
+        select.limit = 4097;
+        assert!(validate_list_select(&select).is_err());
+        select.limit = 0;
+        assert!(validate_list_select(&select).is_err());
+        select.limit = 10;
+        assert_eq!(page_limit(&select).unwrap(), 11);
+        select.start_after = Some(StoreKey::new("/registry/pods/x").unwrap());
+        assert!(validate_list_select(&select).is_err());
+        select.start_after = Some(StoreKey::new("/registry/configmaps/x").unwrap());
+        assert!(validate_list_select(&select).is_ok());
+    }
+
+    #[tokio::test]
+    /// Lease expiry advances the clock and refuses overflow; shutdown wakes promptly.
+    ///
+    /// # Panics
+    /// Panics when lease expiry or shutdown timing is wrong.
+    async fn lease_expiry_and_wait_or_shutdown_cover_boundaries() {
+        let before = now_ms().unwrap();
+        let expiry = lease_expiry(1_000).unwrap();
+        let after = now_ms().unwrap();
+        assert!(expiry >= before + 1_000);
+        assert!(expiry <= after + 1_000);
+        assert!(lease_expiry(i64::MAX).is_err());
+        let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
+        let _sent = shutdown_tx.send(true);
+        assert!(tokio::time::timeout(
+            Duration::from_millis(50),
+            wait_or_shutdown(Duration::from_secs(30), &mut shutdown_rx)
+        )
+        .await
+        .is_ok_and(|stopped| stopped));
+        let (_idle_tx, mut idle_rx) = watch::channel(false);
+        assert!(!wait_or_shutdown(Duration::from_millis(1), &mut idle_rx).await);
+    }
+
+    #[tokio::test]
+    /// Compact boundaries distinguish future, apply and already-compacted revisions.
+    ///
+    /// # Panics
+    /// Panics when a boundary decision is misclassified.
+    async fn compact_decision_covers_current_and_floor_boundaries() {
+        let state = Arc::new(tokio::sync::Mutex::new(FakeState {
+            head: (5, 3),
+            ..FakeState::default()
+        }));
+        let tx = FakeConn::new(state);
+        assert!(matches!(
+            compact_decision(&tx, 6).await,
+            Err(Error::FutureRevision {
+                requested: 6,
+                current: 5
+            })
+        ));
+        assert!(matches!(
+            compact_decision(&tx, 5).await.unwrap(),
+            CompactDecision::Apply
+        ));
+        assert!(matches!(
+            compact_decision(&tx, 4).await.unwrap(),
+            CompactDecision::Apply
+        ));
+        assert!(matches!(
+            compact_decision(&tx, 3).await.unwrap(),
+            CompactDecision::Skip
+        ));
+        assert!(matches!(
+            compact_decision(&tx, 2).await.unwrap(),
+            CompactDecision::Skip
+        ));
+    }
+
+    #[tokio::test]
+    /// Pool round-robin, pool/store debug and shutdown wiring are observable.
+    ///
+    /// # Panics
+    /// Panics when pool selection, debug output or drop shutdown is wrong.
+    async fn pool_selection_debug_and_drop_cover_observable_state() {
+        let state = Arc::new(tokio::sync::Mutex::new(FakeState::default()));
+        let pool = Arc::new(
+            PgPool::new(vec![
+                Box::new(FakeConn::new(Arc::clone(&state))),
+                Box::new(FakeConn::new(Arc::clone(&state))),
+            ])
+            .unwrap(),
+        );
+        let first = pool.pick();
+        let second = pool.pick();
+        let third = pool.pick();
+        let mut slots = pool.slots.iter();
+        assert!(Arc::ptr_eq(&first, slots.next().unwrap()));
+        assert!(Arc::ptr_eq(&second, slots.next().unwrap()));
+        assert!(Arc::ptr_eq(&third, pool.slots.first().unwrap()));
+        let debug = format!("{pool:?}");
+        assert!(debug.contains("PgPool"), "{debug}");
+        assert!(debug.contains("size: 2"), "{debug}");
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let inner = PostgresInner {
+            pool,
+            hub: WatchHub::new(1),
+            shutdown: shutdown_tx,
+        };
+        drop(inner);
+        assert!(*shutdown_rx.borrow());
+        let (store, _fake) = fake_store(FakeState::default()).await;
+        assert!(format!("{store:?}").contains("PostgresStore"));
+    }
+
+    #[tokio::test]
+    /// Schema setup runs backfills only when the new columns or table are absent.
+    ///
+    /// # Panics
+    /// Panics when schema migration logs skip or repeat work.
+    async fn schema_on_creates_tables_and_skips_existing_upgrades() {
+        let state = Arc::new(tokio::sync::Mutex::new(FakeState::default()));
+        schema_on(&FakeConn::new(Arc::clone(&state))).await.unwrap();
+        let log = state.lock().await.log.clone();
+        assert!(log
+            .iter()
+            .any(|line| line.contains("CREATE TABLE IF NOT EXISTS registry_meta")));
+        assert!(log
+            .iter()
+            .any(|line| line.contains("ADD COLUMN IF NOT EXISTS previous_revision")));
+        assert!(log
+            .iter()
+            .any(|line| line.contains("UPDATE registry_versions v")));
+        assert!(log
+            .iter()
+            .any(|line| line.contains("CREATE TABLE IF NOT EXISTS registry_current")));
+        assert!(log
+            .iter()
+            .any(|line| line.contains("INSERT INTO registry_current")));
+        let state = Arc::new(tokio::sync::Mutex::new(FakeState {
+            column_exists: true,
+            table_exists: true,
+            ..FakeState::default()
+        }));
+        schema_on(&FakeConn::new(Arc::clone(&state))).await.unwrap();
+        let log = state.lock().await.log.clone();
+        assert_eq!(log.len(), 1);
+        assert!(log
+            .first()
+            .is_some_and(|line| line.contains("CREATE TABLE IF NOT EXISTS registry_meta")));
+    }
+
+    #[tokio::test]
+    /// Real connector listening fails promptly for an unreachable DSN.
+    ///
+    /// # Panics
+    /// Panics when an unreachable listener reports success.
+    async fn real_connector_listen_reports_connect_failure() {
+        let (_shutdown_tx, shutdown_rx) = watch::channel(false);
+        let result = tokio::time::timeout(
+            Duration::from_secs(2),
+            RealConnector.listen(
+                "postgres://u@127.0.0.1:1/db?sslmode=disable",
+                None,
+                WatchHub::new(1),
+                shutdown_rx,
+            ),
+        )
+        .await
+        .unwrap();
+        assert!(result.is_err());
     }
 
     #[test]
@@ -2085,7 +2280,9 @@ mod unit_tests {
             _start: &str,
             _limit: i64,
         ) -> Result<Vec<(String, i64, Vec<u8>)>> {
-            Ok(self.state.lock().await.current_rows.clone())
+            let mut state = self.state.lock().await;
+            state.log.push("current_page".into());
+            Ok(state.current_rows.clone())
         }
         async fn version_page(
             &self,
@@ -2094,7 +2291,9 @@ mod unit_tests {
             _revision: i64,
             _limit: i64,
         ) -> Result<Vec<(String, i64, Vec<u8>)>> {
-            Ok(self.state.lock().await.version_rows.clone())
+            let mut state = self.state.lock().await;
+            state.log.push("version_page".into());
+            Ok(state.version_rows.clone())
         }
         async fn change_rows(&self, _prefix: &str, _after: i64) -> Result<Vec<RawChange>> {
             let mut state = self.state.lock().await;
@@ -2237,6 +2436,7 @@ mod unit_tests {
             ..FakeState::default()
         };
         let (store, fake) = fake_store(state).await;
+        let store = store.with_secrets_sealer(PrefixSealer);
         let key = StoreKey::new("/registry/configmaps/default/a").unwrap();
         assert!(store.get(&key).await.unwrap().is_none());
         {
@@ -2255,6 +2455,7 @@ mod unit_tests {
             .await
             .unwrap();
         assert_eq!(created.revision, 2);
+        assert_eq!(created.value, b"two");
         let mut s = fake.lock().await;
         s.head = (2, 0);
         s.current
@@ -2271,14 +2472,38 @@ mod unit_tests {
             previous_kind: None,
         }];
         drop(s);
+        fake.lock().await.log.clear();
         let list = store
             .list(ListSelect::new("/registry/configmaps/"))
             .await
             .unwrap();
         assert_eq!(list.items.len(), 1);
+        assert!(fake
+            .lock()
+            .await
+            .log
+            .iter()
+            .any(|line| line == "current_page"));
         let mut historical = ListSelect::new("/registry/configmaps/");
         historical.at_revision = Some(1);
+        fake.lock().await.log.clear();
         assert_eq!(store.list(historical).await.unwrap().items.len(), 1);
+        assert!(fake
+            .lock()
+            .await
+            .log
+            .iter()
+            .any(|line| line == "version_page"));
+        let mut zero = ListSelect::new("/registry/configmaps/");
+        zero.at_revision = Some(0);
+        fake.lock().await.log.clear();
+        assert_eq!(store.list(zero).await.unwrap().revision, 2);
+        assert!(fake
+            .lock()
+            .await
+            .log
+            .iter()
+            .any(|line| line == "current_page"));
         let mut cursor = 0;
         let fallback = store.hub_events("/registry/", &mut cursor).await.unwrap();
         assert_eq!(fallback.len(), 1);
@@ -2289,6 +2514,26 @@ mod unit_tests {
             .unwrap();
         let event = stream.next().await.unwrap().unwrap();
         assert_eq!(event.revision, 2);
+        let conflict = store
+            .update(
+                StoredObject {
+                    key: key.clone(),
+                    value: b"stale".to_vec(),
+                    revision: 0,
+                },
+                1,
+            )
+            .await;
+        assert!(
+            matches!(
+                conflict,
+                Err(Error::Conflict {
+                    expected: 1,
+                    actual: 2
+                })
+            ),
+            "stale update must conflict: {conflict:?}"
+        );
         let updated = store
             .update(
                 StoredObject {
@@ -2301,15 +2546,29 @@ mod unit_tests {
             .await
             .unwrap();
         assert_eq!(updated.revision, 3);
+        assert_eq!(updated.value, b"three");
         let event = tokio::time::timeout(Duration::from_millis(200), stream.next())
             .await
             .unwrap()
             .unwrap()
             .unwrap();
         assert_eq!(event.revision, 3);
+        assert_eq!(event.previous.unwrap().value, b"two");
         store.delete(&key, 3).await.unwrap();
+        {
+            let s = fake.lock().await;
+            assert_eq!(s.current.get(key.as_str()).unwrap().2, 2);
+            assert!(s.log.iter().any(|line| line == "notify:4"));
+        }
+        fake.lock().await.log.clear();
         store.compact(0).await.unwrap();
         store.compact(2).await.unwrap();
+        {
+            let log = fake.lock().await.log.clone();
+            assert!(log.iter().any(|line| line == "compact:2"));
+            assert!(log.iter().any(|line| line == "floor:2"));
+            assert!(log.iter().any(|line| line == "commit"));
+        }
         assert!(store.compact(99).await.is_err());
         assert_eq!(store.maintain(0).await.unwrap(), 2);
         let lease = store.lease_grant(Duration::from_secs(5)).await.unwrap();
@@ -2326,6 +2585,31 @@ mod unit_tests {
             .await
             .unwrap();
         drop(watch_fallback);
+    }
+
+    #[tokio::test]
+    /// Secret rows round-trip through the custody envelope on create and read.
+    ///
+    /// # Panics
+    /// Panics when create or get exposes the sealed form instead of plaintext.
+    async fn fake_backend_secret_roundtrip_returns_plaintext() {
+        let (store, fake) = fake_store(FakeState::default()).await;
+        let store = store.with_secrets_sealer(PrefixSealer);
+        let key = StoreKey::new("/registry/secrets/default/s").unwrap();
+        let created = store
+            .create(StoredObject {
+                key: key.clone(),
+                value: b"plain".to_vec(),
+                revision: 0,
+            })
+            .await
+            .unwrap();
+        assert_eq!(created.value, b"plain");
+        let state = fake.lock().await;
+        let (_, stored, _) = state.current.get(key.as_str()).unwrap();
+        assert!(stored.starts_with(GEO_ENVELOPE));
+        drop(state);
+        assert_eq!(store.get(&key).await.unwrap().unwrap().value, b"plain");
     }
 
     #[tokio::test]
@@ -2461,11 +2745,15 @@ mod unit_tests {
     async fn listener_receives_notify_reconnects_and_stops() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
+        let (notify_go, notify_go_rx) = oneshot::channel();
         let server = tokio::spawn(async move {
             let Ok((mut first, _)) = listener.accept().await else {
                 return;
             };
             handshake(&mut first).await.unwrap();
+            if notify_go_rx.await.is_err() {
+                return;
+            }
             send_notification(&mut first, LISTEN_CHANNEL, "5")
                 .await
                 .unwrap();
@@ -2496,6 +2784,7 @@ mod unit_tests {
         .await
         .expect("listener start deadline")
         .unwrap();
+        notify_go.send(()).unwrap();
         wait_hub_revision(&hub, 5).await;
         wait_hub_revision(&hub, 6).await;
         let _ = shutdown_tx.send(true);
