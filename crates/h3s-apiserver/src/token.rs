@@ -523,13 +523,8 @@ async fn mint_token(
     account_object: &Value,
     spec: &TokenSpec,
 ) -> Result<(String, i64)> {
-    let issued = h3s_auth::bootstrap::random_secret().map_err(|error| {
-        Failure::new(
-            500,
-            "InternalError",
-            format!("token generation unavailable: {error}"),
-        )
-    })?;
+    let issued = h3s_auth::bootstrap::random_secret()
+        .map_err(|error| Failure::new(500, "InternalError", format!("mint failed: {error}")))?;
     let expires = seconds()
         .checked_add(spec.expiration)
         .ok_or_else(|| invalid("invalid token lifetime"))?;

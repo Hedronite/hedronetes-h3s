@@ -398,6 +398,10 @@ fn timestamp_nanos(message: &DynamicMessage) -> Result<i32> {
     }
 }
 
+fn time_parts(message: &DynamicMessage) -> Result<(i64, i32)> {
+    Ok((timestamp_seconds(message)?, timestamp_nanos(message)?))
+}
+
 /// # Errors
 /// Returns an error when the operation or validation fails.
 fn time_json(message: &DynamicMessage) -> Result<Value> {
@@ -405,16 +409,14 @@ fn time_json(message: &DynamicMessage) -> Result<Value> {
     if !message.has_field_by_name("seconds") && !message.has_field_by_name("nanos") {
         return Ok(Value::Null);
     }
-    let seconds = timestamp_seconds(message)?;
-    let nanos = timestamp_nanos(message)?;
+    let (seconds, nanos) = time_parts(message)?;
     let time = time::OffsetDateTime::from_unix_timestamp(seconds)
         .map_err(|error| bad(format!("timestamp out of range: {error}")))?
         + time::Duration::nanoseconds(nanos.into());
-    Ok(json!(time
+    let formatted = time
         .format(&time::format_description::well_known::Rfc3339)
-        .map_err(|error| bad(format!(
-            "invalid timestamp: {error}"
-        )))?))
+        .map_err(|error| bad(format!("invalid timestamp: {error}")))?;
+    Ok(json!(formatted))
 }
 
 /// # Errors
