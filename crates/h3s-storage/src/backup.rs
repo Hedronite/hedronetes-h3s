@@ -33,23 +33,42 @@ fn invalid(message: impl Into<String>) -> Error {
     Error::Invalid(message.into())
 }
 
+/// # Errors
+/// Returns an error when a non-missing read failed or the registry itself is absent.
+fn missing_member(
+    data_dir: &Path,
+    candidate: &str,
+    error: &std::io::Error,
+) -> Result<Option<String>> {
+    if error.kind() != std::io::ErrorKind::NotFound {
+        return Err(Error::Worker(format!("{candidate}: {error}")));
+    }
+    if candidate == REGISTRY {
+        return Err(invalid(format!(
+            "{} is not an h3s data directory: {REGISTRY} is missing",
+            data_dir.display()
+        )));
+    }
+    Ok(None)
+}
+
+/// # Errors
+/// Returns an error when the member metadata is unreadable, is not a regular file, or is missing.
+fn member_entry(data_dir: &Path, candidate: &str) -> Result<Option<String>> {
+    match fs::symlink_metadata(data_dir.join(candidate)) {
+        Ok(metadata) if metadata.is_file() => Ok(Some(candidate.to_owned())),
+        Ok(_) => Err(invalid(format!("{candidate} is not a regular file"))),
+        Err(error) => missing_member(data_dir, candidate, &error),
+    }
+}
+
 /// The registry files a copy carries: the database, and whichever sidecars
 /// exist beside it. A missing registry is not a registry directory.
 fn members(data_dir: &Path) -> Result<Vec<String>> {
     let mut members = Vec::new();
     for candidate in std::iter::once(REGISTRY.to_owned()).chain(SIDECARS.map(str::to_owned)) {
-        match fs::symlink_metadata(data_dir.join(&candidate)) {
-            Ok(metadata) if metadata.is_file() => members.push(candidate),
-            Ok(_) => return Err(invalid(format!("{candidate} is not a regular file"))),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                if candidate == REGISTRY {
-                    return Err(invalid(format!(
-                        "{} is not an h3s data directory: {REGISTRY} is missing",
-                        data_dir.display()
-                    )));
-                }
-            }
-            Err(error) => return Err(Error::Worker(format!("{candidate}: {error}"))),
+        if let Some(member) = member_entry(data_dir, &candidate)? {
+            members.push(member);
         }
     }
     Ok(members)
@@ -64,11 +83,12 @@ fn copy_file(from: &Path, to: &Path, copied: &mut Copied, relative: &str) -> Res
     Ok(())
 }
 
-/// Copy the registry of `data_dir` into `destination`, which must not exist.
-pub fn backup(data_dir: &Path, destination: &Path) -> Result<Copied> {
-    let data_dir = data_dir.to_owned();
-    let destination = destination.to_owned();
-    let members = members(&data_dir)?;
+/// Validate that a backup destination does not exist and is outside `data_dir`.
+///
+/// # Errors
+/// Returns an error when the destination exists, is inside the data directory,
+/// or its metadata cannot be read.
+fn validate_backup_target(data_dir: &Path, destination: &Path) -> Result<()> {
     match destination.symlink_metadata() {
         Ok(_) => {
             return Err(invalid(format!(
@@ -79,12 +99,20 @@ pub fn backup(data_dir: &Path, destination: &Path) -> Result<Copied> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(error) => return Err(Error::Worker(error.to_string())),
     }
-    if destination.starts_with(&data_dir) {
+    if destination.starts_with(data_dir) {
         return Err(invalid("backup destination is inside the data directory"));
     }
-    fs::create_dir_all(&destination).map_err(|e| Error::Worker(e.to_string()))?;
+    Ok(())
+}
+
+/// Copy every registry member to a destination root.
+///
+/// # Errors
+/// Returns an error when creating directories or copying a member fails.
+fn copy_members(data_dir: &Path, destination: &Path, members: &[String]) -> Result<Copied> {
+    fs::create_dir_all(destination).map_err(|e| Error::Worker(e.to_string()))?;
     let mut copied = Copied::default();
-    for member in &members {
+    for member in members {
         copy_file(
             &data_dir.join(member),
             &destination.join(member),
@@ -94,6 +122,19 @@ pub fn backup(data_dir: &Path, destination: &Path) -> Result<Copied> {
         copied.members.push(member.clone());
     }
     Ok(copied)
+}
+
+/// Copy the registry of `data_dir` into `destination`, which must not exist.
+///
+/// # Errors
+/// Returns an error when the data directory is invalid, the destination exists
+/// or is inside the data directory, or a file copy fails.
+pub fn backup(data_dir: &Path, destination: &Path) -> Result<Copied> {
+    let data_dir = data_dir.to_owned();
+    let destination = destination.to_owned();
+    let members = members(&data_dir)?;
+    validate_backup_target(&data_dir, &destination)?;
+    copy_members(&data_dir, &destination, &members)
 }
 
 /// Put a copy written by [`backup`] back under `data_dir`, replacing it.
@@ -253,6 +294,20 @@ mod tests {
         let empty = root.path().join("empty");
         fs::create_dir_all(&empty).unwrap();
         assert!(restore(&root.path().join("other"), &empty).is_err());
+    }
+
+    /// A directory or symlink at a registry member path is refused before copying.
+    ///
+    /// # Panics
+    /// Panics only when a checked invariant or test fixture assertion fails.
+    #[test]
+    fn non_regular_members_are_rejected() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("runtime");
+        fs::create_dir_all(dir.join(REGISTRY)).unwrap();
+        let error = member_entry(&dir, REGISTRY).unwrap_err();
+        assert!(error.to_string().contains("not a regular file"), "{error}");
+        assert!(backup(&dir, &root.path().join("backup")).is_err());
     }
 
     /// Member paths are the ones the SPEC spells.
