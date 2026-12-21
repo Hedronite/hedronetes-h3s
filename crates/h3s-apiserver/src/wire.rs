@@ -712,4 +712,35 @@ mod tests {
         missing.extend(no_meta.encode_to_vec());
         assert!(decode(&missing, "application/vnd.kubernetes.protobuf").is_err());
     }
+    /// # Panics
+    /// Panics when extension dispatch or protobuf metadata validation accepts bad input.
+    #[test]
+    fn protobuf_extensions_and_metadata_errors_cover_boundaries() {
+        let mut fields = dynamic("k8s.io.apimachinery.pkg.apis.meta.v1.FieldsV1").unwrap();
+        fields.set_field_by_name("Raw", Pb::Bytes(b"{\"f:x\":{}}".to_vec().into()));
+        assert_eq!(
+            extension_json("k8s.io.apimachinery.pkg.apis.meta.v1.FieldsV1", &fields).unwrap(),
+            json!({"f:x":{}})
+        );
+        let mut raw = dynamic("k8s.io.apimachinery.pkg.runtime.RawExtension").unwrap();
+        raw.set_field_by_name("raw", Pb::Bytes(b"{\"y\":2}".to_vec().into()));
+        assert_eq!(
+            extension_json("k8s.io.apimachinery.pkg.runtime.RawExtension", &raw).unwrap(),
+            json!({"y":2})
+        );
+        let mut time = dynamic("k8s.io.apimachinery.pkg.apis.meta.v1.Time").unwrap();
+        time.set_field_by_name("seconds", Pb::I64(5));
+        assert_eq!(timestamp_seconds(&time).unwrap(), 5);
+        assert!(ensure_object(&json!([])).is_err());
+        assert!(ensure_object(&json!({})).is_ok());
+        assert!(message_name("Thing", "v1").is_err());
+        assert!(message_name("Thing", "example.com/v1").is_err());
+        assert!(message_name("DeleteOptions", "v1")
+            .unwrap()
+            .ends_with("DeleteOptions"));
+        let namespace = dynamic("k8s.io.api.core.v1.Namespace").unwrap();
+        assert!(
+            other_message_json("k8s.io.api.core.v1.Namespace", &namespace, 0, &mut 100).is_ok()
+        );
+    }
 }

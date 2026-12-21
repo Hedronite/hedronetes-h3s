@@ -1099,6 +1099,22 @@ mod tests {
     /// # Panics
     ///
     /// Panics when delete propagation policy validation diverges from contract.
+    /// # Panics
+    /// Panics when namespace finalizers keep empty entries or duplicate the kubernetes finalizer.
+    #[test]
+    fn namespace_finalizers_filter_empty_and_append_once() {
+        assert_eq!(
+            namespace_finalizers(&json!({"metadata":{"finalizers":["","x","kubernetes"]}})),
+            vec!["x".to_owned(), "kubernetes".to_owned()]
+        );
+        assert_eq!(
+            namespace_finalizers(&json!({})),
+            vec!["kubernetes".to_owned()]
+        );
+    }
+
+    /// # Panics
+    /// Panics when delete policy validation accepts foreground or orphan modes.
     #[test]
     fn delete_policy_allows_background_and_rejects_other_modes() {
         assert!(check_delete_policy(&json!({})).is_ok());
@@ -1137,5 +1153,109 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(result.status(), 200);
+    }
+    fn write_target(kind: &str, namespace: Option<&str>, name: Option<&str>) -> Target {
+        Target {
+            resource: *crate::resources::RESOURCES
+                .iter()
+                .find(|resource| resource.kind == kind)
+                .unwrap(),
+            namespace: namespace.map(str::to_owned),
+            name: name.map(str::to_owned),
+            subresource: None,
+        }
+    }
+
+    /// # Panics
+    /// Panics when write helper validation accepts wrong kinds, namespaces or bind actors.
+    #[tokio::test]
+    async fn write_helpers_reject_wrong_gvk_namespace_and_node_binders() {
+        let store: Arc<dyn h3s_storage::Storage> =
+            Arc::new(h3s_storage::SqliteStore::open(":memory:").await.unwrap());
+        let api = Api::new(store).await.unwrap();
+        let configmap = write_target("ConfigMap", Some("team-a"), Some("c"));
+        assert!(validate_gvk(&configmap, &json!({"apiVersion":"v1","kind":"ConfigMap"})).is_ok());
+        assert_eq!(
+            validate_gvk(&configmap, &json!({"apiVersion":"v1","kind":"Secret"}))
+                .unwrap_err()
+                .code,
+            400
+        );
+        let mut scoped = json!({"metadata":{"name":"c"}});
+        assert_eq!(cluster_namespace(&mut scoped).unwrap(), None);
+        let mut illegal = json!({"metadata":{"name":"c","namespace":"team-a"}});
+        assert_eq!(cluster_namespace(&mut illegal).unwrap_err().code, 400);
+        let node = h3s_auth::User {
+            name: "system:node:n1".into(),
+            groups: vec!["system:nodes".into()],
+        };
+        let write = Write {
+            api: &api,
+            user: &node,
+            target: &configmap,
+            verb: "create",
+        };
+        assert_eq!(ensure_bind_actor(&write).unwrap_err().code, 403);
+        let human = h3s_auth::User {
+            name: "alice".into(),
+            groups: vec!["system:authenticated".into()],
+        };
+        let allowed = Write {
+            user: &human,
+            ..write
+        };
+        assert!(ensure_bind_actor(&allowed).is_ok());
+    }
+
+    /// # Panics
+    /// Panics when binding validation accepts wrong fields, metadata or targets.
+    #[test]
+    fn validate_binding_rejects_wrong_fields_metadata_and_targets() {
+        let target = Target {
+            resource: *crate::resources::RESOURCES
+                .iter()
+                .find(|resource| resource.kind == "Pod")
+                .unwrap(),
+            namespace: Some("team-a".into()),
+            name: Some("pod-a".into()),
+            subresource: Some("binding"),
+        };
+        assert!(validate_binding_fields(&json!({"apiVersion":"v1","kind":"Binding"})).is_ok());
+        assert_eq!(
+            validate_binding_fields(&json!({"apiVersion":"v1","kind":"Pod"}))
+                .unwrap_err()
+                .code,
+            400
+        );
+        let valid: k8s_openapi::api::core::v1::Binding = serde_json::from_value(json!({"apiVersion":"v1","kind":"Binding","metadata":{"name":"pod-a","namespace":"team-a"},"target":{"apiVersion":"v1","kind":"Node","name":"node-a"}})).unwrap();
+        assert!(validate_binding_metadata(&target, &valid).is_ok());
+        assert!(validate_binding_target(&valid).is_ok());
+        let wrong_name: k8s_openapi::api::core::v1::Binding =
+            serde_json::from_value(json!({"metadata":{"name":"other"},"target":{"kind":"Node"}}))
+                .unwrap();
+        assert_eq!(
+            validate_binding_metadata(&target, &wrong_name)
+                .unwrap_err()
+                .code,
+            400
+        );
+        let wrong_namespace: k8s_openapi::api::core::v1::Binding = serde_json::from_value(
+            json!({"metadata":{"name":"pod-a","namespace":"other"},"target":{"kind":"Node"}}),
+        )
+        .unwrap();
+        assert_eq!(
+            validate_binding_metadata(&target, &wrong_namespace)
+                .unwrap_err()
+                .code,
+            400
+        );
+        let wrong_target: k8s_openapi::api::core::v1::Binding = serde_json::from_value(
+            json!({"metadata":{"name":"pod-a"},"target":{"kind":"Service"}}),
+        )
+        .unwrap();
+        assert_eq!(
+            validate_binding_target(&wrong_target).unwrap_err().code,
+            400
+        );
     }
 }

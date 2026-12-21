@@ -816,6 +816,28 @@ mod tests {
         let sa = json!({"apiVersion":"v1","kind":"ServiceAccount","metadata":{"name":"default","namespace":"team-a","uid":"uid-1"}});
         assert!(cache.apply_local(&sa_key, Some(&sa)));
         assert_eq!(cache.cached("team-a", "default"), Some("uid-1".into()));
+        store
+            .create(stored_object(
+                "/registry/serviceaccounts/team-a/default",
+                &sa,
+            ))
+            .await
+            .unwrap();
+        let fresh = ServiceAccountCache::default();
+        assert_eq!(
+            fresh
+                .fetch_account(&store, "team-a", "default")
+                .await
+                .unwrap(),
+            Some("uid-1".into())
+        );
+        assert!(account_active(&json!({"metadata":{"deletionTimestamp":null}})).is_ok());
+        assert_eq!(
+            account_active(&json!({"metadata":{"deletionTimestamp":"2026-01-01T00:00:00Z"}}))
+                .unwrap_err()
+                .code,
+            403
+        );
         cache.remember("team-a", "default", "uid-2");
         assert_eq!(
             cache.uid(&store, "team-a", "default").await.unwrap(),
@@ -897,5 +919,38 @@ mod tests {
             record_identity(&json!({"namespace":"ns","service_account":"sa","uid":"u"})).unwrap();
         assert_eq!(identity.namespace, "ns");
         assert!(user_identity(&identity).name.contains("ns:sa"));
+    }
+    /// # Panics
+    /// Panics when node-bound Pod lookup accepts missing Pods or returns the wrong object.
+    #[tokio::test]
+    async fn node_bound_pod_reads_the_referenced_pod() {
+        let store: Arc<dyn Storage> = Arc::new(SqliteStore::open(":memory:").await.unwrap());
+        let pod = json!({"apiVersion":"v1","kind":"Pod","metadata":{"name":"pod-a","namespace":"team-a","uid":"uid-1"},"spec":{"nodeName":"node-a","containers":[{"name":"web","image":"x"}]}});
+        store
+            .create(stored_object("/registry/pods/team-a/pod-a", &pod))
+            .await
+            .unwrap();
+        let api = crate::Api::new(store).await.unwrap();
+        let bound = Bound {
+            kind: "Pod".into(),
+            name: "pod-a".into(),
+            uid: "uid-1".into(),
+        };
+        let found = node_bound_pod(&api, "team-a", &bound).await.unwrap();
+        assert_eq!(
+            found.pointer("/metadata/uid").and_then(Value::as_str),
+            Some("uid-1")
+        );
+        let missing = Bound {
+            name: "missing".into(),
+            ..bound
+        };
+        assert_eq!(
+            node_bound_pod(&api, "team-a", &missing)
+                .await
+                .unwrap_err()
+                .code,
+            403
+        );
     }
 }

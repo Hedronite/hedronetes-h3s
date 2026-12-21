@@ -1130,6 +1130,11 @@ mod tests {
             }
         }
         assert!(expression_matches(&json!({"key":""}), &labels).is_err());
+        assert!(!expression_matches(
+            &json!({"key":"missing","operator":"Exists","values":[]}),
+            &labels
+        )
+        .unwrap());
         assert!(selector_matches(&json!({"matchLabels":{"app":"web"}}), &labels).is_ok());
         assert!(selector_matches(&json!({"matchLabels":{"app":"db"}}), &labels).is_err());
         assert!(selector_matches(

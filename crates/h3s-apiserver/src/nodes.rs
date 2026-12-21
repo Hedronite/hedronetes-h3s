@@ -790,4 +790,25 @@ mod tests {
         let unsynced = PodRefIndex::empty();
         assert!(!unsynced.related("a", &target, "team-a", "pull"));
     }
+    /// # Panics
+    /// Panics when replacing a Pod index fails to swap state or clear the source.
+    #[test]
+    fn pod_ref_index_replace_swaps_state_and_clears_source() {
+        let mut state = PodIndexState {
+            synced: true,
+            ..PodIndexState::default()
+        };
+        state.upsert(
+            "/registry/pods/team-a/owned",
+            &json!({"metadata":{"name":"owned","namespace":"team-a","uid":"u"},"spec":{"nodeName":"a","volumes":[{"name":"s","secret":{"secretName":"pull"}}]}}),
+        );
+        let source = PodRefIndex::from_state(state);
+        let destination = PodRefIndex::empty();
+        destination.replace(&source);
+        let secret = target("Secret", Some("team-a"), "pull", None);
+        let pod_target = target("Pod", Some("team-a"), "owned", None);
+        assert!(destination.related("a", &secret, "team-a", "pull"));
+        assert!(destination.related("a", &pod_target, "team-a", "owned"));
+        assert!(!source.related("a", &pod_target, "team-a", "owned"));
+    }
 }

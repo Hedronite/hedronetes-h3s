@@ -701,4 +701,17 @@ mod tests {
         assert_eq!(node, "node-a");
         assert_eq!(query.len(), 3);
     }
+    /// # Panics
+    /// Panics when a request without websocket upgrade headers is accepted.
+    #[tokio::test]
+    async fn websocket_exec_rejects_non_upgrade_request() {
+        let store: std::sync::Arc<dyn h3s_storage::Storage> =
+            std::sync::Arc::new(h3s_storage::SqliteStore::open(":memory:").await.unwrap());
+        let api = crate::Api::new(store).await.unwrap();
+        let request = Request::builder().body(Body::empty()).unwrap();
+        let error = websocket_exec(api, "node".into(), vec![], request)
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, 400);
+    }
 }
