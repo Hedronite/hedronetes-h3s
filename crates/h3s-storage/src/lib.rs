@@ -10,15 +10,18 @@ use async_trait::async_trait;
 use futures_core::Stream;
 
 pub mod backup;
+pub mod watch_hub;
 
 mod geode;
 
 mod postgres;
 mod postgres_tls;
+mod rows;
 mod sqlite;
 pub use geode::GeodeSealer;
 pub use postgres::PostgresStore;
 pub use sqlite::SqliteStore;
+pub use watch_hub::{RingRead, WatchHub};
 
 pub const CRATE_NAME: &str = env!("CARGO_PKG_NAME");
 pub type ResourceVersion = u64;
@@ -29,8 +32,12 @@ pub type WatchStream = Pin<Box<dyn Stream<Item = Result<WatchEvent>> + Send>>;
 /// Payload custody hook for Secrets at rest. h3s does not carry a cipher:
 /// implementations delegate to Geode (`geode seal` / `geode open`).
 pub trait SecretsSealer: Send + Sync + 'static {
+    /// # Errors
+    /// Returns an error when the storage operation or validation fails.
     /// Wrap the plaintext payload; the result never contains it.
     fn seal(&self, plaintext: &[u8]) -> Result<Vec<u8>>;
+    /// # Errors
+    /// Returns an error when the storage operation or validation fails.
     /// Undo [`SecretsSealer::seal`]; errors on foreign envelopes.
     fn open(&self, sealed: &[u8]) -> Result<Vec<u8>>;
 }
@@ -90,6 +97,8 @@ pub enum Error {
 pub struct StoreKey(String);
 
 impl StoreKey {
+    /// # Errors
+    /// Returns an error when the storage operation or validation fails.
     pub fn new(value: impl Into<String>) -> Result<Self> {
         let value = value.into();
         let parts: Vec<_> = value.split('/').collect();
@@ -121,6 +130,8 @@ fn valid_segment(s: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b"-._:".contains(&b))
 }
 
+/// # Errors
+/// Returns an error when the storage operation or validation fails.
 fn validate_prefix(prefix: &str) -> Result<()> {
     let Some(tail) = prefix.strip_prefix("/registry/") else {
         return Err(Error::Invalid(prefix.into()));
@@ -229,6 +240,48 @@ pub(crate) fn maintenance_revision(
 ) -> Option<ResourceVersion> {
     let target = current.checked_sub(window)?;
     (target > floor && target < current).then_some(target)
+}
+
+/// # Errors
+/// Returns an error when the storage operation or validation fails.
+/// Reject a revision below the compaction floor or above the current head.
+pub(crate) fn validate_revision(
+    rev: ResourceVersion,
+    current: ResourceVersion,
+    floor: ResourceVersion,
+) -> Result<()> {
+    if rev < floor {
+        return Err(Error::Compacted {
+            requested: rev,
+            floor,
+        });
+    }
+    if rev > current {
+        return Err(Error::FutureRevision {
+            requested: rev,
+            current,
+        });
+    }
+    Ok(())
+}
+
+/// # Errors
+/// Returns an error when the storage operation or validation fails.
+/// Compare an expected CAS revision with the stored object.
+pub(crate) fn validate_expected(
+    expected: Option<ResourceVersion>,
+    previous: Option<&StoredObject>,
+    key: &StoreKey,
+) -> Result<()> {
+    match (expected, previous) {
+        (None, Some(_)) => Err(Error::AlreadyExists(key.clone())),
+        (Some(_), None) => Err(Error::NotFound(key.clone())),
+        (Some(expected), Some(previous)) if previous.revision != expected => Err(Error::Conflict {
+            expected,
+            actual: previous.revision,
+        }),
+        _ => Ok(()),
+    }
 }
 
 #[async_trait]

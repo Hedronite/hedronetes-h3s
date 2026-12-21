@@ -13,7 +13,7 @@ agent:
 crate:
   class: "library-core"
   edition: "2021"
-  hot_paths: []
+  hot_paths: ["WatchHub::read_from", "SqliteStore::list", "SqliteStore::mutate"]
   msrv: "1.88"
   name: "h3s-storage"
   unsafe_policy: "forbid"
