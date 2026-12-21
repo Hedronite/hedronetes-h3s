@@ -53,7 +53,9 @@ pub(crate) fn decode_current_parts(
     if kind == 2 {
         return Ok(None);
     }
-    let revision = u64::try_from(revision).map_err(|_| Error::SchemaVersion(revision))?;
+    let Ok(revision) = u64::try_from(revision) else {
+        return Err(Error::SchemaVersion(revision));
+    };
     Ok(Some(StoredObject {
         key: key.clone(),
         revision,
@@ -120,10 +122,12 @@ fn decode_previous(
     };
     let key = StoreKey::new(row.key.clone())?;
     let value = decode_pre_image(sealer, &key, previous_value)?;
+    let Ok(revision) = u64::try_from(previous_revision) else {
+        return Err(Error::SchemaVersion(previous_revision));
+    };
     Ok(Some(StoredObject {
         key,
-        revision: u64::try_from(previous_revision)
-            .map_err(|_| Error::SchemaVersion(previous_revision))?,
+        revision,
         value,
     }))
 }

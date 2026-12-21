@@ -141,13 +141,17 @@ fn db(error: tokio_postgres::Error) -> Error {
 /// # Errors
 /// Returns an error when the storage operation or validation fails.
 fn revision_of(value: i64) -> Result<ResourceVersion> {
-    u64::try_from(value).map_err(|_| Error::SchemaVersion(value))
+    let Ok(revision) = u64::try_from(value) else {
+        return Err(Error::SchemaVersion(value));
+    };
+    Ok(revision)
 }
 
 /// # Errors
 /// Returns an error when the storage operation or validation fails.
 fn revision_i64(rev: ResourceVersion) -> Result<i64> {
-    i64::try_from(rev).map_err(|_| Error::Invalid("revision exceeds backend range".into()))
+    i64::try_from(rev)
+        .map_err(|error| Error::Invalid(format!("revision exceeds backend range: {error}")))
 }
 
 fn kind_number(kind: EventKind) -> i16 {
@@ -166,7 +170,7 @@ fn now_ms() -> Result<i64> {
         .duration_since(UNIX_EPOCH)
         .map_err(|e| Error::Worker(e.to_string()))?;
     i64::try_from(elapsed.as_millis())
-        .map_err(|_| Error::Invalid("clock exceeds backend range".into()))
+        .map_err(|error| Error::Invalid(format!("clock exceeds backend range: {error}")))
 }
 
 /// # Errors
@@ -866,7 +870,7 @@ fn change_next_cursor(
 /// Returns an error when the storage operation or validation fails.
 fn page_limit(select: &ListSelect) -> Result<i64> {
     i64::try_from(select.limit + 1)
-        .map_err(|_| Error::Invalid("LIST limit exceeds backend range".into()))
+        .map_err(|error| Error::Invalid(format!("LIST limit exceeds backend range: {error}")))
 }
 
 /// # Errors
@@ -1197,8 +1201,8 @@ async fn lease_grant_with<C: PgRead + ?Sized>(client: &C, ttl: Duration) -> Resu
 /// # Errors
 /// Returns an error when the storage operation or validation fails.
 fn lease_ttl_ms(ttl: Duration) -> Result<i64> {
-    let ttl_ms =
-        i64::try_from(ttl.as_millis()).map_err(|_| Error::Invalid("lease TTL too large".into()))?;
+    let ttl_ms = i64::try_from(ttl.as_millis())
+        .map_err(|error| Error::Invalid(format!("lease TTL too large: {error}")))?;
     if ttl_ms <= 0 {
         return Err(Error::Invalid("lease TTL must be at least 1ms".into()));
     }
@@ -1845,6 +1849,8 @@ mod unit_tests {
         assert!(validate_list_select(&select).is_err());
         select.start_after = Some(StoreKey::new("/registry/configmaps/x").unwrap());
         assert!(validate_list_select(&select).is_ok());
+        select.limit = usize::try_from(i64::MAX).unwrap();
+        assert!(page_limit(&select).is_err());
     }
 
     #[tokio::test]
@@ -1859,6 +1865,8 @@ mod unit_tests {
         assert!(expiry >= before + 1_000);
         assert!(expiry <= after + 1_000);
         assert!(lease_expiry(i64::MAX).is_err());
+        let too_large = u64::try_from(i64::MAX).unwrap() + 1;
+        assert!(lease_ttl_ms(Duration::from_millis(too_large)).is_err());
         let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
         let _sent = shutdown_tx.send(true);
         assert!(tokio::time::timeout(

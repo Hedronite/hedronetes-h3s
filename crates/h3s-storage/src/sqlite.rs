@@ -144,7 +144,7 @@ async fn run_single<T: Send + 'static>(
     tokio::task::spawn_blocking(move || {
         let mut guard = writer
             .lock()
-            .map_err(|_| Error::Worker("sqlite writer lock poisoned".into()))?;
+            .map_err(|error| Error::Worker(format!("sqlite writer lock poisoned: {error}")))?;
         f(&mut guard)
     })
     .await
@@ -160,12 +160,12 @@ async fn run_pool<T: Send + 'static>(
     let _permit = Arc::clone(&pool.permits)
         .acquire_owned()
         .await
-        .map_err(|_| Error::Worker("sqlite reader pool closed".into()))?;
+        .map_err(|error| Error::Worker(format!("sqlite reader pool closed: {error}")))?;
     let connection = {
         let mut idle = pool
             .idle
             .lock()
-            .map_err(|_| Error::Worker("sqlite reader pool poisoned".into()))?;
+            .map_err(|error| Error::Worker(format!("sqlite reader pool poisoned: {error}")))?;
         idle.pop()
             .ok_or_else(|| Error::Worker("sqlite reader pool has no connection".into()))?
     };
@@ -179,7 +179,7 @@ async fn run_pool<T: Send + 'static>(
     let (connection, result) = joined;
     pool.idle
         .lock()
-        .map_err(|_| Error::Worker("sqlite reader pool poisoned".into()))?
+        .map_err(|error| Error::Worker(format!("sqlite reader pool poisoned: {error}")))?
         .push(connection);
     result
 }
@@ -189,7 +189,7 @@ async fn run_pool<T: Send + 'static>(
 fn lock_writer(writer: &Arc<Mutex<Connection>>) -> Result<std::sync::MutexGuard<'_, Connection>> {
     writer
         .lock()
-        .map_err(|_| Error::Worker("sqlite writer lock poisoned".into()))
+        .map_err(|error| Error::Worker(format!("sqlite writer lock poisoned: {error}")))
 }
 
 impl SqliteStore {
@@ -636,7 +636,10 @@ fn bump_revision(tx: &Transaction<'_>) -> Result<ResourceVersion> {
         [],
         |row| row.get(0),
     )?;
-    u64::try_from(raw).map_err(|_| Error::SchemaVersion(raw))
+    let Ok(revision) = u64::try_from(raw) else {
+        return Err(Error::SchemaVersion(raw));
+    };
+    Ok(revision)
 }
 
 /// # Errors
@@ -867,7 +870,7 @@ fn query_list_rows(
 /// Returns an error when the storage operation or validation fails.
 fn page_limit(select: &ListSelect) -> Result<i64> {
     i64::try_from(select.limit + 1)
-        .map_err(|_| Error::Invalid("LIST limit exceeds backend range".into()))
+        .map_err(|error| Error::Invalid(format!("LIST limit exceeds backend range: {error}")))
 }
 
 /// # Errors
@@ -998,13 +1001,20 @@ fn read_get(
 /// Returns an error when the storage operation or validation fails.
 fn read_revision(row: &rusqlite::Row<'_>, index: usize) -> rusqlite::Result<ResourceVersion> {
     let value: i64 = row.get(index)?;
-    u64::try_from(value).map_err(|_| rusqlite::Error::IntegralValueOutOfRange(index, value))
+    u64::try_from(value).map_err(|error| {
+        rusqlite::Error::FromSqlConversionFailure(
+            index,
+            rusqlite::types::Type::Integer,
+            Box::new(error),
+        )
+    })
 }
 
 /// # Errors
 /// Returns an error when the storage operation or validation fails.
 fn revision_i64(rev: ResourceVersion) -> Result<i64> {
-    i64::try_from(rev).map_err(|_| Error::Invalid("revision exceeds backend range".into()))
+    i64::try_from(rev)
+        .map_err(|error| Error::Invalid(format!("revision exceeds backend range: {error}")))
 }
 
 /// # Errors
@@ -1039,8 +1049,8 @@ fn now_ms() -> Result<i64> {
 /// # Errors
 /// Returns an error when the storage operation or validation fails.
 fn lease_ttl_ms(ttl: Duration) -> Result<i64> {
-    let ttl_ms =
-        i64::try_from(ttl.as_millis()).map_err(|_| Error::Invalid("lease TTL too large".into()))?;
+    let ttl_ms = i64::try_from(ttl.as_millis())
+        .map_err(|error| Error::Invalid(format!("lease TTL too large: {error}")))?;
     if ttl_ms <= 0 {
         return Err(Error::Invalid("lease TTL must be at least 1ms".into()));
     }
@@ -1501,6 +1511,10 @@ mod tests {
         assert!(validate_list(&select).is_err());
         select.start_after = Some(StoreKey::new("/registry/pods/default/x").unwrap());
         assert!(validate_list(&select).is_ok());
+        select.limit = usize::try_from(i64::MAX).unwrap();
+        assert!(page_limit(&select).is_err());
+        let too_large = u64::try_from(i64::MAX).unwrap() + 1;
+        assert!(lease_ttl_ms(Duration::from_millis(too_large)).is_err());
         let sealer = Arc::new(Unsealed) as Arc<dyn SecretsSealer>;
         let row = |revision: u64| RawChange {
             key: format!("/registry/pods/default/{revision}"),
@@ -1551,5 +1565,31 @@ mod tests {
         };
         assert!(raw.starts_with(GEO_ENVELOPE));
         assert_eq!(store.get(&key).await.unwrap().unwrap().value, b"plain");
+    }
+
+    /// # Panics
+    /// Panics when negative stored revisions are not reported as schema errors.
+    #[test]
+    fn negative_revisions_are_schema_errors() {
+        let mut connection = Connection::open_in_memory().unwrap();
+        let read_error = connection
+            .query_row("SELECT -1", [], |row| read_revision(row, 0))
+            .unwrap_err();
+        assert!(matches!(
+            read_error,
+            rusqlite::Error::FromSqlConversionFailure(0, rusqlite::types::Type::Integer, _)
+        ));
+        connection
+            .execute_batch(
+                "CREATE TABLE registry_meta (singleton INTEGER PRIMARY KEY CHECK(singleton=1), revision INTEGER NOT NULL, compacted INTEGER NOT NULL);
+                 INSERT INTO registry_meta VALUES(1,-2,0);",
+            )
+            .unwrap();
+        let tx = connection.transaction().unwrap();
+        let bump_error = bump_revision(&tx).unwrap_err();
+        assert!(
+            matches!(bump_error, Error::SchemaVersion(-1)),
+            "{bump_error}"
+        );
     }
 }
