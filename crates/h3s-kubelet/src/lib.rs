@@ -758,9 +758,17 @@ impl Agent {
     }
 }
 fn now() -> String {
-    time::OffsetDateTime::now_utc()
-        .format(&time::format_description::well_known::Rfc3339)
-        .expect("UTC time")
+    let now = time::OffsetDateTime::now_utc();
+    format!(
+        "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}.{:06}Z",
+        now.year(),
+        u8::from(now.month()),
+        now.day(),
+        now.hour(),
+        now.minute(),
+        now.second(),
+        now.microsecond()
+    )
 }
 
 #[cfg(test)]
@@ -1146,5 +1154,27 @@ mod tests {
         task.abort();
         let state = server.state.lock().expect("state");
         assert_eq!(state.h3s_hits, 0, "no h3s route dialed");
+    }
+    /// # Panics
+    /// Panics when timestamps are not RFC3339 UTC with microsecond precision.
+    #[test]
+    fn now_formats_rfc3339_microseconds_for_kubernetes_lease_microtime() {
+        let stamp = now();
+        assert_eq!(stamp.len(), 27, "UTC microsecond timestamp: {stamp}");
+        assert!(stamp.ends_with('Z'), "UTC suffix: {stamp}");
+        assert_eq!(
+            stamp.as_bytes().get(19),
+            Some(&b'.'),
+            "fractional point: {stamp}"
+        );
+        let mut samples = std::collections::BTreeSet::new();
+        for _ in 0..5 {
+            samples.insert(now());
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(
+            samples.len() > 1,
+            "clock advances across samples: {samples:?}"
+        );
     }
 }

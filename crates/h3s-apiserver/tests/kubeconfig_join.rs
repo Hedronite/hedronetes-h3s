@@ -366,6 +366,13 @@ fn assert_token_request(request: Option<&Value>, audience: Option<&str>) {
         Some("pod-a"),
         "bound Pod name"
     );
+    assert_eq!(
+        request
+            .pointer("/spec/boundObjectRef/apiVersion")
+            .and_then(Value::as_str),
+        Some("v1"),
+        "bound Pod apiVersion"
+    );
     match audience {
         None => assert!(
             request.pointer("/spec/audiences").is_none(),
