@@ -2726,7 +2726,7 @@ mod unit_tests {
     async fn wait_hub_revision(hub: &WatchHub, expected: ResourceVersion) {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
         loop {
-            if hub.current_revision().await >= expected {
+            if hub.current_revision().await == expected {
                 return;
             }
             assert!(
