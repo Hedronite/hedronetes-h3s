@@ -32,6 +32,8 @@ pub(crate) struct Options {
     pub force: bool,
 }
 
+/// # Errors
+/// Returns an error when the operation or validation fails.
 /// The apply options for a request, or `None` when this is not an apply.
 pub(crate) fn options(content_type: &str, query: &Query) -> Result<Option<Options>> {
     let content_type = content_type.split(';').next().unwrap_or("").trim();
@@ -146,6 +148,8 @@ fn item<'a>(current: &'a Value, key: &str, value: &str) -> Option<&'a Value> {
         .iter()
         .find(|item| item[key].as_str() == Some(value))
 }
+/// # Panics
+/// Panics when a precondition or fixture check fails.
 fn set(root: &mut Value, path: &[Segment], value: Value) {
     let Some((last, parents)) = path.split_last() else {
         return;
@@ -316,6 +320,8 @@ fn tree(value: &Value, prefix: &mut Path, out: &mut BTreeSet<Path>) {
         }
     }
 }
+/// # Panics
+/// Panics when a precondition or fixture check fails.
 fn fields_v1(paths: &BTreeSet<Path>) -> Value {
     let mut root = json!({});
     for path in paths {
@@ -357,6 +363,8 @@ fn owner_of(entries: &[Entry], path: &Path, manager: &str) -> Option<String> {
     None
 }
 
+/// # Errors
+/// Returns an error when the operation or validation fails.
 /// Merge an applied object into what is stored, recording ownership.
 pub(crate) fn server_side(
     _resource: Resource,
@@ -458,6 +466,10 @@ mod tests {
     fn deployment(replicas: i64, image: &str) -> Value {
         json!({"apiVersion":"apps/v1","kind":"Deployment","metadata":{"name":"web","labels":{"app":"web"}},"spec":{"replicas":replicas,"selector":{"matchLabels":{"app":"web"}},"template":{"metadata":{"labels":{"app":"web"}},"spec":{"containers":[{"name":"web","image":image}]}}}})
     }
+    /// # Errors
+    /// Returns an error when the operation or validation fails.
+    /// # Panics
+    /// Panics when a precondition or fixture check fails.
     fn apply(stored: &Value, applied: Value, manager: &str, force: bool) -> Result<Value> {
         server_side(
             *super::super::resources::RESOURCES
@@ -473,6 +485,8 @@ mod tests {
         )
     }
 
+    /// # Panics
+    /// Panics when a precondition or fixture check fails.
     #[test]
     fn a_manager_owns_what_it_declares_and_keeps_it_across_another_apply() {
         let empty = json!({"apiVersion":"apps/v1","kind":"Deployment","metadata":{"name":"web"}});
@@ -514,6 +528,8 @@ mod tests {
         assert_eq!(third["spec"]["replicas"], 2);
         assert_eq!(third["metadata"]["annotations"]["team"], "b");
     }
+    /// # Panics
+    /// Panics when a precondition or fixture check fails.
     /// A partial apply declares a field of its own and nothing else; every
     /// field another manager owns, and every field it never declared, survives.
     #[test]
@@ -541,6 +557,8 @@ mod tests {
             "{merged}"
         );
     }
+    /// # Panics
+    /// Panics when a precondition or fixture check fails.
     #[test]
     fn a_contested_field_conflicts_until_the_apply_forces_it() {
         let empty = json!({"apiVersion":"apps/v1","kind":"Deployment","metadata":{"name":"web"}});

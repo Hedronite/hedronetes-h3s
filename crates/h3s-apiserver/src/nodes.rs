@@ -1,10 +1,11 @@
 //! API-owned relationship reads and node admission for M1. No node, controller,
 //! or authorizer opens the registry directly. Decisions use persisted Pod state.
-use crate::{key, object, resources::Target, Api, Failure, Result};
+use crate::{resources::Target, Api, Failure, Result};
 use h3s_auth::{node_annotation_allowed, node_label_allowed, User};
-use h3s_storage::ListSelect;
+use h3s_storage::{EventKind, ListSelect, ResourceVersion, Storage, StoreKey, WatchEvent};
 use serde_json::Value;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::{Arc, RwLock};
 
 fn deny(message: &str) -> Failure {
     Failure::new(403, "Forbidden", message)
@@ -22,46 +23,261 @@ fn assigned(pod: &Value, node: &str) -> bool {
     pod["spec"]["nodeName"].as_str() == Some(node)
 }
 
+fn push_ref(out: &mut BTreeSet<(String, String)>, kind: &str, value: &Value) {
+    if let Some(name) = value.as_str().filter(|name| !name.is_empty()) {
+        out.insert((kind.to_owned(), name.to_owned()));
+    }
+}
+
+fn volume_references(volume: &Value, out: &mut BTreeSet<(String, String)>) {
+    push_ref(out, "secrets", &volume["secret"]["secretName"]);
+    push_ref(out, "configmaps", &volume["configMap"]["name"]);
+    for source in items(&volume["projected"]["sources"]) {
+        push_ref(out, "secrets", &source["secret"]["name"]);
+        push_ref(out, "configmaps", &source["configMap"]["name"]);
+    }
+    push_ref(
+        out,
+        "secrets",
+        &volume["csi"]["nodePublishSecretRef"]["name"],
+    );
+}
+
+fn container_references(container: &Value, out: &mut BTreeSet<(String, String)>) {
+    for env in items(&container["env"]) {
+        push_ref(out, "secrets", &env["valueFrom"]["secretKeyRef"]["name"]);
+        push_ref(
+            out,
+            "configmaps",
+            &env["valueFrom"]["configMapKeyRef"]["name"],
+        );
+    }
+    for env in items(&container["envFrom"]) {
+        push_ref(out, "secrets", &env["secretRef"]["name"]);
+        push_ref(out, "configmaps", &env["configMapRef"]["name"]);
+    }
+}
+
 /// Resolve only typed references. Merely mentioning a name in arbitrary JSON
 /// (annotations, commands, volume names, or literal env values) grants nothing.
-fn references(pod: &Value, resource: &str, name: &str) -> bool {
+pub(crate) fn pod_references(pod: &Value) -> BTreeSet<(String, String)> {
+    let mut out = BTreeSet::new();
     let spec = &pod["spec"];
-    let secret = resource == "secrets";
-    if secret && items(&spec["imagePullSecrets"]).any(|v| v["name"] == name) {
-        return true;
+    for pull in items(&spec["imagePullSecrets"]) {
+        push_ref(&mut out, "secrets", &pull["name"]);
     }
     for volume in items(&spec["volumes"]) {
-        let source = if secret { "secret" } else { "configMap" };
-        let field = if secret { "secretName" } else { "name" };
-        if volume[source][field] == name {
-            return true;
-        }
-        if items(&volume["projected"]["sources"]).any(|v| v[source]["name"] == name) {
-            return true;
-        }
-        // CSI node-publish secrets are typed, namespaced Pod references.
-        if secret && volume["csi"]["nodePublishSecretRef"]["name"] == name {
-            return true;
-        }
+        volume_references(volume, &mut out);
     }
     for field in ["containers", "initContainers", "ephemeralContainers"] {
         for container in items(&spec[field]) {
-            let key_ref = if secret {
-                "secretKeyRef"
+            container_references(container, &mut out);
+        }
+    }
+    out
+}
+
+fn pod_key_parts(key: &str) -> Option<(&str, &str)> {
+    let parts: Vec<&str> = key.split('/').collect();
+    match parts.as_slice() {
+        ["", "registry", "pods", namespace, name] => Some((*namespace, *name)),
+        _ => None,
+    }
+}
+
+#[derive(Default)]
+struct PodEntry {
+    uid: String,
+    node: Option<String>,
+    refs: BTreeSet<(String, String)>,
+}
+
+#[derive(Default)]
+struct PodIndexState {
+    synced: bool,
+    pods: BTreeMap<(String, String), PodEntry>,
+    references: BTreeMap<(String, String, String), BTreeSet<(String, String)>>,
+}
+
+impl PodIndexState {
+    fn remove(&mut self, namespace: &str, name: &str) {
+        let Some(entry) = self.pods.remove(&(namespace.to_owned(), name.to_owned())) else {
+            return;
+        };
+        let Some(node) = entry.node else {
+            return;
+        };
+        for (kind, resource) in entry.refs {
+            let key = (namespace.to_owned(), kind, resource);
+            let remove_key = if let Some(owners) = self.references.get_mut(&key) {
+                owners.remove(&(node.clone(), entry.uid.clone()));
+                owners.is_empty()
             } else {
-                "configMapKeyRef"
+                false
             };
-            let source = if secret { "secretRef" } else { "configMapRef" };
-            if items(&container["env"]).any(|v| v["valueFrom"][key_ref]["name"] == name)
-                || items(&container["envFrom"]).any(|v| v[source]["name"] == name)
-            {
-                return true;
+            if remove_key {
+                self.references.remove(&key);
             }
         }
     }
-    false
+
+    fn upsert(&mut self, key: &str, value: &Value) {
+        let Some((namespace, name)) = pod_key_parts(key) else {
+            return;
+        };
+        self.remove(namespace, name);
+        let uid = value["metadata"]["uid"].as_str().unwrap_or("").to_owned();
+        let node = value["spec"]["nodeName"]
+            .as_str()
+            .filter(|node| !node.is_empty())
+            .map(str::to_owned);
+        let refs = pod_references(value);
+        if let Some(node) = &node {
+            for (kind, resource) in &refs {
+                self.references
+                    .entry((namespace.to_owned(), kind.clone(), resource.clone()))
+                    .or_default()
+                    .insert((node.clone(), uid.clone()));
+            }
+        }
+        self.pods.insert(
+            (namespace.to_owned(), name.to_owned()),
+            PodEntry { uid, node, refs },
+        );
+    }
 }
 
+/// Incremental in-memory Pod-reference index. It is built once at startup and
+/// then updated synchronously on local Pod writes and by the registry watch.
+pub(crate) struct PodRefIndex {
+    state: RwLock<PodIndexState>,
+}
+
+impl PodRefIndex {
+    pub(crate) fn empty() -> Self {
+        Self {
+            state: RwLock::new(PodIndexState::default()),
+        }
+    }
+
+    fn from_state(state: PodIndexState) -> Self {
+        Self {
+            state: RwLock::new(state),
+        }
+    }
+
+    pub(crate) fn invalidate(&self) {
+        if let Ok(mut state) = self.state.write() {
+            *state = PodIndexState::default();
+        }
+    }
+
+    pub(crate) fn apply_local(&self, key: &StoreKey, value: Option<&Value>) -> bool {
+        let Ok(mut state) = self.state.write() else {
+            return false;
+        };
+        if let Some((namespace, name)) = pod_key_parts(key.as_str()) {
+            match value {
+                Some(value) => state.upsert(key.as_str(), value),
+                None => state.remove(namespace, name),
+            }
+        }
+        true
+    }
+
+    pub(crate) fn apply_event(&self, event: &WatchEvent) -> bool {
+        let key = event
+            .object
+            .as_ref()
+            .map(|object| object.key.as_str())
+            .or_else(|| event.previous.as_ref().map(|object| object.key.as_str()));
+        let Some(key) = key else {
+            return false;
+        };
+        let Ok(mut state) = self.state.write() else {
+            return false;
+        };
+        if event.kind == EventKind::Deleted {
+            if let Some((namespace, name)) = pod_key_parts(key) {
+                state.remove(namespace, name);
+            }
+            return true;
+        }
+        let Some(object) = event.object.as_ref() else {
+            return false;
+        };
+        let Ok(value) = serde_json::from_slice::<Value>(&object.value) else {
+            return false;
+        };
+        state.upsert(key, &value);
+        true
+    }
+
+    pub(crate) fn replace(&self, replacement: &PodRefIndex) {
+        let Ok(mut state) = self.state.write() else {
+            return;
+        };
+        let Ok(mut other) = replacement.state.write() else {
+            return;
+        };
+        *state = std::mem::take(&mut *other);
+    }
+
+    pub(crate) fn related(&self, node: &str, target: &Target, namespace: &str, name: &str) -> bool {
+        let Ok(state) = self.state.read() else {
+            return false;
+        };
+        if !state.synced {
+            return false;
+        }
+        if target.resource.plural == "pods" {
+            return state
+                .pods
+                .get(&(namespace.to_owned(), name.to_owned()))
+                .and_then(|entry| entry.node.as_deref())
+                .is_some_and(|assigned| assigned == node);
+        }
+        state
+            .references
+            .get(&(
+                namespace.to_owned(),
+                target.resource.plural.to_owned(),
+                name.to_owned(),
+            ))
+            .is_some_and(|owners| owners.iter().any(|(owner, _)| owner == node))
+    }
+}
+
+/// # Errors
+/// Returns an error when the operation or validation fails.
+pub(crate) async fn load_pods_at(
+    store: &Arc<dyn Storage>,
+    at: Option<ResourceVersion>,
+) -> Result<PodRefIndex> {
+    let mut state = PodIndexState::default();
+    let mut snapshot = at;
+    let mut select = ListSelect::new("/registry/pods/");
+    select.at_revision = snapshot;
+    loop {
+        let page = store.list(select.clone()).await?;
+        snapshot.get_or_insert(page.revision);
+        for stored in page.items {
+            let value = serde_json::from_slice::<Value>(&stored.value)
+                .map_err(|_| Failure::new(500, "InternalError", "invalid stored Pod"))?;
+            state.upsert(stored.key.as_str(), &value);
+        }
+        let Some(next) = page.next_after else {
+            break;
+        };
+        select.at_revision = Some(page.revision);
+        select.start_after = Some(next);
+    }
+    state.synced = true;
+    Ok(PodRefIndex::from_state(state))
+}
+
+/// # Errors
+/// Returns an error when the operation or validation fails.
 pub async fn related(api: &Api, node: &str, target: &Target, name: Option<&str>) -> Result<bool> {
     let (Some(namespace), Some(name)) = (target.namespace.as_deref(), name) else {
         return Ok(false);
@@ -69,33 +285,12 @@ pub async fn related(api: &Api, node: &str, target: &Target, name: Option<&str>)
     if !target.resource.group.is_empty() {
         return Ok(false);
     }
-    if target.resource.plural == "pods" {
-        return api
-            .store
-            .get(&key(format!("/registry/pods/{namespace}/{name}"))?)
-            .await?
-            .map(|v| object(v).map(|pod| assigned(&pod, node)))
-            .transpose()
-            .map(|v| v.unwrap_or(false));
-    }
-    if !matches!(target.resource.plural, "secrets" | "configmaps") {
+    if target.resource.plural != "pods"
+        && !matches!(target.resource.plural, "secrets" | "configmaps")
+    {
         return Ok(false);
     }
-    let mut select = ListSelect::new(format!("/registry/pods/{namespace}/"));
-    loop {
-        let page = api.store.list(select.clone()).await?;
-        select.at_revision = Some(page.revision);
-        for stored in page.items {
-            let pod = object(stored)?;
-            if assigned(&pod, node) && references(&pod, target.resource.plural, name) {
-                return Ok(true);
-            }
-        }
-        let Some(cursor) = page.next_after else {
-            return Ok(false);
-        };
-        select.start_after = Some(cursor);
-    }
+    Ok(api.caches.pod_refs.related(node, target, namespace, name))
 }
 
 /// Relationship-based Secret/ConfigMap streams recheck before each emission.
@@ -114,6 +309,8 @@ impl ReadGuard {
             name: name.into(),
         }
     }
+    /// # Errors
+    /// Returns an error when the operation or validation fails.
     pub async fn check(&self, api: &Api) -> Result<()> {
         if related(api, &self.node, &self.target, Some(&self.name)).await? {
             Ok(())
@@ -123,6 +320,8 @@ impl ReadGuard {
     }
 }
 
+/// # Errors
+/// Returns an error when the operation or validation fails.
 /// Always run for node identities, including when RBAC granted the write.
 /// Call under the single-server admission lock, after applying status strategy.
 pub fn admit(
@@ -136,68 +335,109 @@ pub fn admit(
         return Ok(());
     };
     match (target.resource.group, target.resource.kind) {
-        ("", "Node") => {
-            if value["metadata"]["name"] != node || verb == "delete" {
-                return Err(deny(
-                    "a node may modify only its own Node and may not delete it",
-                ));
-            }
-            let empty = Value::Null;
-            let old = old.unwrap_or(&empty);
-            if !node_spec_fields_allowed(value, old) {
-                return Err(deny(
-                    "Node taints, scheduling fields, network allocation and configSource are administrator-managed",
-                ));
-            }
-            if !node_metadata_fields_allowed(value, old) {
-                return Err(deny(
-                    "nodes may not alter Node ownership or deletion metadata",
-                ));
-            }
-            if !node_labels_allowed(value, old) {
-                return Err(deny(
-                    "nodes may not modify administrative Kubernetes labels",
-                ));
-            }
-            if !node_annotations_allowed(value, old) {
-                return Err(deny(
-                    "nodes may not modify administrative Kubernetes annotations",
-                ));
-            }
-        }
-        ("node.k8s.io", "RuntimeClass") => {
-            return Err(deny("nodes may not modify RuntimeClasses"));
-        }
-        ("", "Pod") => {
-            let Some(old) = old else {
-                return Err(deny("node mirror Pod creation is not implemented"));
-            };
-            if !assigned(old, node) {
-                return Err(deny("node may modify only Pods assigned to itself"));
-            }
-            if verb == "delete" {
-                return Ok(());
-            }
-            if target.subresource != Some("status") {
-                return Err(deny("node Pod updates must use the status subresource"));
-            }
-            if value["status"]["resourceClaimStatuses"] != old["status"]["resourceClaimStatuses"] {
-                return Err(deny("node may not alter Pod resource claim allocation"));
-            }
-        }
-        ("coordination.k8s.io", "Lease") => {
-            let lease_name = value.pointer("/metadata/name").and_then(Value::as_str);
-            if target.namespace.as_deref() != Some("kube-node-lease") || lease_name != Some(node) {
-                return Err(deny(
-                    "node may modify only its named lease in kube-node-lease",
-                ));
-            }
-        }
-        _ => {
-            return Err(deny(
-                "nodes may modify only their own Node, assigned Pods, and named lease",
-            ))
-        }
+        ("", "Node") => admit_node(node, verb, value, old),
+        ("node.k8s.io", "RuntimeClass") => Err(deny("nodes may not modify RuntimeClasses")),
+        ("", "Pod") => admit_pod(node, target, verb, value, old),
+        ("coordination.k8s.io", "Lease") => admit_lease(node, target, value),
+        _ => Err(deny(
+            "nodes may modify only their own Node, assigned Pods, and named lease",
+        )),
+    }
+}
+
+/// # Errors
+/// Returns an error when the operation or validation fails.
+fn node_identity_allowed(node: &str, verb: &str, value: &Value) -> Result<()> {
+    if value["metadata"]["name"] != node {
+        return Err(deny(
+            "a node may modify only its own Node and may not delete it",
+        ));
+    }
+    if verb == "delete" {
+        return Err(deny(
+            "a node may modify only its own Node and may not delete it",
+        ));
+    }
+    Ok(())
+}
+
+/// # Errors
+/// Returns an error when the operation or validation fails.
+fn node_owned_fields_allowed(value: &Value, old: &Value) -> Result<()> {
+    if !node_spec_fields_allowed(value, old) {
+        return Err(deny(
+            "Node taints, scheduling fields, network allocation and configSource are administrator-managed",
+        ));
+    }
+    if !node_metadata_fields_allowed(value, old) {
+        return Err(deny(
+            "nodes may not alter Node ownership or deletion metadata",
+        ));
+    }
+    Ok(())
+}
+
+/// # Errors
+/// Returns an error when the operation or validation fails.
+fn node_admin_fields_allowed(value: &Value, old: &Value) -> Result<()> {
+    if !node_labels_allowed(value, old) {
+        return Err(deny(
+            "nodes may not modify administrative Kubernetes labels",
+        ));
+    }
+    if !node_annotations_allowed(value, old) {
+        return Err(deny(
+            "nodes may not modify administrative Kubernetes annotations",
+        ));
+    }
+    Ok(())
+}
+
+/// # Errors
+/// Returns an error when the operation or validation fails.
+fn admit_node(node: &str, verb: &str, value: &Value, old: Option<&Value>) -> Result<()> {
+    node_identity_allowed(node, verb, value)?;
+    let empty = Value::Null;
+    let old = old.unwrap_or(&empty);
+    node_owned_fields_allowed(value, old)?;
+    node_admin_fields_allowed(value, old)
+}
+
+/// # Errors
+/// Returns an error when the operation or validation fails.
+fn admit_pod(
+    node: &str,
+    target: &Target,
+    verb: &str,
+    value: &Value,
+    old: Option<&Value>,
+) -> Result<()> {
+    let Some(old) = old else {
+        return Err(deny("node mirror Pod creation is not implemented"));
+    };
+    if !assigned(old, node) {
+        return Err(deny("node may modify only Pods assigned to itself"));
+    }
+    if verb == "delete" {
+        return Ok(());
+    }
+    if target.subresource != Some("status") {
+        return Err(deny("node Pod updates must use the status subresource"));
+    }
+    if value["status"]["resourceClaimStatuses"] != old["status"]["resourceClaimStatuses"] {
+        return Err(deny("node may not alter Pod resource claim allocation"));
+    }
+    Ok(())
+}
+
+/// # Errors
+/// Returns an error when the operation or validation fails.
+fn admit_lease(node: &str, target: &Target, value: &Value) -> Result<()> {
+    let lease_name = value.pointer("/metadata/name").and_then(Value::as_str);
+    if target.namespace.as_deref() != Some("kube-node-lease") || lease_name != Some(node) {
+        return Err(deny(
+            "node may modify only its named lease in kube-node-lease",
+        ));
     }
     Ok(())
 }
@@ -281,6 +521,8 @@ mod tests {
             groups: vec!["system:nodes".into(), "system:authenticated".into()],
         }
     }
+    /// # Panics
+    /// Panics when a precondition or fixture check fails.
     fn target(
         kind: &str,
         namespace: Option<&str>,
@@ -318,6 +560,8 @@ mod tests {
         }
     }
 
+    /// # Panics
+    /// Panics when a precondition or fixture check fails.
     /// KP-44: the node authorizer and node admission decide the same request.
     /// Where the authorizer grants a Pod delete, admission still holds the
     /// persisted assignment; where the authorizer widens a Node update to any
@@ -521,5 +765,29 @@ mod tests {
                 "{verb}"
             );
         }
+    }
+    /// # Panics
+    /// Panics when the incremental Pod-reference index retains stale ownership.
+    #[test]
+    fn pod_reference_index_tracks_delete_and_reassignment() {
+        let index = PodRefIndex::from_state(PodIndexState {
+            synced: true,
+            ..PodIndexState::default()
+        });
+        let key = StoreKey::new("/registry/pods/team-a/owned").unwrap();
+        let target = target("Secret", Some("team-a"), "pull", None);
+        let mut pod = pod("owned", "a");
+        pod["metadata"]["namespace"] = json!("team-a");
+        pod["spec"]["volumes"] = json!([{"name":"pull","secret":{"secretName":"pull"}}]);
+        assert!(index.apply_local(&key, Some(&pod)));
+        assert!(index.related("a", &target, "team-a", "pull"));
+        pod["spec"]["nodeName"] = json!("b");
+        assert!(index.apply_local(&key, Some(&pod)));
+        assert!(!index.related("a", &target, "team-a", "pull"));
+        assert!(index.related("b", &target, "team-a", "pull"));
+        assert!(index.apply_local(&key, None));
+        assert!(!index.related("b", &target, "team-a", "pull"));
+        let unsynced = PodRefIndex::empty();
+        assert!(!unsynced.related("a", &target, "team-a", "pull"));
     }
 }

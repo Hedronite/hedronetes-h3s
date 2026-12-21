@@ -6,45 +6,219 @@
 //! requests that RBAC alone does not allow.
 use crate::{key, nodes, object, resources::Target, selectors::Selection, Api, Failure, Result};
 use h3s_auth::{Rbac, Request as AuthRequest, ResourceRequest, User};
-use h3s_storage::ListSelect;
+use h3s_storage::{EventKind, ListSelect, ResourceVersion, Storage, StoreKey, WatchEvent};
+use k8s_openapi::api::rbac::v1::{ClusterRole, ClusterRoleBinding, Role, RoleBinding};
 use serde_json::Value;
+use std::sync::{Arc, RwLock};
 
-impl Api {
-    pub(crate) async fn rbac(&self) -> Result<Rbac> {
-        let mut r = Rbac::default();
-        let mut snapshot = None;
-        for kind in [
-            "roles",
-            "rolebindings",
-            "clusterroles",
-            "clusterrolebindings",
-        ] {
-            let mut sel = ListSelect::new(format!("/registry/{kind}/"));
-            sel.at_revision = snapshot;
-            loop {
-                let page = self.store.list(sel.clone()).await?;
-                snapshot.get_or_insert(page.revision);
-                for obj in page.items {
-                    match kind {
-                        "roles" => r.roles.push(serde_json::from_slice(&obj.value)?),
-                        "rolebindings" => r.role_bindings.push(serde_json::from_slice(&obj.value)?),
-                        "clusterroles" => r.cluster_roles.push(serde_json::from_slice(&obj.value)?),
-                        _ => r
-                            .cluster_role_bindings
-                            .push(serde_json::from_slice(&obj.value)?),
-                    }
-                }
-                let Some(next) = page.next_after else {
-                    break;
-                };
-                sel.at_revision = Some(page.revision);
-                sel.start_after = Some(next);
+/// Cached authorization snapshot. Reads are local Arc clones; invalidation
+/// fails closed until the next full reload.
+pub(crate) struct RbacCache {
+    snapshot: RwLock<Option<Arc<Rbac>>>,
+}
+
+impl RbacCache {
+    pub(crate) fn empty() -> Self {
+        Self {
+            snapshot: RwLock::new(None),
+        }
+    }
+
+    /// # Errors
+    /// Returns an error when the operation or validation fails.
+    pub(crate) fn snapshot(&self) -> Result<Arc<Rbac>> {
+        let guard = self
+            .snapshot
+            .read()
+            .map_err(|_| Failure::new(503, "ServiceUnavailable", "RBAC cache is unavailable"))?;
+        guard.as_ref().cloned().ok_or_else(|| {
+            Failure::new(503, "ServiceUnavailable", "RBAC cache is not synchronized")
+        })
+    }
+
+    pub(crate) fn replace(&self, rbac: Rbac) {
+        if let Ok(mut guard) = self.snapshot.write() {
+            *guard = Some(Arc::new(rbac));
+        }
+    }
+
+    pub(crate) fn invalidate(&self) {
+        if let Ok(mut guard) = self.snapshot.write() {
+            *guard = None;
+        }
+    }
+
+    pub(crate) fn apply_local(&self, key: &StoreKey, value: Option<&Value>) -> bool {
+        self.apply_change(key.as_str(), value)
+    }
+
+    pub(crate) fn apply_event(&self, event: &WatchEvent) -> bool {
+        let key = event
+            .object
+            .as_ref()
+            .map(|object| object.key.as_str())
+            .or_else(|| event.previous.as_ref().map(|object| object.key.as_str()));
+        let Some(key) = key else {
+            return false;
+        };
+        if event.kind == EventKind::Deleted {
+            return self.apply_change(key, None);
+        }
+        let Some(object) = event.object.as_ref() else {
+            return false;
+        };
+        let Ok(value) = serde_json::from_slice::<Value>(&object.value) else {
+            self.invalidate();
+            return false;
+        };
+        self.apply_change(key, Some(&value))
+    }
+
+    fn apply_change(&self, key: &str, value: Option<&Value>) -> bool {
+        let Some((kind, namespace, name)) = rbac_key_parts(key) else {
+            return true;
+        };
+        let Ok(mut guard) = self.snapshot.write() else {
+            return false;
+        };
+        let Some(snapshot) = guard.as_ref().cloned() else {
+            return true;
+        };
+        let mut next = Rbac {
+            roles: snapshot.roles.clone(),
+            cluster_roles: snapshot.cluster_roles.clone(),
+            role_bindings: snapshot.role_bindings.clone(),
+            cluster_role_bindings: snapshot.cluster_role_bindings.clone(),
+        };
+        remove_rbac_item(&mut next, kind, namespace, name);
+        if let Some(value) = value {
+            if !insert_rbac_item(&mut next, kind, value) {
+                *guard = None;
+                return false;
             }
         }
-        Ok(r)
+        *guard = Some(Arc::new(next));
+        true
     }
 }
 
+fn rbac_key_parts(key: &str) -> Option<(&str, Option<&str>, &str)> {
+    let parts: Vec<&str> = key.split('/').collect();
+    match parts.as_slice() {
+        ["", "registry", kind @ ("roles" | "rolebindings"), namespace, name] => {
+            Some((kind, Some(*namespace), *name))
+        }
+        ["", "registry", kind @ ("clusterroles" | "clusterrolebindings"), name] => {
+            Some((kind, None, *name))
+        }
+        _ => None,
+    }
+}
+
+fn remove_rbac_item(rbac: &mut Rbac, kind: &str, namespace: Option<&str>, name: &str) {
+    match kind {
+        "roles" => rbac.roles.retain(|role| {
+            !(role.metadata.namespace.as_deref() == namespace
+                && role.metadata.name.as_deref() == Some(name))
+        }),
+        "rolebindings" => rbac.role_bindings.retain(|binding| {
+            !(binding.metadata.namespace.as_deref() == namespace
+                && binding.metadata.name.as_deref() == Some(name))
+        }),
+        "clusterroles" => rbac
+            .cluster_roles
+            .retain(|role| role.metadata.name.as_deref() != Some(name)),
+        _ => rbac
+            .cluster_role_bindings
+            .retain(|binding| binding.metadata.name.as_deref() != Some(name)),
+    }
+}
+
+fn insert_rbac_item(rbac: &mut Rbac, kind: &str, value: &Value) -> bool {
+    match kind {
+        "roles" => serde_json::from_value::<Role>(value.clone())
+            .map(|role| rbac.roles.push(role))
+            .is_ok(),
+        "rolebindings" => serde_json::from_value::<RoleBinding>(value.clone())
+            .map(|binding| rbac.role_bindings.push(binding))
+            .is_ok(),
+        "clusterroles" => serde_json::from_value::<ClusterRole>(value.clone())
+            .map(|role| rbac.cluster_roles.push(role))
+            .is_ok(),
+        _ => serde_json::from_value::<ClusterRoleBinding>(value.clone())
+            .map(|binding| rbac.cluster_role_bindings.push(binding))
+            .is_ok(),
+    }
+}
+
+/// # Errors
+/// Returns an error when the operation or validation fails.
+async fn fetch_rbac_kind(
+    store: &Arc<dyn Storage>,
+    kind: &str,
+    snapshot: &mut Option<ResourceVersion>,
+) -> Result<Vec<h3s_storage::StoredObject>> {
+    let mut items = Vec::new();
+    let mut select = ListSelect::new(format!("/registry/{kind}/"));
+    select.at_revision = *snapshot;
+    loop {
+        let page = store.list(select.clone()).await?;
+        snapshot.get_or_insert(page.revision);
+        items.extend(page.items);
+        let Some(next) = page.next_after else {
+            return Ok(items);
+        };
+        select.at_revision = Some(page.revision);
+        select.start_after = Some(next);
+    }
+}
+
+/// # Errors
+/// Returns an error when the operation or validation fails.
+fn insert_rbac_bytes(rbac: &mut Rbac, kind: &str, bytes: &[u8]) -> Result<()> {
+    let value = serde_json::from_slice(bytes)?;
+    if insert_rbac_item(rbac, kind, &value) {
+        return Ok(());
+    }
+    Err(Failure::new(
+        500,
+        "InternalError",
+        "invalid stored RBAC object",
+    ))
+}
+
+/// # Errors
+/// Returns an error when the operation or validation fails.
+/// Read the four RBAC resource families at one consistent revision.
+pub(crate) async fn load_rbac_at(
+    store: &Arc<dyn Storage>,
+    at: Option<ResourceVersion>,
+) -> Result<Rbac> {
+    let mut rbac = Rbac::default();
+    let mut snapshot = at;
+    for kind in [
+        "roles",
+        "rolebindings",
+        "clusterroles",
+        "clusterrolebindings",
+    ] {
+        for object in fetch_rbac_kind(store, kind, &mut snapshot).await? {
+            insert_rbac_bytes(&mut rbac, kind, &object.value)?;
+        }
+    }
+    Ok(rbac)
+}
+
+impl Api {
+    /// # Errors
+    /// Returns an error when the operation or validation fails.
+    pub(crate) fn rbac_snapshot(&self) -> Result<Arc<Rbac>> {
+        self.caches.rbac.snapshot()
+    }
+}
+
+/// # Errors
+/// Returns an error when the operation or validation fails.
 /// Non-resource URLs are readable by whoever RBAC grants `get` on the path.
 pub(crate) async fn non_resource(
     api: &Api,
@@ -53,8 +227,7 @@ pub(crate) async fn non_resource(
     denial: &'static str,
 ) -> Result<()> {
     if !api
-        .rbac()
-        .await?
+        .rbac_snapshot()?
         .allows(user, &AuthRequest::NonResource { verb: "get", path })
     {
         return Err(Failure::new(403, "Forbidden", denial));
@@ -70,6 +243,10 @@ pub(crate) struct Grant {
     pub read_guard: Option<nodes::ReadGuard>,
 }
 
+/// # Errors
+/// Returns an error when the operation or validation fails.
+/// # Panics
+/// Panics when a precondition or fixture check fails.
 pub(crate) async fn resource(
     api: &Api,
     user: &User,
@@ -91,8 +268,7 @@ pub(crate) async fn resource(
         }),
     };
     let rbac_allowed = api
-        .rbac()
-        .await?
+        .rbac_snapshot()?
         .allows(user, &AuthRequest::Resource(attrs.clone()));
     let node_allowed = if let Some(node) = user.node_name() {
         let related = nodes::related(api, node, target, attrs.name).await?;
@@ -221,6 +397,8 @@ fn split_resource(resource: &str) -> (&str, Option<&str>) {
         None => (resource, None),
     }
 }
+/// # Errors
+/// Returns an error when the operation or validation fails.
 /// Kubernetes escalation prevention: a principal may create or change an RBAC
 /// object only within what it already holds, unless it may `escalate` that
 /// object kind. A binding asks the same question about the role it references,
@@ -236,35 +414,99 @@ pub(crate) async fn escalation(
     if user.is_superuser() || !matches!(verb, "create" | "update" | "patch") {
         return Ok(());
     }
-    let rbac = api.rbac().await?;
-    let namespace = target.namespace.as_deref().filter(|n| !n.is_empty());
     let plural = target.resource.plural;
-    let within = |verb: &str,
-                  group: &str,
-                  resource: &str,
-                  namespace: Option<&str>,
-                  name: Option<&str>| {
-        let (resource, subresource) = split_resource(resource);
-        rbac.allows(
-            user,
-            &AuthRequest::Resource(request(verb, group, resource, subresource, namespace, name)),
-        )
-    };
+    if !matches!(
+        plural,
+        "roles" | "rolebindings" | "clusterroles" | "clusterrolebindings"
+    ) {
+        return Ok(());
+    }
+    let rbac = api.rbac_snapshot()?;
+    let namespace = target
+        .namespace
+        .as_deref()
+        .filter(|namespace| !namespace.is_empty());
     if matches!(plural, "roles" | "clusterroles") {
-        if within("escalate", RBAC_GROUP, plural, namespace, None) {
-            return Ok(());
+        return ensure_role_within(&rbac, user, namespace, plural, value);
+    }
+    ensure_binding_within(api, &rbac, user, namespace, value).await
+}
+
+struct Action<'a> {
+    verb: &'a str,
+    group: &'a str,
+    resource: &'a str,
+    namespace: Option<&'a str>,
+    name: Option<&'a str>,
+}
+
+fn allowed_action(rbac: &Rbac, user: &User, action: &Action<'_>) -> bool {
+    let (resource, subresource) = split_resource(action.resource);
+    rbac.allows(
+        user,
+        &AuthRequest::Resource(request(
+            action.verb,
+            action.group,
+            resource,
+            subresource,
+            action.namespace,
+            action.name,
+        )),
+    )
+}
+
+fn ensure_granted(
+    rules: &Value,
+    mut allowed: impl FnMut(&str, &str, &str, Option<&str>) -> bool,
+) -> Result<()> {
+    for (verb, group, resource, name) in granted(rules) {
+        if !allowed(&verb, &group, &resource, name.as_deref()) {
+            return Err(escalation_denied(&format!("{verb} on {group}/{resource}")));
         }
-        for (verb, group, resource, name) in granted(&value["rules"]) {
-            if !within(&verb, &group, &resource, namespace, name.as_deref()) {
-                return Err(escalation_denied(&format!("{verb} on {group}/{resource}")));
-            }
-        }
+    }
+    Ok(())
+}
+
+/// # Errors
+/// Returns an error when the operation or validation fails.
+fn ensure_role_within(
+    rbac: &Rbac,
+    user: &User,
+    namespace: Option<&str>,
+    plural: &str,
+    value: &Value,
+) -> Result<()> {
+    if allowed_action(
+        rbac,
+        user,
+        &Action {
+            verb: "escalate",
+            group: RBAC_GROUP,
+            resource: plural,
+            namespace,
+            name: None,
+        },
+    ) {
         return Ok(());
     }
-    if !matches!(plural, "rolebindings" | "clusterrolebindings") {
-        return Ok(());
-    }
-    let role_ref = &value["roleRef"];
+    ensure_granted(&value["rules"], |verb, group, resource, name| {
+        allowed_action(
+            rbac,
+            user,
+            &Action {
+                verb,
+                group,
+                resource,
+                namespace,
+                name,
+            },
+        )
+    })
+}
+
+/// # Errors
+/// Returns an error when the operation or validation fails.
+fn role_reference(role_ref: &Value) -> Result<(&'static str, &str)> {
     let referenced = match role_ref["kind"].as_str() {
         Some("ClusterRole") => "clusterroles",
         Some("Role") => "roles",
@@ -272,31 +514,208 @@ pub(crate) async fn escalation(
     };
     let name = role_ref["name"]
         .as_str()
-        .filter(|n| !n.is_empty())
+        .filter(|name| !name.is_empty())
         .ok_or_else(|| Failure::new(403, "Forbidden", "roleRef name is required"))?;
-    if within("bind", RBAC_GROUP, referenced, namespace, Some(name)) {
-        return Ok(());
-    }
-    let path = match referenced {
+    Ok((referenced, name))
+}
+
+fn referenced_role_path(referenced: &str, namespace: Option<&str>, name: &str) -> String {
+    match referenced {
         "roles" => format!("/registry/roles/{}/{name}", namespace.unwrap_or("")),
         _ => format!("/registry/clusterroles/{name}"),
-    };
-    let role = api
-        .store
-        .get(&key(path)?)
-        .await?
-        .map(object)
-        .transpose()?
-        .ok_or_else(|| Failure::new(403, "Forbidden", "roleRef names a missing role"))?;
-    let scope = if referenced == "roles" {
-        namespace
-    } else {
-        None
-    };
-    for (verb, group, resource, resource_name) in granted(&role["rules"]) {
-        if !within(&verb, &group, &resource, scope, resource_name.as_deref()) {
-            return Err(escalation_denied(&format!("{verb} on {group}/{resource}")));
+    }
+}
+
+/// # Errors
+/// Returns an error when the operation or validation fails.
+async fn referenced_role(
+    api: &Api,
+    referenced: &str,
+    namespace: Option<&str>,
+    name: &str,
+) -> Result<Value> {
+    let path = referenced_role_path(referenced, namespace, name);
+    let stored = api.store.get(&key(path)?).await?;
+    let value = stored.map(object).transpose()?;
+    value.ok_or_else(|| Failure::new(403, "Forbidden", "roleRef names a missing role"))
+}
+
+/// # Errors
+/// Returns an error when the operation or validation fails.
+async fn ensure_binding_within(
+    api: &Api,
+    rbac: &Rbac,
+    user: &User,
+    namespace: Option<&str>,
+    value: &Value,
+) -> Result<()> {
+    let (referenced, name) = role_reference(&value["roleRef"])?;
+    if allowed_action(
+        rbac,
+        user,
+        &Action {
+            verb: "bind",
+            group: RBAC_GROUP,
+            resource: referenced,
+            namespace,
+            name: Some(name),
+        },
+    ) {
+        return Ok(());
+    }
+    let role = referenced_role(api, referenced, namespace, name).await?;
+    let scope = (referenced == "roles").then_some(namespace).flatten();
+    let rules = role.get("rules").cloned().unwrap_or(Value::Null);
+    ensure_granted(&rules, |verb, group, resource, resource_name| {
+        allowed_action(
+            rbac,
+            user,
+            &Action {
+                verb,
+                group,
+                resource,
+                namespace: scope,
+                name: resource_name,
+            },
+        )
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use h3s_storage::{SqliteStore, StoredObject};
+    use serde_json::json;
+
+    /// # Panics
+    /// Panics when a precondition or fixture check fails.
+    fn object(key: &str, value: &Value) -> StoredObject {
+        StoredObject {
+            key: StoreKey::new(key).unwrap(),
+            value: serde_json::to_vec(value).unwrap(),
+            revision: 0,
         }
     }
-    Ok(())
+
+    fn role_value() -> Value {
+        json!({"apiVersion":"rbac.authorization.k8s.io/v1","kind":"Role","metadata":{"name":"reader","namespace":"team-a"},"rules":[{"apiGroups":[""],"resources":["configmaps"],"verbs":["get"]}]})
+    }
+
+    /// # Panics
+    /// Panics when RBAC cache updates, invalidation or key parsing fail.
+    #[tokio::test]
+    async fn rbac_cache_covers_load_updates_events_and_fail_closed_invalidation() {
+        let store: Arc<dyn Storage> = Arc::new(SqliteStore::open(":memory:").await.unwrap());
+        let cache = RbacCache::empty();
+        assert_eq!(cache.snapshot().err().unwrap().code, 503);
+        assert!(cache.apply_local(
+            &StoreKey::new("/registry/roles/team-a/reader").unwrap(),
+            Some(&role_value())
+        ));
+        assert!(cache.snapshot().is_err());
+        let loaded = load_rbac_at(&store, None).await.unwrap();
+        assert!(loaded.roles.is_empty());
+        store
+            .create(object("/registry/roles/team-a/reader", &role_value()))
+            .await
+            .unwrap();
+        store
+            .create(object(
+                "/registry/clusterroles/all",
+                &json!({"apiVersion":"rbac.authorization.k8s.io/v1","kind":"ClusterRole","metadata":{"name":"all"},"rules":[]}),
+            ))
+            .await
+            .unwrap();
+        let loaded = load_rbac_at(&store, None).await.unwrap();
+        assert_eq!(loaded.roles.len(), 1);
+        assert_eq!(loaded.cluster_roles.len(), 1);
+        cache.replace(loaded);
+        assert_eq!(cache.snapshot().unwrap().roles.len(), 1);
+        let updated = json!({"apiVersion":"rbac.authorization.k8s.io/v1","kind":"Role","metadata":{"name":"reader","namespace":"team-a"},"rules":[]});
+        assert!(cache.apply_local(
+            &StoreKey::new("/registry/roles/team-a/reader").unwrap(),
+            Some(&updated)
+        ));
+        assert!(cache
+            .snapshot()
+            .unwrap()
+            .roles
+            .first()
+            .unwrap()
+            .rules
+            .as_ref()
+            .unwrap()
+            .is_empty());
+        assert!(cache.apply_event(&WatchEvent {
+            previous: None,
+            kind: EventKind::Deleted,
+            revision: 2,
+            object: Some(object("/registry/roles/team-a/reader", &role_value())),
+        }));
+        assert!(cache.snapshot().unwrap().roles.is_empty());
+        assert!(cache.apply_event(&WatchEvent {
+            previous: None,
+            kind: EventKind::Added,
+            revision: 3,
+            object: Some(object(
+                "/registry/clusterrolebindings/all",
+                &json!({"apiVersion":"rbac.authorization.k8s.io/v1","kind":"ClusterRoleBinding","metadata":{"name":"all"},"roleRef":{"apiGroup":"rbac.authorization.k8s.io","kind":"ClusterRole","name":"all"},"subjects":[]}),
+            )),
+        }));
+        assert_eq!(cache.snapshot().unwrap().cluster_role_bindings.len(), 1);
+        assert!(cache.apply_local(
+            &StoreKey::new("/registry/configmaps/default/a").unwrap(),
+            None
+        ));
+        assert!(!cache.apply_event(&WatchEvent {
+            previous: None,
+            kind: EventKind::Added,
+            revision: 4,
+            object: Some(StoredObject {
+                key: StoreKey::new("/registry/roles/team-a/bad").unwrap(),
+                value: b"bad".to_vec(),
+                revision: 4,
+            }),
+        }));
+        assert!(cache.snapshot().is_err());
+        cache.invalidate();
+        cache.replace(Rbac::default());
+        assert!(cache.snapshot().is_ok());
+        assert_eq!(
+            rbac_key_parts("/registry/roles/team-a/reader"),
+            Some(("roles", Some("team-a"), "reader"))
+        );
+        assert_eq!(
+            rbac_key_parts("/registry/clusterroles/all"),
+            Some(("clusterroles", None, "all"))
+        );
+        assert_eq!(rbac_key_parts("/registry/configmaps/default/a"), None);
+        assert_eq!(
+            role_reference(&json!({"kind":"Bad","name":"x"}))
+                .unwrap_err()
+                .code,
+            403
+        );
+        assert_eq!(
+            role_reference(&json!({"kind":"Role","name":""}))
+                .unwrap_err()
+                .code,
+            403
+        );
+        let user = User {
+            name: "u".into(),
+            groups: vec!["system:masters".into()],
+        };
+        assert!(allowed_action(
+            &Rbac::default(),
+            &user,
+            &Action {
+                verb: "get",
+                group: "",
+                resource: "pods",
+                namespace: None,
+                name: None,
+            },
+        ));
+    }
 }

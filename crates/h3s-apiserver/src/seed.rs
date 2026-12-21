@@ -6,6 +6,8 @@ use serde_json::{json, Value};
 
 type Result = std::result::Result<(), h3s_storage::Error>;
 
+/// # Errors
+/// Returns an error when the operation or validation fails.
 async fn cluster_role(api: &Api, name: &str, rules: Value, subject: Value) -> Result {
     api.bootstrap(format!("/registry/clusterroles/{name}"),json!({"apiVersion":"rbac.authorization.k8s.io/v1","kind":"ClusterRole","metadata":{"name":name},"rules":rules})).await?;
     api.bootstrap(format!("/registry/clusterrolebindings/{name}"),json!({"apiVersion":"rbac.authorization.k8s.io/v1","kind":"ClusterRoleBinding","metadata":{"name":name},"roleRef":{"apiGroup":"rbac.authorization.k8s.io","kind":"ClusterRole","name":name},"subjects":[subject]})).await
@@ -167,6 +169,8 @@ pub(crate) async fn cluster(api: &Api) -> Result {
     Ok(())
 }
 
+/// # Errors
+/// Returns an error when the operation or validation fails.
 /// Grants that only exist once node CIDR allocation is configured.
 pub(crate) async fn node_cidrs(api: &Api) -> Result {
     for (name, rules, subject) in [

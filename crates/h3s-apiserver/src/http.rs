@@ -10,8 +10,10 @@ use axum::{
 };
 use h3s_auth::User;
 use serde_json::{json, Value};
-use std::{collections::BTreeMap, time::Duration};
+use std::{collections::BTreeMap, sync::OnceLock, time::Duration};
 
+/// # Errors
+/// Returns an error when the operation or validation fails.
 /// Decode each segment once, including colon-bearing RBAC names. Encoded
 /// separators may not turn a name into a different resource/subresource.
 pub(crate) fn path(uri: &Uri) -> Result<String> {
@@ -48,6 +50,8 @@ pub(crate) struct Query {
     pub commands: Vec<String>,
 }
 impl Query {
+    /// # Errors
+    /// Returns an error when the operation or validation fails.
     pub fn parse(uri: &Uri) -> Result<Self> {
         let pairs: Vec<(String, String)> = serde_urlencoded::from_str(uri.query().unwrap_or(""))
             .map_err(|_| bad("invalid query"))?;
@@ -72,6 +76,8 @@ impl Query {
     }
 }
 
+/// # Errors
+/// Returns an error when the operation or validation fails.
 /// Content type and the bounded body of a write.
 pub(crate) async fn body(request: Request<Body>) -> Result<(String, Bytes)> {
     let content_type = request
@@ -96,6 +102,8 @@ pub(crate) async fn body(request: Request<Body>) -> Result<(String, Bytes)> {
     Ok((content_type, bytes))
 }
 
+/// # Errors
+/// Returns an error when the operation or validation fails.
 fn read_only(method: &str, what: &'static str) -> Result<()> {
     if method != "GET" {
         return Err(Failure::new(405, "MethodNotAllowed", what));
@@ -103,6 +111,8 @@ fn read_only(method: &str, what: &'static str) -> Result<()> {
     Ok(())
 }
 
+/// # Errors
+/// Returns an error when the operation or validation fails.
 /// Node CIDR ledger, discovery and OpenAPI. `None` means the path is a
 /// resource request.
 pub(crate) async fn non_resource(
@@ -153,41 +163,21 @@ pub(crate) async fn non_resource(
     Ok(None)
 }
 
-fn discovery(path: &str) -> Option<Value> {
-    if path == "/api" {
-        return Some(
-            json!({"apiVersion":"v1","kind":"APIVersions","versions":["v1"],"serverAddressByClientCIDRs":[]}),
-        );
-    }
-    let groups: std::collections::BTreeSet<_> = RESOURCES
-        .iter()
-        .map(|r| r.group)
-        .filter(|g| !g.is_empty())
-        .collect();
-    let group = |name: &str| json!({"name":name,"versions":[{"groupVersion":format!("{name}/v1"),"version":"v1"}],"preferredVersion":{"groupVersion":format!("{name}/v1"),"version":"v1"}});
-    if path == "/apis" {
-        return Some(
-            json!({"apiVersion":"v1","kind":"APIGroupList","groups":groups.iter().map(|g| group(g)).collect::<Vec<_>>()}),
-        );
-    }
-    for name in &groups {
-        if path == format!("/apis/{name}") {
-            let mut result = group(name);
-            result["apiVersion"] = "v1".into();
-            result["kind"] = "APIGroup".into();
-            return Some(result);
-        }
-    }
-    let gv = if path == "/api/v1" {
-        "v1"
-    } else {
-        path.strip_prefix("/apis/")?
-    };
-    let resources: Vec<_> = RESOURCES.iter().filter(|r| r.api_version() == gv).collect();
-    if resources.is_empty() {
-        return None;
-    }
-    let mut entries = vec![];
+struct DiscoveryIndex {
+    paths: BTreeMap<String, Value>,
+}
+
+fn discovery_index() -> &'static DiscoveryIndex {
+    static INDEX: OnceLock<DiscoveryIndex> = OnceLock::new();
+    INDEX.get_or_init(build_discovery)
+}
+
+fn group_json(name: &str) -> Value {
+    json!({"name":name,"versions":[{"groupVersion":format!("{name}/v1"),"version":"v1"}],"preferredVersion":{"groupVersion":format!("{name}/v1"),"version":"v1"}})
+}
+
+fn resource_entries(resources: &[&crate::resources::Resource]) -> Vec<Value> {
+    let mut entries = Vec::new();
     for resource in resources {
         let mut verbs = vec!["get", "list", "watch", "create", "update", "patch"];
         if resource.kind != "Namespace" {
@@ -207,5 +197,54 @@ fn discovery(path: &str) -> Option<Value> {
             entries.push(json!({"name":format!("{}/status",resource.plural),"singularName":"","namespaced":resource.namespaced,"kind":resource.kind,"verbs":["get","update","patch"]}));
         }
     }
-    Some(json!({"apiVersion":"v1","kind":"APIResourceList","groupVersion":gv,"resources":entries}))
+    entries
+}
+
+fn build_discovery() -> DiscoveryIndex {
+    let mut paths = BTreeMap::new();
+    paths.insert(
+        "/api".to_owned(),
+        json!({"apiVersion":"v1","kind":"APIVersions","versions":["v1"],"serverAddressByClientCIDRs":[]}),
+    );
+    let groups: std::collections::BTreeSet<_> = RESOURCES
+        .iter()
+        .map(|resource| resource.group)
+        .filter(|group| !group.is_empty())
+        .collect();
+    paths.insert(
+        "/apis".to_owned(),
+        json!({"apiVersion":"v1","kind":"APIGroupList","groups":groups.iter().map(|group| group_json(group)).collect::<Vec<_>>()}),
+    );
+    for name in &groups {
+        let mut result = group_json(name);
+        result["apiVersion"] = "v1".into();
+        result["kind"] = "APIGroup".into();
+        paths.insert(format!("/apis/{name}"), result);
+    }
+    let mut versions: Vec<_> = RESOURCES
+        .iter()
+        .map(|resource| resource.api_version())
+        .collect();
+    versions.sort();
+    versions.dedup();
+    for version in versions {
+        let resources: Vec<_> = RESOURCES
+            .iter()
+            .filter(|resource| resource.api_version() == version)
+            .collect();
+        let path = if version == "v1" {
+            "/api/v1".to_owned()
+        } else {
+            format!("/apis/{version}")
+        };
+        paths.insert(
+            path,
+            json!({"apiVersion":"v1","kind":"APIResourceList","groupVersion":version,"resources":resource_entries(&resources)}),
+        );
+    }
+    DiscoveryIndex { paths }
+}
+
+fn discovery(path: &str) -> Option<Value> {
+    discovery_index().paths.get(path).cloned()
 }

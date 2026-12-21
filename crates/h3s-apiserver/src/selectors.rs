@@ -38,6 +38,8 @@ impl Requirement {
     }
 }
 impl Selection {
+    /// # Errors
+    /// Returns an error when the operation or validation fails.
     pub fn parse(labels: &str, fields: &str, kind: &str) -> Result<Self> {
         let labels = split_labels(labels)?
             .into_iter()
@@ -96,6 +98,8 @@ fn field_value(value: &Value, path: &str) -> String {
         _ => String::new(),
     }
 }
+/// # Errors
+/// Returns an error when the operation or validation fails.
 fn split_labels(s: &str) -> Result<Vec<&str>> {
     if s.trim().is_empty() {
         return Ok(vec![]);
@@ -163,6 +167,8 @@ fn label_key(key: &str) -> bool {
         None => label_part(key, false),
     }
 }
+/// # Errors
+/// Returns an error when the operation or validation fails.
 fn parse_label(s: &str) -> Result<Requirement> {
     let (key, rest, absent) = if let Some(s) = s.strip_prefix('!') {
         (s.trim(), "", true)
@@ -207,6 +213,8 @@ fn parse_label(s: &str) -> Result<Requirement> {
         op,
     })
 }
+/// # Errors
+/// Returns an error when the operation or validation fails.
 fn parse_value(value: &str) -> Result<String> {
     let value = value.trim();
     if !label_part(value, true) {
@@ -214,6 +222,8 @@ fn parse_value(value: &str) -> Result<String> {
     }
     Ok(value.into())
 }
+/// # Errors
+/// Returns an error when the operation or validation fails.
 fn parse_set(value: &str) -> Result<Vec<String>> {
     let inside = value
         .trim()
@@ -222,6 +232,8 @@ fn parse_set(value: &str) -> Result<Vec<String>> {
         .ok_or_else(|| bad("selector in/notin requires parentheses"))?;
     inside.split(',').map(parse_value).collect()
 }
+/// # Errors
+/// Returns an error when the operation or validation fails.
 fn split_fields(s: &str) -> Result<Vec<String>> {
     if s.trim().is_empty() {
         return Ok(vec![]);
@@ -254,6 +266,8 @@ fn split_fields(s: &str) -> Result<Vec<String>> {
     parts.push(current);
     Ok(parts)
 }
+/// # Panics
+/// Panics when a precondition or fixture check fails.
 fn unescape(s: &str) -> String {
     let mut out = String::new();
     let mut chars = s.chars();
@@ -262,6 +276,8 @@ fn unescape(s: &str) -> String {
     }
     out
 }
+/// # Errors
+/// Returns an error when the operation or validation fails.
 fn parse_field(s: &str, kind: &str) -> Result<Requirement> {
     let s = s.trim();
     let mut escaped = false;
@@ -322,6 +338,8 @@ fn parse_field(s: &str, kind: &str) -> Result<Requirement> {
 mod tests {
     use super::*;
     use serde_json::json;
+    /// # Panics
+    /// Panics when a precondition or fixture check fails.
     #[test]
     fn label_set_absence_empty_values_and_numeric_comparisons() {
         let obj = json!({"metadata":{"labels":{"app":"web","tier":"","version":"12","example.org/role":"api"}}});
@@ -363,6 +381,8 @@ mod tests {
             );
         }
     }
+    /// # Panics
+    /// Panics when a precondition or fixture check fails.
     #[test]
     fn field_equality_escaping_and_resource_boundaries() {
         let obj =

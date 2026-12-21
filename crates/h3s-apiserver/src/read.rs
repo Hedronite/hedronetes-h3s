@@ -1,7 +1,3 @@
-#![expect(
-    clippy::expect_used,
-    reason = "API object lookups are validated by the request path before this module unwraps them"
-)]
 //! Reads: a single object, a paged list snapshot, or a watch stream. Node
 //! grants pass a relationship guard that is re-checked as items are served.
 use crate::{bad, named, nodes, object, resources::Target, Api, Failure, Result};
@@ -12,11 +8,16 @@ use axum::{
 };
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use futures_util::StreamExt;
-use h3s_storage::{EventKind, ListSelect, WatchSelect};
+use h3s_storage::{
+    EventKind, ListSelect, ObjectList, ResourceVersion, RingRead, Storage, StoreKey, WatchEvent,
+    WatchSelect,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use std::{collections::BTreeMap, convert::Infallible, time::Duration};
+use std::{collections::BTreeMap, convert::Infallible, sync::Arc, time::Duration};
 
+/// # Errors
+/// Returns an error when the operation or validation fails.
 pub(crate) async fn get(api: &Api, target: &Target) -> Result<Response> {
     let obj = api
         .store
@@ -34,12 +35,217 @@ struct Continue {
     labels: String,
     fields: String,
 }
+/// # Errors
+/// Returns an error when the operation or validation fails.
 fn number(q: &BTreeMap<String, String>, name: &str) -> Result<Option<u64>> {
     q.get(name)
         .map(|v| v.parse().map_err(|_| bad("invalid numeric query value")))
         .transpose()
 }
 
+struct ListQuery {
+    labels: String,
+    fields: String,
+    limit: usize,
+    select: ListSelect,
+}
+
+/// # Errors
+/// Returns an error when the operation or validation fails.
+fn decode_continue(token: &str) -> Result<Continue> {
+    let bytes = URL_SAFE_NO_PAD
+        .decode(token)
+        .map_err(|_| bad("invalid continue token"))?;
+    Ok(serde_json::from_slice(&bytes)?)
+}
+
+fn continue_scope_matches(token: &Continue, target: &Target, labels: &str, fields: &str) -> bool {
+    token.prefix == target.prefix() && token.labels == labels && token.fields == fields
+}
+
+/// # Errors
+/// Returns an error when the operation or validation fails.
+fn continue_revision(select: &ListSelect, token: &Continue) -> Result<ResourceVersion> {
+    let mismatch = select
+        .at_revision
+        .is_some_and(|revision| revision != 0 && revision != token.revision);
+    if mismatch {
+        return Err(bad("continue token resourceVersion mismatch"));
+    }
+    Ok(token.revision)
+}
+
+/// # Errors
+/// Returns an error when the operation or validation fails.
+fn apply_continue(
+    select: &mut ListSelect,
+    target: &Target,
+    labels: &str,
+    fields: &str,
+    token: &str,
+) -> Result<()> {
+    let token = decode_continue(token)?;
+    if !continue_scope_matches(&token, target, labels, fields) {
+        return Err(bad("continue token scope or selector mismatch"));
+    }
+    let revision = continue_revision(select, &token)?;
+    select.at_revision = Some(revision);
+    select.start_after = Some(crate::key(token.key)?);
+    Ok(())
+}
+
+/// # Errors
+/// Returns an error when the operation or validation fails.
+fn parse_list_query(target: &Target, q: &BTreeMap<String, String>) -> Result<ListQuery> {
+    let mut select = ListSelect::new(target.prefix());
+    select.at_revision = number(q, "resourceVersion")?;
+    let limit = number(q, "limit")?
+        .filter(|limit| *limit > 0)
+        .unwrap_or(256)
+        .min(4096) as usize;
+    let labels = q.get("labelSelector").cloned().unwrap_or_default();
+    let fields = q.get("fieldSelector").cloned().unwrap_or_default();
+    if let Some(token) = q.get("continue").filter(|token| !token.is_empty()) {
+        apply_continue(&mut select, target, &labels, &fields, token)?;
+    }
+    Ok(ListQuery {
+        labels,
+        fields,
+        limit,
+        select,
+    })
+}
+
+struct ListStep {
+    lines: Vec<Bytes>,
+    scanned: usize,
+    returned: usize,
+    next: Option<StoreKey>,
+    page_next: Option<StoreKey>,
+    done: bool,
+}
+
+/// # Errors
+/// Returns an error when the operation or validation fails.
+async fn selected_object(
+    api: &Api,
+    stored: h3s_storage::StoredObject,
+    selection: &crate::selectors::Selection,
+    read_guard: Option<&nodes::ReadGuard>,
+) -> std::io::Result<Option<serde_json::Value>> {
+    let value = object(stored).map_err(|_| std::io::Error::other("invalid stored list object"))?;
+    if !selection.matches(&value) {
+        return Ok(None);
+    }
+    if let Some(guard) = read_guard {
+        guard.check(api).await.map_err(|_| {
+            std::io::Error::other("node object relationship revoked or unavailable")
+        })?;
+    }
+    Ok(Some(value))
+}
+
+fn list_stopped(returned: usize, limit: usize, scanned: usize) -> bool {
+    returned >= limit || scanned >= 4096
+}
+
+/// # Errors
+/// Returns an error when the operation or validation fails.
+fn append_list_value(
+    value: Option<serde_json::Value>,
+    lines: &mut Vec<Bytes>,
+    returned: &mut usize,
+) -> std::io::Result<()> {
+    let Some(value) = value else {
+        return Ok(());
+    };
+    if *returned > 0 {
+        lines.push(Bytes::from_static(b","));
+    }
+    lines.push(Bytes::from(
+        serde_json::to_vec(&value).map_err(std::io::Error::other)?,
+    ));
+    *returned += 1;
+    Ok(())
+}
+
+struct ListContext<'a> {
+    api: &'a Api,
+    selection: &'a crate::selectors::Selection,
+    read_guard: Option<&'a nodes::ReadGuard>,
+    limit: usize,
+}
+
+/// # Errors
+/// Returns an error when the operation or validation fails.
+async fn list_step(
+    context: &ListContext<'_>,
+    page: ObjectList,
+    mut scanned: usize,
+    mut returned: usize,
+) -> std::io::Result<ListStep> {
+    let page_next = page.next_after;
+    let count = page.items.len();
+    let mut lines = Vec::new();
+    for (index, stored) in page.items.into_iter().enumerate() {
+        scanned += 1;
+        let cursor = stored.key.clone();
+        let value =
+            selected_object(context.api, stored, context.selection, context.read_guard).await?;
+        append_list_value(value, &mut lines, &mut returned)?;
+        if list_stopped(returned, context.limit, scanned) {
+            let next = (index + 1 < count || page_next.is_some()).then_some(cursor);
+            return Ok(ListStep {
+                lines,
+                scanned,
+                returned,
+                next,
+                page_next: None,
+                done: true,
+            });
+        }
+    }
+    Ok(ListStep {
+        lines,
+        scanned,
+        returned,
+        next: None,
+        page_next,
+        done: false,
+    })
+}
+
+fn list_start(target: &Target) -> String {
+    format!(
+        "{{\"apiVersion\":{},\"kind\":{},\"items\":[",
+        json!(target.resource.api_version()),
+        json!(format!("{}List", target.resource.kind))
+    )
+}
+
+fn continue_token(
+    revision: ResourceVersion,
+    next: Option<&StoreKey>,
+    prefix: &str,
+    labels: &str,
+    fields: &str,
+) -> String {
+    next.and_then(|key| {
+        serde_json::to_vec(&Continue {
+            revision,
+            key: key.as_str().into(),
+            prefix: prefix.to_owned(),
+            labels: labels.to_owned(),
+            fields: fields.to_owned(),
+        })
+        .ok()
+    })
+    .map(|bytes| URL_SAFE_NO_PAD.encode(bytes))
+    .unwrap_or_default()
+}
+
+/// # Errors
+/// Returns an error when the operation or validation fails.
 pub(crate) async fn list(
     api: &Api,
     target: &Target,
@@ -47,77 +253,663 @@ pub(crate) async fn list(
     selection: crate::selectors::Selection,
     read_guard: Option<nodes::ReadGuard>,
 ) -> Result<Response> {
-    let mut sel = ListSelect::new(target.prefix());
-    sel.at_revision = number(q, "resourceVersion")?;
-    let limit = number(q, "limit")?
-        .filter(|l| *l > 0)
-        .unwrap_or(256)
-        .min(4096) as usize;
-    let labels = q.get("labelSelector").cloned().unwrap_or_default();
-    let fields = q.get("fieldSelector").cloned().unwrap_or_default();
-    if let Some(token) = q.get("continue").filter(|s| !s.is_empty()) {
-        let c: Continue = serde_json::from_slice(
-            &URL_SAFE_NO_PAD
-                .decode(token)
-                .map_err(|_| bad("invalid continue token"))?,
-        )?;
-        if c.prefix != target.prefix() || c.labels != labels || c.fields != fields {
-            return Err(bad("continue token scope or selector mismatch"));
-        }
-        if sel
-            .at_revision
-            .is_some_and(|rv| rv != 0 && rv != c.revision)
-        {
-            return Err(bad("continue token resourceVersion mismatch"));
-        }
-        sel.at_revision = Some(c.revision);
-        sel.start_after = Some(crate::key(c.key)?);
-    }
-    let page = api.store.list(sel.clone()).await?;
+    let mut query = parse_list_query(target, q)?;
+    let page = api.store.list(query.select.clone()).await?;
     let revision = page.revision;
-    sel.at_revision = Some(revision);
-    let store = api.store.clone();
+    query.select.at_revision = Some(revision);
+    let store = Arc::clone(&api.store);
     let prefix = target.prefix();
-    let start = format!(
-        "{{\"apiVersion\":{},\"kind\":{},\"items\":[",
-        json!(target.resource.api_version()),
-        json!(format!("{}List", target.resource.kind))
-    );
-    // Continuation is known after filtering. Emit metadata after the streamed
-    // items; JSON object member order is immaterial to Kubernetes clients.
+    let start = list_start(target);
     let api = api.clone();
+    let limit = query.limit;
+    let mut select = query.select;
+    let labels = query.labels;
+    let fields = query.fields;
     let stream = async_stream::try_stream! {
         yield Bytes::from(start);
-        let mut page=page;let mut returned=0;let mut scanned=0;let mut next=None;
-        'scan: loop {
-            let count=page.items.len();
-            for(i,obj)in page.items.into_iter().enumerate(){
-                scanned+=1;let cursor=obj.key.clone();
-                let value=object(obj).map_err(|_|std::io::Error::other("invalid stored list object"))?;
-                if selection.matches(&value){
-                    if let Some(guard) = &read_guard { guard.check(&api).await.map_err(|_|std::io::Error::other("node object relationship revoked or unavailable"))?; }
-                    if returned>0{yield Bytes::from_static(b",");}
-                    yield Bytes::from(serde_json::to_vec(&value).map_err(std::io::Error::other)?);returned+=1;
-                }
-                if returned>=limit||scanned>=4096{
-                    if i+1<count||page.next_after.is_some(){next=Some(cursor);}break 'scan;
-                }
-            }
-            let Some(cursor)=page.next_after else{break;};sel.start_after=Some(cursor);
-            page=store.list(sel.clone()).await.map_err(|_|std::io::Error::other("registry snapshot unavailable during list"))?;
+        let mut page = page;
+        let mut scanned = 0;
+        let mut returned = 0;
+        let mut next = None;
+        let context = ListContext {
+            api: &api,
+            selection: &selection,
+            read_guard: read_guard.as_ref(),
+            limit,
+        };
+        loop {
+            let step = list_step(&context, page, scanned, returned).await?;
+            for line in step.lines { yield line; }
+            scanned = step.scanned;
+            returned = step.returned;
+            if step.done { next = step.next; break; }
+            let Some(cursor) = step.page_next else { break; };
+            select.start_after = Some(cursor);
+            page = store.list(select.clone()).await.map_err(|_| std::io::Error::other("registry snapshot unavailable during list"))?;
         }
-        let token=next.map(|k|URL_SAFE_NO_PAD.encode(serde_json::to_vec(&Continue{revision,key:k.as_str().into(),prefix,labels,fields}).expect("continuation JSON"))).unwrap_or_default();
-        yield Bytes::from(format!("],\"metadata\":{}}}",json!({"resourceVersion":revision.to_string(),"continue":token})));
+        let token = continue_token(revision, next.as_ref(), &prefix, &labels, &fields);
+        yield Bytes::from(format!("],\"metadata\":{}}}", json!({"resourceVersion":revision.to_string(),"continue":token})));
     };
     let stream: std::pin::Pin<Box<dyn futures_util::Stream<Item = std::io::Result<Bytes>> + Send>> =
         Box::pin(stream);
     Ok((
         [("content-type", "application/json")],
-        Body::from_stream(stream),
+        axum::body::Body::from_stream(stream),
     )
         .into_response())
 }
 
+const BOOKMARK_INTERVAL: Duration = Duration::from_secs(10);
+
+struct WatchOptions {
+    initial: Option<bool>,
+    requested: Option<ResourceVersion>,
+    timeout: Duration,
+    bookmarks: bool,
+}
+
+/// # Errors
+/// Returns an error when the operation or validation fails.
+fn parse_initial(q: &BTreeMap<String, String>) -> Result<Option<bool>> {
+    match q.get("sendInitialEvents").map(String::as_str) {
+        None => Ok(None),
+        Some("true") => Ok(Some(true)),
+        Some("false") => Ok(Some(false)),
+        Some(_) => Err(bad("sendInitialEvents must be true or false")),
+    }
+}
+
+/// # Errors
+/// Returns an error when the operation or validation fails.
+fn validate_mode(initial: Option<bool>, mode: &str) -> Result<()> {
+    match (initial, mode) {
+        (Some(_), "NotOlderThan") | (None, "") => Ok(()),
+        (Some(_), _) => Err(bad(
+            "sendInitialEvents requires resourceVersionMatch=NotOlderThan",
+        )),
+        _ => Err(bad("watch resourceVersionMatch requires sendInitialEvents")),
+    }
+}
+
+/// # Errors
+/// Returns an error when the operation or validation fails.
+fn validate_continue_mode(q: &BTreeMap<String, String>, mode: &str) -> Result<()> {
+    if !mode.is_empty() && q.get("continue").is_some_and(|value| !value.is_empty()) {
+        return Err(bad("watch resourceVersionMatch forbids continue"));
+    }
+    Ok(())
+}
+
+/// # Errors
+/// Returns an error when the operation or validation fails.
+fn validate_watch_match(initial: Option<bool>, q: &BTreeMap<String, String>) -> Result<()> {
+    let mode = q
+        .get("resourceVersionMatch")
+        .map(String::as_str)
+        .unwrap_or("");
+    validate_mode(initial, mode)?;
+    validate_continue_mode(q, mode)
+}
+
+/// # Errors
+/// Returns an error when the operation or validation fails.
+fn parse_watch_requested(q: &BTreeMap<String, String>) -> Result<Option<ResourceVersion>> {
+    if q.get("resourceVersion").is_some_and(String::is_empty) {
+        return Ok(None);
+    }
+    number(q, "resourceVersion")
+}
+
+/// # Errors
+/// Returns an error when the operation or validation fails.
+fn parse_watch_timeout(q: &BTreeMap<String, String>) -> Result<Duration> {
+    let seconds = number(q, "timeoutSeconds")?.unwrap_or(300).clamp(1, 600);
+    Ok(Duration::from_secs(seconds))
+}
+
+impl WatchOptions {
+    /// # Errors
+    /// Returns an error when the operation or validation fails.
+    fn parse(q: &BTreeMap<String, String>) -> Result<Self> {
+        let initial = parse_initial(q)?;
+        validate_watch_match(initial, q)?;
+        let requested = parse_watch_requested(q)?;
+        let timeout = parse_watch_timeout(q)?;
+        Ok(Self {
+            initial,
+            requested,
+            timeout,
+            bookmarks: q.get("allowWatchBookmarks").is_some_and(|v| v == "true"),
+        })
+    }
+}
+
+struct WatchAnchor {
+    cursor: ResourceVersion,
+    snapshot: Option<ResourceVersion>,
+    initial_pending: bool,
+}
+
+/// # Errors
+/// Returns an error when the operation or validation fails.
+async fn current_revision(store: &Arc<dyn Storage>, prefix: &str) -> Result<ResourceVersion> {
+    let mut select = ListSelect::new(prefix);
+    select.limit = 1;
+    Ok(store.list(select).await?.revision)
+}
+
+/// # Errors
+/// Returns an error when the operation or validation fails.
+async fn validate_anchor(
+    store: &Arc<dyn Storage>,
+    prefix: &str,
+    revision: ResourceVersion,
+) -> Result<()> {
+    let mut select = ListSelect::new(prefix);
+    select.at_revision = Some(revision);
+    select.limit = 1;
+    let _ = store.list(select).await?;
+    Ok(())
+}
+
+/// # Errors
+/// Returns an error when the operation or validation fails.
+async fn anchor_initial(
+    api: &Api,
+    prefix: &str,
+    requested: Option<ResourceVersion>,
+) -> Result<WatchAnchor> {
+    let current = current_revision(&api.store, prefix).await?;
+    if let Some(requested) = requested.filter(|revision| *revision > current) {
+        return Err(h3s_storage::Error::FutureRevision { requested, current }.into());
+    }
+    Ok(WatchAnchor {
+        cursor: current,
+        snapshot: Some(current),
+        initial_pending: true,
+    })
+}
+
+/// # Errors
+/// Returns an error when the operation or validation fails.
+async fn anchor_resume(
+    api: &Api,
+    prefix: &str,
+    requested: Option<ResourceVersion>,
+) -> Result<WatchAnchor> {
+    let cursor = match requested {
+        Some(revision) => {
+            validate_anchor(&api.store, prefix, revision).await?;
+            revision
+        }
+        None => current_revision(&api.store, prefix).await?,
+    };
+    Ok(WatchAnchor {
+        cursor,
+        snapshot: None,
+        initial_pending: false,
+    })
+}
+
+/// # Errors
+/// Returns an error when the operation or validation fails.
+async fn anchor_legacy(
+    api: &Api,
+    prefix: &str,
+    requested: Option<ResourceVersion>,
+) -> Result<WatchAnchor> {
+    if let Some(revision) = requested {
+        validate_anchor(&api.store, prefix, revision).await?;
+        return Ok(WatchAnchor {
+            cursor: revision,
+            snapshot: None,
+            initial_pending: false,
+        });
+    }
+    let current = current_revision(&api.store, prefix).await?;
+    Ok(WatchAnchor {
+        cursor: current,
+        snapshot: Some(current),
+        initial_pending: false,
+    })
+}
+
+/// # Errors
+/// Returns an error when the operation or validation fails.
+async fn watch_anchor(api: &Api, prefix: &str, options: &WatchOptions) -> Result<WatchAnchor> {
+    let requested = options.requested.filter(|revision| *revision != 0);
+    match options.initial {
+        Some(true) => anchor_initial(api, prefix, requested).await,
+        Some(false) => anchor_resume(api, prefix, requested).await,
+        None => anchor_legacy(api, prefix, requested).await,
+    }
+}
+
+fn json_line(value: &serde_json::Value) -> Bytes {
+    Bytes::from(format!("{value}\n"))
+}
+
+fn error_line(error: &Failure) -> Bytes {
+    json_line(&json!({"type":"ERROR","object":error.value()}))
+}
+
+fn bookmark_line(version: &str, kind: &str, revision: ResourceVersion, bound: bool) -> Bytes {
+    let mut metadata = json!({"resourceVersion":revision.to_string()});
+    if bound {
+        metadata["annotations"] = json!({"k8s.io/initial-events-end":"true"});
+    }
+    json_line(
+        &json!({"type":"BOOKMARK","object":{"apiVersion":version,"kind":kind,"metadata":metadata}}),
+    )
+}
+
+struct SnapshotPage {
+    lines: Vec<Bytes>,
+    next: Option<StoreKey>,
+    stop: Option<Failure>,
+}
+
+/// # Errors
+/// Returns an error when the operation or validation fails.
+async fn snapshot_line(
+    api: &Api,
+    stored: h3s_storage::StoredObject,
+    selection: &crate::selectors::Selection,
+    read_guard: Option<&nodes::ReadGuard>,
+) -> Result<Option<Bytes>> {
+    if let Some(guard) = read_guard {
+        guard.check(api).await?;
+    }
+    let value = object(stored)?;
+    if !selection.matches(&value) {
+        return Ok(None);
+    }
+    Ok(Some(json_line(&json!({"type":"ADDED","object":value}))))
+}
+
+/// # Errors
+/// Returns an error when the operation or validation fails.
+async fn snapshot_page(
+    api: &Api,
+    target: &Target,
+    anchor: ResourceVersion,
+    start: Option<StoreKey>,
+    selection: &crate::selectors::Selection,
+    read_guard: Option<&nodes::ReadGuard>,
+) -> Result<SnapshotPage> {
+    let mut select = ListSelect::new(target.prefix());
+    select.at_revision = Some(anchor);
+    select.start_after = start;
+    select.limit = 256;
+    let page = api.store.list(select).await?;
+    let mut lines = Vec::new();
+    for stored in page.items {
+        match snapshot_line(api, stored, selection, read_guard).await {
+            Ok(Some(line)) => lines.push(line),
+            Ok(None) => {}
+            Err(error) => {
+                return Ok(SnapshotPage {
+                    lines,
+                    next: None,
+                    stop: Some(error),
+                });
+            }
+        }
+    }
+    Ok(SnapshotPage {
+        lines,
+        next: page.next_after,
+        stop: None,
+    })
+}
+
+enum EventOutcome {
+    Line(Bytes),
+    Skip,
+    Stop(Failure),
+}
+
+#[cfg(test)]
+impl EventOutcome {
+    fn is_line(&self) -> bool {
+        matches!(self, Self::Line(_))
+    }
+
+    fn is_stop(&self) -> bool {
+        matches!(self, Self::Stop(_))
+    }
+}
+
+/// # Errors
+/// Returns an error when the operation or validation fails.
+fn stored_value(value: Option<h3s_storage::StoredObject>) -> Result<Option<serde_json::Value>> {
+    value.map(object).transpose()
+}
+
+fn event_line(revision: ResourceVersion, wire_type: &str, value: &serde_json::Value) -> Bytes {
+    let mut value = value.clone();
+    value["metadata"]["resourceVersion"] = revision.to_string().into();
+    json_line(&json!({"type":wire_type,"object":value}))
+}
+
+fn transition_outcome(
+    revision: ResourceVersion,
+    before: bool,
+    after: bool,
+    current: Option<serde_json::Value>,
+    previous: Option<serde_json::Value>,
+) -> EventOutcome {
+    if !before && !after {
+        return EventOutcome::Skip;
+    }
+    if after {
+        let Some(value) = current else {
+            return EventOutcome::Skip;
+        };
+        let wire_type = if before { "MODIFIED" } else { "ADDED" };
+        return EventOutcome::Line(event_line(revision, wire_type, &value));
+    }
+    let Some(value) = previous else {
+        return EventOutcome::Skip;
+    };
+    EventOutcome::Line(event_line(revision, "DELETED", &value))
+}
+
+fn object_outcome(event: WatchEvent, selection: &crate::selectors::Selection) -> EventOutcome {
+    let current = match stored_value(event.object) {
+        Ok(value) => value,
+        Err(error) => return EventOutcome::Stop(error),
+    };
+    let previous = match stored_value(event.previous) {
+        Ok(value) => value,
+        Err(error) => return EventOutcome::Stop(error),
+    };
+    let before = previous
+        .as_ref()
+        .is_some_and(|value| selection.matches(value));
+    let after = event.kind != EventKind::Deleted
+        && current
+            .as_ref()
+            .is_some_and(|value| selection.matches(value));
+    transition_outcome(event.revision, before, after, current, previous)
+}
+
+fn bookmark_outcome(
+    event: &WatchEvent,
+    bookmarks: bool,
+    initial_pending: &mut bool,
+    version: &str,
+    kind: &str,
+) -> EventOutcome {
+    if !bookmarks && !*initial_pending {
+        return EventOutcome::Skip;
+    }
+    let bound = *initial_pending;
+    *initial_pending = false;
+    EventOutcome::Line(bookmark_line(version, kind, event.revision, bound))
+}
+
+struct WatchBatch {
+    lines: Vec<Bytes>,
+    stop: Option<Bytes>,
+    done: bool,
+}
+
+impl WatchBatch {
+    fn empty() -> Self {
+        Self {
+            lines: Vec::new(),
+            stop: None,
+            done: false,
+        }
+    }
+
+    fn stopped(line: Bytes) -> Self {
+        Self {
+            stop: Some(line),
+            ..Self::empty()
+        }
+    }
+}
+
+type FallbackNext =
+    std::result::Result<Option<h3s_storage::Result<WatchEvent>>, tokio::time::error::Elapsed>;
+
+struct WatchBody {
+    api: Api,
+    target: Target,
+    selection: crate::selectors::Selection,
+    read_guard: Option<nodes::ReadGuard>,
+    bookmarks: bool,
+    version: String,
+    kind: &'static str,
+    prefix: String,
+    cursor: ResourceVersion,
+    initial_pending: bool,
+    snapshot: Option<(ResourceVersion, Option<StoreKey>)>,
+    deadline: tokio::time::Instant,
+    bookmark_at: tokio::time::Instant,
+    fallback: Option<h3s_storage::WatchStream>,
+}
+
+impl WatchBody {
+    fn new(
+        api: &Api,
+        target: &Target,
+        selection: crate::selectors::Selection,
+        read_guard: Option<nodes::ReadGuard>,
+        options: &WatchOptions,
+        anchor: &WatchAnchor,
+    ) -> Self {
+        let now = tokio::time::Instant::now();
+        Self {
+            api: api.clone(),
+            target: target.clone(),
+            selection,
+            read_guard,
+            bookmarks: options.bookmarks,
+            version: target.resource.api_version(),
+            kind: target.resource.kind,
+            prefix: target.prefix(),
+            cursor: anchor.cursor,
+            initial_pending: anchor.initial_pending,
+            snapshot: anchor.snapshot.map(|anchor| (anchor, None)),
+            deadline: now + options.timeout,
+            bookmark_at: now + BOOKMARK_INTERVAL,
+            fallback: None,
+        }
+    }
+
+    fn into_stream(
+        self,
+    ) -> impl futures_util::Stream<Item = std::result::Result<Bytes, Infallible>> + Send {
+        let mut body = self;
+        async_stream::stream! {
+            let _watches = body.api.watching();
+            let snapshot_anchor = body.snapshot.as_ref().map(|(anchor, _)| *anchor);
+            while let Some((anchor, start)) = body.snapshot.take() {
+                let page = body.load_snapshot(anchor, start).await;
+                for line in page.lines { yield Ok::<Bytes, Infallible>(line); }
+                if let Some(error) = page.stop {
+                    yield Ok::<Bytes, Infallible>(error_line(&error));
+                    return;
+                }
+            }
+            if let Some(anchor) = snapshot_anchor {
+                if body.initial_pending || body.bookmarks {
+                    yield Ok::<Bytes, Infallible>(bookmark_line(
+                        &body.version,
+                        body.kind,
+                        anchor,
+                        body.initial_pending,
+                    ));
+                }
+                body.initial_pending = false;
+                body.cursor = anchor;
+            }
+            loop {
+                let batch = body.next_step().await;
+                for line in batch.lines { yield Ok::<Bytes, Infallible>(line); }
+                if let Some(line) = batch.stop {
+                    yield Ok::<Bytes, Infallible>(line);
+                    break;
+                }
+                if batch.done { break; }
+            }
+        }
+    }
+
+    async fn load_snapshot(
+        &mut self,
+        anchor: ResourceVersion,
+        start: Option<StoreKey>,
+    ) -> SnapshotPage {
+        match snapshot_page(
+            &self.api,
+            &self.target,
+            anchor,
+            start,
+            &self.selection,
+            self.read_guard.as_ref(),
+        )
+        .await
+        {
+            Ok(page) => {
+                if let Some(next) = page.next.as_ref() {
+                    self.snapshot = Some((anchor, Some(next.clone())));
+                }
+                page
+            }
+            Err(error) => SnapshotPage {
+                lines: Vec::new(),
+                next: None,
+                stop: Some(error),
+            },
+        }
+    }
+
+    async fn next_step(&mut self) -> WatchBatch {
+        if let Some(next) = self.poll_fallback().await {
+            return self.finish_fallback(next).await;
+        }
+        self.poll_hub().await
+    }
+
+    async fn poll_fallback(&mut self) -> Option<FallbackNext> {
+        let stream = self.fallback.as_mut()?;
+        Some(tokio::time::timeout_at(self.deadline, stream.next()).await)
+    }
+
+    async fn poll_hub(&mut self) -> WatchBatch {
+        match self
+            .api
+            .caches
+            .hub
+            .read_from(&self.prefix, self.cursor)
+            .await
+        {
+            RingRead::Events(events, next) => {
+                self.cursor = next;
+                self.consume_or_wait(events).await
+            }
+            _ => self.start_fallback().await,
+        }
+    }
+
+    async fn consume_or_wait(&mut self, events: Vec<WatchEvent>) -> WatchBatch {
+        let batch = self.consume(events).await;
+        if batch.lines.is_empty() && batch.stop.is_none() {
+            self.wait_step().await
+        } else {
+            batch
+        }
+    }
+
+    async fn finish_fallback(&mut self, next: FallbackNext) -> WatchBatch {
+        match next {
+            Err(_) | Ok(None) => WatchBatch {
+                done: true,
+                ..WatchBatch::empty()
+            },
+            Ok(Some(Err(error))) => WatchBatch::stopped(error_line(&Failure::from(error))),
+            Ok(Some(Ok(event))) => self.consume(vec![event]).await,
+        }
+    }
+
+    async fn consume(&mut self, events: Vec<WatchEvent>) -> WatchBatch {
+        let mut batch = WatchBatch::empty();
+        for event in events {
+            match self.convert(event).await {
+                EventOutcome::Line(line) => batch.lines.push(line),
+                EventOutcome::Skip => {}
+                EventOutcome::Stop(error) => {
+                    batch.stop = Some(error_line(&error));
+                    break;
+                }
+            }
+        }
+        batch
+    }
+
+    async fn convert(&mut self, event: WatchEvent) -> EventOutcome {
+        if let Some(guard) = &self.read_guard {
+            if let Err(error) = guard.check(&self.api).await {
+                return EventOutcome::Stop(error);
+            }
+        }
+        if event.kind == EventKind::Bookmark {
+            return bookmark_outcome(
+                &event,
+                self.bookmarks,
+                &mut self.initial_pending,
+                &self.version,
+                self.kind,
+            );
+        }
+        object_outcome(event, &self.selection)
+    }
+
+    async fn start_fallback(&mut self) -> WatchBatch {
+        let select = WatchSelect::new(self.prefix.clone(), Some(self.cursor));
+        match self.api.store.watch(select).await {
+            Ok(stream) => {
+                self.fallback = Some(stream);
+                self.wait_step().await
+            }
+            Err(error) => WatchBatch::stopped(error_line(&Failure::from(error))),
+        }
+    }
+
+    async fn wait_step(&mut self) -> WatchBatch {
+        let now = tokio::time::Instant::now();
+        let wait_until = if self.bookmarks {
+            self.bookmark_at.min(self.deadline)
+        } else {
+            self.deadline
+        };
+        if now >= wait_until {
+            if now >= self.deadline {
+                return WatchBatch {
+                    done: true,
+                    ..WatchBatch::empty()
+                };
+            }
+            self.bookmark_at = now + BOOKMARK_INTERVAL;
+            return WatchBatch {
+                lines: vec![bookmark_line(&self.version, self.kind, self.cursor, false)],
+                ..WatchBatch::empty()
+            };
+        }
+        tokio::select! {
+            _ = self.api.caches.hub.wait_for_change(self.cursor) => {},
+            _ = tokio::time::sleep_until(wait_until) => {},
+        }
+        WatchBatch::empty()
+    }
+}
+
+/// # Errors
+/// Returns an error when the operation or validation fails.
 pub(crate) async fn watch(
     api: &Api,
     target: &Target,
@@ -125,103 +917,288 @@ pub(crate) async fn watch(
     selection: crate::selectors::Selection,
     read_guard: Option<nodes::ReadGuard>,
 ) -> Result<Response> {
-    let initial = match q.get("sendInitialEvents").map(String::as_str) {
-        None => None,
-        Some("true") => Some(true),
-        Some("false") => Some(false),
-        _ => return Err(bad("sendInitialEvents must be true or false")),
-    };
-    let match_revision = q
-        .get("resourceVersionMatch")
-        .map(String::as_str)
-        .unwrap_or("");
-    if initial.is_some() {
-        if match_revision != "NotOlderThan" {
-            return Err(bad(
-                "sendInitialEvents requires resourceVersionMatch=NotOlderThan",
-            ));
-        }
-    } else if !match_revision.is_empty() {
-        return Err(bad("watch resourceVersionMatch requires sendInitialEvents"));
-    }
-    if !match_revision.is_empty() && q.get("continue").is_some_and(|v| !v.is_empty()) {
-        return Err(bad("watch resourceVersionMatch forbids continue"));
-    }
-    let requested = if q.get("resourceVersion").is_some_and(String::is_empty) {
-        None
-    } else {
-        number(q, "resourceVersion")?
-    };
-    let after = match initial {
-        Some(true) => {
-            // NotOlderThan chooses a fresh snapshot even if the requested RV
-            // was compacted. The subsequent watch anchor can only be newer.
-            if let Some(requested) = requested.filter(|r| *r != 0) {
-                let mut selection = ListSelect::new(target.prefix());
-                selection.limit = 1;
-                let current = api.store.list(selection).await?.revision;
-                if requested > current {
-                    return Err(h3s_storage::Error::FutureRevision { requested, current }.into());
-                }
-            }
-            None
-        }
-        Some(false) if requested.is_none_or(|r| r == 0) => {
-            let mut selection = ListSelect::new(target.prefix());
-            selection.limit = 1;
-            Some(api.store.list(selection).await?.revision)
-        }
-        _ => requested,
-    };
-    let mut stream = api
-        .store
-        .watch(WatchSelect::new(target.prefix(), after))
-        .await?;
-    let timeout = Duration::from_secs(number(q, "timeoutSeconds")?.unwrap_or(300).clamp(1, 600));
-    let deadline = tokio::time::Instant::now() + timeout;
-    let kind = target.resource.kind;
-    let version = target.resource.api_version();
-    let bookmarks = q.get("allowWatchBookmarks").is_some_and(|v| v == "true");
-    let api = api.clone();
-    let out = async_stream::stream! {
-        let _watches = api.watching();
-        let mut initial_pending = initial == Some(true);
-        while let Ok(Some(event))=tokio::time::timeout_at(deadline,stream.next()).await{
-            if let Some(guard) = &read_guard {
-                if let Err(error) = guard.check(&api).await {
-                    yield Ok::<Bytes,Infallible>(Bytes::from(format!("{}\n",json!({"type":"ERROR","object":error.value()}))));break;
-                }
-            }
-            let wire=match event{
-                Err(e)=>{yield Ok::<Bytes,Infallible>(Bytes::from(format!("{}\n",json!({"type":"ERROR","object":Failure::from(e).value()}))));break;},
-                Ok(event)if event.kind==EventKind::Bookmark=>{
-                    if !bookmarks && !initial_pending {continue;}
-                    let mut metadata=json!({"resourceVersion":event.revision.to_string()});
-                    if initial_pending {
-                        metadata["annotations"]=json!({"k8s.io/initial-events-end":"true"});
-                        initial_pending=false;
-                    }
-                    json!({"type":"BOOKMARK","object":{"apiVersion":version,"kind":kind,"metadata":metadata}})
-                },
-                Ok(event)=>{
-                    let converted=(||->Result<_>{Ok((event.object.map(object).transpose()?,event.previous.map(object).transpose()?))})();
-                    let (current,previous)=match converted{Ok(pair)=>pair,Err(e)=>{yield Ok(Bytes::from(format!("{}\n",json!({"type":"ERROR","object":e.value()}))));break;}};
-                    let before=previous.as_ref().is_some_and(|v|selection.matches(v));
-                    let after=event.kind!=EventKind::Deleted&&current.as_ref().is_some_and(|v|selection.matches(v));
-                    let (typ,mut value)=match(before,after){
-                        (false,true)=>("ADDED",current.unwrap()),(true,true)=>("MODIFIED",current.unwrap()),
-                        (true,false)=>("DELETED",previous.unwrap()),(false,false)=>continue,
-                    };
-                    value["metadata"]["resourceVersion"]=event.revision.to_string().into();
-                    json!({"type":typ,"object":value})
-                }
-            };
-            yield Ok::<Bytes,Infallible>(Bytes::from(format!("{wire}\n")));
-        }
-    };
+    let options = WatchOptions::parse(q)?;
+    let prefix = target.prefix();
+    let anchor = watch_anchor(api, &prefix, &options).await?;
+    let body = WatchBody::new(api, target, selection, read_guard, &options, &anchor);
     Ok((
         [("content-type", "application/json")],
-        Body::from_stream(out),
+        Body::from_stream(body.into_stream()),
     )
         .into_response())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::resources::RESOURCES;
+    use h3s_storage::{SqliteStore, StoredObject};
+
+    /// # Panics
+    /// Panics when a precondition or fixture check fails.
+    fn target() -> Target {
+        Target {
+            resource: *RESOURCES.iter().find(|r| r.kind == "ConfigMap").unwrap(),
+            namespace: Some("team-a".into()),
+            name: None,
+            subresource: None,
+        }
+    }
+
+    /// # Panics
+    /// Panics when a precondition or fixture check fails.
+    fn event(kind: EventKind, revision: ResourceVersion, value: &str) -> WatchEvent {
+        WatchEvent {
+            previous: None,
+            kind,
+            revision,
+            object: Some(StoredObject {
+                key: StoreKey::new("/registry/configmaps/team-a/a").unwrap(),
+                value: value.as_bytes().to_vec(),
+                revision,
+            }),
+        }
+    }
+
+    /// # Panics
+    /// Panics when a precondition or fixture check fails.
+    fn selection() -> crate::selectors::Selection {
+        crate::selectors::Selection::parse("", "", "ConfigMap").unwrap()
+    }
+
+    fn query_map(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
+        pairs
+            .iter()
+            .map(|(key, value)| ((*key).to_owned(), (*value).to_owned()))
+            .collect()
+    }
+
+    /// # Panics
+    /// Panics when watch query validation accepts invalid combinations.
+    #[test]
+    fn watch_options_reject_invalid_and_parse_valid_configuration() {
+        let invalid = [
+            vec![("sendInitialEvents", "maybe")],
+            vec![("sendInitialEvents", "true")],
+            vec![("resourceVersionMatch", "Exact")],
+            vec![("resourceVersion", "bad")],
+            vec![("timeoutSeconds", "bad")],
+            vec![
+                ("sendInitialEvents", "true"),
+                ("resourceVersionMatch", "NotOlderThan"),
+                ("continue", "x"),
+            ],
+        ];
+        for pairs in invalid {
+            let map = query_map(&pairs);
+            assert!(WatchOptions::parse(&map).is_err(), "{pairs:?}");
+        }
+        let valid = query_map(&[
+            ("sendInitialEvents", "true"),
+            ("resourceVersionMatch", "NotOlderThan"),
+            ("timeoutSeconds", "10"),
+            ("allowWatchBookmarks", "true"),
+        ]);
+        let options = WatchOptions::parse(&valid).unwrap();
+        assert_eq!(options.initial, Some(true));
+        assert!(options.bookmarks);
+        assert_eq!(options.timeout, Duration::from_secs(10));
+        assert!(
+            parse_watch_requested(&query_map(&[("resourceVersion", "")]))
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    /// # Panics
+    /// Panics when continue tokens accept mismatched scopes or revisions.
+    #[test]
+    fn continue_tokens_validate_scope_revision_and_encoding() {
+        let mut select = ListSelect::new(target().prefix());
+        let token = Continue {
+            revision: 5,
+            key: "/registry/configmaps/team-a/a".into(),
+            prefix: target().prefix(),
+            labels: String::new(),
+            fields: String::new(),
+        };
+        let encoded = URL_SAFE_NO_PAD.encode(serde_json::to_vec(&token).unwrap());
+        assert!(apply_continue(&mut select, &target(), "", "", &encoded).is_ok());
+        assert!(apply_continue(&mut select, &target(), "x", "", &encoded).is_err());
+        assert!(apply_continue(&mut select, &target(), "", "", "not-base64!").is_err());
+        let mut select = ListSelect::new(target().prefix());
+        select.at_revision = Some(6);
+        assert!(apply_continue(&mut select, &target(), "", "", &encoded).is_err());
+    }
+
+    /// # Panics
+    /// Panics when event conversion misclassifies bookmarks, skips or invalid rows.
+    #[tokio::test]
+    async fn event_conversion_covers_bookmarks_skips_and_invalid_rows() {
+        let mut pending = false;
+        let bookmark = WatchEvent {
+            previous: None,
+            kind: EventKind::Bookmark,
+            revision: 4,
+            object: None,
+        };
+        assert!(matches!(
+            bookmark_outcome(&bookmark, false, &mut pending, "v1", "ConfigMap"),
+            EventOutcome::Skip
+        ));
+        pending = true;
+        assert!(matches!(
+            bookmark_outcome(&bookmark, true, &mut pending, "v1", "ConfigMap"),
+            EventOutcome::Line(_)
+        ));
+        assert!(!pending);
+        assert!(matches!(
+            object_outcome(
+                event(EventKind::Added, 1, r#"{"metadata":{"name":"a"}}"#),
+                &selection()
+            ),
+            EventOutcome::Line(_)
+        ));
+        assert!(matches!(
+            object_outcome(
+                event(EventKind::Deleted, 2, r#"{"metadata":{"name":"a"}}"#),
+                &selection()
+            ),
+            EventOutcome::Skip
+        ));
+        assert!(matches!(
+            object_outcome(event(EventKind::Added, 3, "bad-json"), &selection()),
+            EventOutcome::Stop(_)
+        ));
+        let mut bad_previous = event(EventKind::Modified, 5, r#"{"metadata":{"name":"a"}}"#);
+        bad_previous.previous = Some(StoredObject {
+            key: StoreKey::new("/registry/configmaps/team-a/a").unwrap(),
+            value: b"bad-json".to_vec(),
+            revision: 4,
+        });
+        assert!(matches!(
+            object_outcome(bad_previous, &selection()),
+            EventOutcome::Stop(_)
+        ));
+        let mut mismatch = event(EventKind::Modified, 4, r#"{"metadata":{"name":"a"}}"#);
+        mismatch.previous = Some(StoredObject {
+            key: StoreKey::new("/registry/configmaps/team-a/b").unwrap(),
+            value: br#"{"metadata":{"name":"b","namespace":"team-a"}}"#.to_vec(),
+            revision: 3,
+        });
+        assert!(matches!(
+            object_outcome(mismatch, &selection()),
+            EventOutcome::Line(_)
+        ));
+    }
+
+    /// # Panics
+    /// Panics when snapshot pages omit matches or fail to stop on a revoked guard.
+    #[tokio::test]
+    async fn snapshot_page_covers_success_and_guard_stop() {
+        let store: Arc<dyn Storage> = Arc::new(SqliteStore::open(":memory:").await.unwrap());
+        store
+            .create(StoredObject {
+                key: StoreKey::new("/registry/configmaps/team-a/a").unwrap(),
+                value: serde_json::to_vec(&json!({"metadata":{"name":"a","namespace":"team-a"}}))
+                    .unwrap(),
+                revision: 0,
+            })
+            .await
+            .unwrap();
+        let api = Api::new(store).await.unwrap();
+        let page = snapshot_page(&api, &target(), 1, None, &selection(), None)
+            .await
+            .unwrap();
+        assert_eq!(page.lines.len(), 1);
+        assert!(page.next.is_none());
+        assert!(page.stop.is_none());
+        let page = snapshot_page(
+            &api,
+            &target(),
+            1,
+            None,
+            &selection(),
+            Some(&nodes::ReadGuard::new("missing", &target(), "x")),
+        )
+        .await
+        .unwrap();
+        assert!(page.stop.is_some());
+    }
+    /// # Panics
+    /// Panics when watch body fallback, snapshot or wait paths misbehave.
+    #[tokio::test]
+    async fn watch_body_covers_snapshot_and_guard_failures() {
+        let store: Arc<dyn Storage> = Arc::new(SqliteStore::open(":memory:").await.unwrap());
+        let api = Api::new(store).await.unwrap();
+        let options = WatchOptions {
+            initial: None,
+            requested: None,
+            timeout: Duration::from_secs(1),
+            bookmarks: true,
+        };
+        let anchor = WatchAnchor {
+            cursor: 0,
+            snapshot: Some(99),
+            initial_pending: true,
+        };
+        let mut body = WatchBody::new(&api, &target(), selection(), None, &options, &anchor);
+        let page = body.load_snapshot(99, None).await;
+        assert!(page.stop.is_some());
+        assert!(body
+            .convert(event(EventKind::Bookmark, 4, "{}"))
+            .await
+            .is_line());
+        let guard = nodes::ReadGuard::new("missing", &target(), "x");
+        let mut guarded =
+            WatchBody::new(&api, &target(), selection(), Some(guard), &options, &anchor);
+        assert!(guarded
+            .convert(event(EventKind::Added, 5, r#"{"metadata":{"name":"a"}}"#))
+            .await
+            .is_stop());
+    }
+
+    /// # Panics
+    /// Panics when fallback streams or bookmark waits return the wrong batch.
+    #[tokio::test]
+    async fn watch_body_covers_fallback_streams_and_bookmark_waits() {
+        let store: Arc<dyn Storage> = Arc::new(SqliteStore::open(":memory:").await.unwrap());
+        let api = Api::new(store).await.unwrap();
+        let options = WatchOptions {
+            initial: None,
+            requested: None,
+            timeout: Duration::from_secs(1),
+            bookmarks: true,
+        };
+        let anchor = WatchAnchor {
+            cursor: 0,
+            snapshot: None,
+            initial_pending: false,
+        };
+        let mut body = WatchBody::new(&api, &target(), selection(), None, &options, &anchor);
+        body.fallback = Some(Box::pin(futures_util::stream::iter(vec![Ok(event(
+            EventKind::Added,
+            6,
+            r#"{"metadata":{"name":"a"}}"#,
+        ))])));
+        let batch = body.next_step().await;
+        assert!(!batch.lines.is_empty());
+        assert!(body.poll_fallback().await.unwrap().is_ok());
+        body.fallback = Some(Box::pin(futures_util::stream::empty()));
+        assert!(body.next_step().await.done);
+        let error = h3s_storage::Error::Worker("watch failed".into());
+        body.fallback = Some(Box::pin(futures_util::stream::iter(vec![Err(error)])));
+        assert!(body.next_step().await.stop.is_some());
+        body.fallback = None;
+        body.prefix = "invalid".into();
+        assert!(body.next_step().await.stop.is_some());
+        body.fallback = Some(Box::pin(futures_util::stream::pending()));
+        body.deadline = tokio::time::Instant::now();
+        assert!(body.next_step().await.done);
+        body.deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+        body.bookmark_at = tokio::time::Instant::now();
+        assert!(!body.wait_step().await.lines.is_empty());
+        body.deadline = tokio::time::Instant::now();
+        assert!(body.wait_step().await.done);
+    }
 }

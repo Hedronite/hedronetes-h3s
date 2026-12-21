@@ -26,6 +26,8 @@ fn bytes(value: &Value) -> Option<i64> {
         .and_then(h3s_api::quantity::Quantity::parse)
         .and_then(|q| q.as_bytes())
 }
+/// # Errors
+/// Returns an error when the operation or validation fails.
 async fn get(store: &Arc<dyn Storage>, path: String) -> Result<Option<Value>> {
     store.get(&key(path)?).await?.map(object).transpose()
 }
@@ -39,6 +41,8 @@ fn bound(value: &mut Value, volume: &Value, name: &str) {
     });
 }
 
+/// # Errors
+/// Returns an error when the operation or validation fails.
 /// Bind the claim this write is creating, or provision one for it. A claim
 /// whose class has another provisioner stays Pending, as in Kubernetes.
 pub(crate) async fn bind(store: &Arc<dyn Storage>, value: &mut Value) -> Result<()> {

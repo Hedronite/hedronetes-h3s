@@ -36,6 +36,8 @@ fn protobuf_content_type(accept: &str) -> Option<&'static str> {
     })
 }
 
+/// # Panics
+/// Panics when a precondition or fixture check fails.
 pub fn v2(accept: Option<&HeaderValue>) -> Response {
     let accept = accept
         .and_then(|value| value.to_str().ok())

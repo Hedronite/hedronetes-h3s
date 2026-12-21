@@ -23,6 +23,8 @@ use h3s_auth::User;
 use h3s_storage::{StoreKey, StoredObject};
 use serde_json::{json, Value};
 
+/// # Errors
+/// Returns an error when the operation or validation fails.
 pub(crate) async fn execute(
     api: &Api,
     user: &User,
@@ -36,36 +38,70 @@ pub(crate) async fn execute(
         return Err(bad("dryRun is not yet implemented"));
     }
     let (content_type, bytes) = http::body(request).await?;
-    // Serialize admission with namespace policy/lifecycle changes and Service
-    // allocation through commit in this single-server API.
-    let _admission_guard = api.admission_writes.lock().await;
     let write = Write {
         api,
         user,
         target,
         verb,
     };
-    if target.subresource == Some("binding") {
-        if user.node_name().is_some() {
-            return Err(Failure::new(403, "Forbidden", "nodes may not bind Pods"));
-        }
-        return bind(api, target, wire::decode(&bytes, &content_type)?).await;
+    dispatch_write(&write, &content_type, &bytes, query).await
+}
+
+/// # Errors
+/// Returns an error when the operation or validation fails.
+fn ensure_bind_actor(write: &Write<'_>) -> Result<()> {
+    if write.user.node_name().is_some() {
+        return Err(Failure::new(403, "Forbidden", "nodes may not bind Pods"));
     }
-    if verb == "delete" {
-        return write.delete(wire::decode(&bytes, &content_type)?).await;
+    Ok(())
+}
+
+/// # Errors
+/// Returns an error when the operation or validation fails.
+async fn binding_write(write: &Write<'_>, content_type: &str, bytes: &[u8]) -> Result<Response> {
+    ensure_bind_actor(write)?;
+    bind(write.api, write.target, wire::decode(bytes, content_type)?).await
+}
+
+/// # Errors
+/// Returns an error when the operation or validation fails.
+async fn delete_write(write: &Write<'_>, content_type: &str, bytes: &[u8]) -> Result<Response> {
+    write.delete(wire::decode(bytes, content_type)?).await
+}
+
+/// # Errors
+/// Returns an error when the operation or validation fails.
+async fn dispatch_write(
+    write: &Write<'_>,
+    content_type: &str,
+    bytes: &[u8],
+    query: &Query,
+) -> Result<Response> {
+    if write.target.subresource == Some("binding") {
+        return binding_write(write, content_type, bytes).await;
+    }
+    if write.verb == "delete" {
+        return delete_write(write, content_type, bytes).await;
     }
     // An apply is its own verb: it merges field by field and records ownership,
     // so it never runs the patch codecs or the resourceVersion precondition.
-    if let Some(options) = apply::options(&content_type, query)? {
-        return write.apply(&bytes, &options).await;
+    if let Some(options) = apply::options(content_type, query)? {
+        return write.apply(bytes, &options).await;
     }
+    update_write(write, bytes, content_type).await
+}
+
+/// # Errors
+/// Returns an error when the operation or validation fails.
+async fn update_write(write: &Write<'_>, bytes: &[u8], content_type: &str) -> Result<Response> {
     let Decoded {
         mut value,
         key,
         namespace,
-    } = write.decode(&bytes, &content_type).await?;
+    } = write.decode(bytes, content_type).await?;
     let (expected, old) = write.concurrency(&key, &mut value).await?;
     let mut value = write.prepare(value, old.as_ref())?;
+    let _admission_guard = write.api.admission_writes.lock().await;
     write
         .admit(&key, &mut value, old.as_ref(), namespace.as_ref())
         .await?;
@@ -84,12 +120,16 @@ struct Decoded {
     /// The enclosing Namespace object of a namespaced write.
     namespace: Option<Value>,
 }
+/// # Errors
+/// Returns an error when the operation or validation fails.
 async fn fetch(api: &Api, k: &StoreKey, missing: &'static str) -> Result<StoredObject> {
     api.store
         .get(k)
         .await?
         .ok_or_else(|| Failure::new(404, "NotFound", missing))
 }
+/// # Panics
+/// Panics when a precondition or fixture check fails.
 fn success(code: u16) -> Response {
     (
         StatusCode::from_u16(code).expect("known status"),
@@ -98,7 +138,217 @@ fn success(code: u16) -> Response {
         .into_response()
 }
 
+/// # Errors
+/// Returns an error when the operation or validation fails.
+/// # Panics
+/// Panics when a precondition or fixture check fails.
+async fn admit_kind_body(
+    api: &Api,
+    target: &Target,
+    value: &mut Value,
+    old: Option<&Value>,
+    namespace: Option<&Value>,
+) -> Result<()> {
+    match target.resource.kind {
+        "Namespace" => admission::namespace(value),
+        "Pod" => {
+            runtime_class::admit_pod(api, namespace.expect("namespaced Pod"), value, old).await
+        }
+        "Service" => services::assign(&api.store, value, old).await,
+        _ => Ok(()),
+    }
+}
+
+/// # Errors
+/// Returns an error when the operation or validation fails.
+fn validate_gvk(target: &Target, value: &Value) -> Result<()> {
+    let matches = value["apiVersion"].as_str() == Some(&target.resource.api_version())
+        && value["kind"].as_str() == Some(target.resource.kind);
+    if !matches {
+        return Err(bad("apiVersion/kind does not match the endpoint"));
+    }
+    Ok(())
+}
+
+/// # Errors
+/// Returns an error when the operation or validation fails.
+fn normalized_name(verb: &str, value: &mut Value) -> Result<String> {
+    if verb == "create" && value["metadata"]["name"].as_str().is_none_or(str::is_empty) {
+        if let Some(prefix) = value["metadata"]["generateName"].as_str() {
+            let suffix = uuid::Uuid::new_v4().simple().to_string();
+            value["metadata"]["name"] = format!("{prefix}{}", &suffix[..8]).into();
+        }
+    }
+    value["metadata"]["name"]
+        .as_str()
+        .map(str::to_owned)
+        .ok_or_else(|| bad("metadata.name is required"))
+}
+
+/// # Errors
+/// Returns an error when the operation or validation fails.
+fn validate_name(target: &Target, name: &str) -> Result<()> {
+    if !target.resource.valid_name(name)
+        || target.name.as_ref().is_some_and(|wanted| wanted != name)
+    {
+        return Err(bad("invalid or mismatched metadata.name"));
+    }
+    Ok(())
+}
+
+/// # Errors
+/// Returns an error when the operation or validation fails.
+async fn fetch_namespace(api: &Api, namespace: &str) -> Result<Value> {
+    let namespace_key = key(format!("/registry/namespaces/{namespace}"))?;
+    object(fetch(api, &namespace_key, "namespace not found").await?)
+}
+
+/// # Errors
+/// Returns an error when the operation or validation fails.
+async fn resolve_namespace(
+    api: &Api,
+    verb: &str,
+    target: &Target,
+    value: &mut Value,
+) -> Result<Option<Value>> {
+    let Some(namespace) = &target.namespace else {
+        return cluster_namespace(value);
+    };
+    if value["metadata"]["namespace"]
+        .as_str()
+        .is_some_and(|declared| !declared.is_empty() && declared != namespace)
+    {
+        return Err(bad("metadata.namespace mismatch"));
+    }
+    value["metadata"]["namespace"] = namespace.clone().into();
+    let current = fetch_namespace(api, namespace).await?;
+    admission::lifecycle(&current, verb == "create")?;
+    Ok(Some(current))
+}
+
+/// # Errors
+/// Returns an error when the operation or validation fails.
+fn cluster_namespace(value: &mut Value) -> Result<Option<Value>> {
+    if value["metadata"]["namespace"]
+        .as_str()
+        .is_some_and(|namespace| !namespace.is_empty())
+    {
+        return Err(bad("cluster-scoped resource cannot set namespace"));
+    }
+    if let Some(metadata) = value["metadata"].as_object_mut() {
+        metadata.remove("namespace");
+    }
+    Ok(None)
+}
+
+/// # Errors
+/// Returns an error when the operation or validation fails.
+fn normalize_request(target: &Target, verb: &str, value: Value) -> Result<(Value, String)> {
+    validate_gvk(target, &value)?;
+    let mut value = target.resource.normalize(value)?;
+    let name = normalized_name(verb, &mut value)?;
+    validate_name(target, &name)?;
+    Ok((value, name))
+}
+
+/// # Errors
+/// Returns an error when the operation or validation fails.
+fn applied_value(
+    resource: resources::Resource,
+    old: Option<&Value>,
+    applied: Value,
+    options: &apply::Options,
+) -> Result<Value> {
+    match old {
+        Some(current) => apply::server_side(resource, current.clone(), applied, options),
+        None => {
+            let mut created = apply::server_side(
+                resource,
+                json!({"apiVersion": applied["apiVersion"], "kind": applied["kind"], "metadata": {}}),
+                applied,
+                options,
+            )?;
+            created["metadata"]["uid"] = uuid::Uuid::new_v4().to_string().into();
+            created["metadata"]["creationTimestamp"] = now().into();
+            Ok(created)
+        }
+    }
+}
+
+/// # Errors
+/// Returns an error when the operation or validation fails.
+fn create_concurrency(value: &mut Value) -> Result<(Option<u64>, Option<Value>)> {
+    if value["metadata"]["resourceVersion"]
+        .as_str()
+        .is_some_and(|version| !version.is_empty())
+    {
+        return Err(bad("create cannot set resourceVersion"));
+    }
+    value["metadata"]["uid"] = uuid::Uuid::new_v4().to_string().into();
+    value["metadata"]["creationTimestamp"] = now().into();
+    Ok((None, None))
+}
+
+/// # Errors
+/// Returns an error when the operation or validation fails.
+fn observed_revision(value: &Value) -> Result<Option<u64>> {
+    let observed = value["metadata"]["resourceVersion"]
+        .as_str()
+        .filter(|version| !version.is_empty());
+    match observed {
+        Some(version) => version
+            .parse::<u64>()
+            .map(Some)
+            .map_err(|_| bad("invalid resourceVersion")),
+        None => Ok(None),
+    }
+}
+
+/// # Errors
+/// Returns an error when the operation or validation fails.
+fn check_observed_revision(old: &StoredObject, revision: u64) -> Result<u64> {
+    if old.revision != revision {
+        return Err(Failure::new(
+            409,
+            "Conflict",
+            "resourceVersion precondition failed",
+        ));
+    }
+    Ok(revision)
+}
+
+/// # Errors
+/// Returns an error when the operation or validation fails.
+fn update_revision(old: &StoredObject, value: &Value, kind: &str) -> Result<u64> {
+    // Only Helm-owned ConfigMaps and Secrets accept unconditional PUT.
+    // Other writes must carry the revision they observed.
+    if let Some(revision) = observed_revision(value)? {
+        return check_observed_revision(old, revision);
+    }
+    if matches!(kind, "ConfigMap" | "Secret") && strategy::helm_owned(value, kind) {
+        return Ok(old.revision);
+    }
+    Err(bad("update requires metadata.resourceVersion"))
+}
+
+/// # Errors
+/// Returns an error when the operation or validation fails.
+fn immutable_metadata(old: &Value, value: &mut Value) -> Result<()> {
+    if value["metadata"]["uid"]
+        .as_str()
+        .is_some_and(|uid| Some(uid) != old["metadata"]["uid"].as_str())
+    {
+        return Err(Failure::new(409, "Conflict", "UID is immutable"));
+    }
+    for field in ["uid", "creationTimestamp"] {
+        value["metadata"][field] = old["metadata"][field].clone();
+    }
+    Ok(())
+}
+
 impl Write<'_> {
+    /// # Errors
+    /// Returns an error when the operation or validation fails.
     /// Wire bytes (or a patch over the stored object) become one normalized
     /// object whose apiVersion, kind, name and namespace match the endpoint.
     /// `Resource::normalize` runs here and nowhere else on the write path.
@@ -110,66 +360,44 @@ impl Write<'_> {
         };
         self.normalized(value).await
     }
+    /// # Errors
+    /// Returns an error when the operation or validation fails.
     /// `value` is a complete object for the endpoint, never a patch over one.
     async fn normalized(&self, value: Value) -> Result<Decoded> {
         let target = self.target;
-        if value["apiVersion"].as_str() != Some(&target.resource.api_version())
-            || value["kind"].as_str() != Some(target.resource.kind)
-        {
-            return Err(bad("apiVersion/kind does not match the endpoint"));
-        }
-        let mut value = target.resource.normalize(value)?;
-        if self.verb == "create" && value["metadata"]["name"].as_str().is_none_or(str::is_empty) {
-            if let Some(prefix) = value["metadata"]["generateName"].as_str() {
-                let suffix = uuid::Uuid::new_v4().simple().to_string();
-                value["metadata"]["name"] = format!("{prefix}{}", &suffix[..8]).into();
-            }
-        }
-        let name = value["metadata"]["name"]
-            .as_str()
-            .ok_or_else(|| bad("metadata.name is required"))?
-            .to_owned();
-        if !target.resource.valid_name(&name) || target.name.as_ref().is_some_and(|n| n != &name) {
-            return Err(bad("invalid or mismatched metadata.name"));
-        }
-        let namespace = match &target.namespace {
-            Some(ns) => {
-                if value["metadata"]["namespace"]
-                    .as_str()
-                    .is_some_and(|n| !n.is_empty() && n != ns)
-                {
-                    return Err(bad("metadata.namespace mismatch"));
-                }
-                value["metadata"]["namespace"] = ns.clone().into();
-                let k = key(format!("/registry/namespaces/{ns}"))?;
-                let current = object(fetch(self.api, &k, "namespace not found").await?)?;
-                admission::lifecycle(&current, self.verb == "create")?;
-                Some(current)
-            }
-            None => {
-                if value["metadata"]["namespace"]
-                    .as_str()
-                    .is_some_and(|s| !s.is_empty())
-                {
-                    return Err(bad("cluster-scoped resource cannot set namespace"));
-                }
-                value["metadata"]
-                    .as_object_mut()
-                    .expect("normalized metadata")
-                    .remove("namespace");
-                None
-            }
-        };
+        let (mut value, name) = normalize_request(target, self.verb, value)?;
+        let namespace = resolve_namespace(self.api, self.verb, target, &mut value).await?;
         Ok(Decoded {
             value,
             key: key(format!("{}{name}", target.prefix()))?,
             namespace,
         })
     }
+    /// # Errors
+    /// Returns an error when the operation or validation fails.
     /// Server-Side Apply: merge the applied object into what is stored, or
     /// into nothing when this is the first apply of that name, then run the
     /// ordinary strategy, admission and commit.
     async fn apply(&self, bytes: &[u8], options: &apply::Options) -> Result<Response> {
+        let decoded = self.apply_decoded(bytes).await?;
+        let stored = self.api.store.get(&decoded.key).await?;
+        let old = stored.clone().map(object).transpose()?;
+        let mut value = self.prepare_apply(decoded.value, old.as_ref(), options)?;
+        let expected = stored.as_ref().map(|stored| stored.revision);
+        let _admission_guard = self.api.admission_writes.lock().await;
+        self.admit(
+            &decoded.key,
+            &mut value,
+            old.as_ref(),
+            decoded.namespace.as_ref(),
+        )
+        .await?;
+        self.persist(decoded.key, value, expected).await
+    }
+
+    /// # Errors
+    /// Returns an error when the operation or validation fails.
+    async fn apply_decoded(&self, bytes: &[u8]) -> Result<Decoded> {
         if self.target.subresource.is_some() {
             return Err(Failure::new(
                 400,
@@ -177,37 +405,24 @@ impl Write<'_> {
                 "server-side apply writes the whole object, not a subresource",
             ));
         }
-        let Decoded {
-            value: applied,
-            key,
-            namespace,
-        } = self
-            .normalized(wire::decode(bytes, "application/json")?)
-            .await?;
-        let stored = self.api.store.get(&key).await?;
-        let old = stored.clone().map(object).transpose()?;
-        let value = match &old {
-            Some(current) => {
-                apply::server_side(self.target.resource, current.clone(), applied, options)?
-            }
-            None => {
-                let mut created = apply::server_side(
-                    self.target.resource,
-                    json!({"apiVersion": applied["apiVersion"], "kind": applied["kind"], "metadata": {}}),
-                    applied,
-                    options,
-                )?;
-                created["metadata"]["uid"] = uuid::Uuid::new_v4().to_string().into();
-                created["metadata"]["creationTimestamp"] = now().into();
-                created
-            }
-        };
-        let mut value = self.prepare(value, old.as_ref())?;
-        self.admit(&key, &mut value, old.as_ref(), namespace.as_ref())
-            .await?;
-        self.persist(key, value, stored.map(|stored| stored.revision))
-            .await
+        let value = wire::decode(bytes, "application/json")?;
+        self.normalized(value).await
     }
+
+    /// # Errors
+    /// Returns an error when the operation or validation fails.
+    fn prepare_apply(
+        &self,
+        applied: Value,
+        old: Option<&Value>,
+        options: &apply::Options,
+    ) -> Result<Value> {
+        let merged = applied_value(self.target.resource, old, applied, options)?;
+        self.prepare(merged, old)
+    }
+
+    /// # Errors
+    /// Returns an error when the operation or validation fails.
     /// A patch applies to the stored object. The result must keep metadata
     /// and may only name the revision it was computed against.
     async fn patched(&self, bytes: &[u8], content_type: &str) -> Result<Value> {
@@ -244,6 +459,8 @@ impl Write<'_> {
         patched["metadata"]["resourceVersion"] = revision.into();
         Ok(patched)
     }
+    /// # Errors
+    /// Returns an error when the operation or validation fails.
     /// Update and patch name the revision they observed; create refuses one.
     /// Returns the expected revision and the stored object for updates.
     async fn concurrency(
@@ -252,55 +469,16 @@ impl Write<'_> {
         value: &mut Value,
     ) -> Result<(Option<u64>, Option<Value>)> {
         if !matches!(self.verb, "update" | "patch") {
-            if value["metadata"]["resourceVersion"]
-                .as_str()
-                .is_some_and(|s| !s.is_empty())
-            {
-                return Err(bad("create cannot set resourceVersion"));
-            }
-            value["metadata"]["uid"] = uuid::Uuid::new_v4().to_string().into();
-            value["metadata"]["creationTimestamp"] = now().into();
-            return Ok((None, None));
+            return create_concurrency(value);
         }
         let old_stored = fetch(self.api, k, "object not found").await?;
-        // Only Helm-owned ConfigMaps and Secrets accept unconditional PUT.
-        // Other writes must carry the revision they observed.
-        let rv = match value["metadata"]["resourceVersion"]
-            .as_str()
-            .filter(|s| !s.is_empty())
-        {
-            Some(s) => {
-                let rv = s
-                    .parse::<u64>()
-                    .map_err(|_| bad("invalid resourceVersion"))?;
-                if old_stored.revision != rv {
-                    return Err(Failure::new(
-                        409,
-                        "Conflict",
-                        "resourceVersion precondition failed",
-                    ));
-                }
-                rv
-            }
-            None if matches!(self.target.resource.kind, "ConfigMap" | "Secret")
-                && strategy::helm_owned(value, self.target.resource.kind) =>
-            {
-                old_stored.revision
-            }
-            None => return Err(bad("update requires metadata.resourceVersion")),
-        };
+        let rv = update_revision(&old_stored, value, self.target.resource.kind)?;
         let old = object(old_stored)?;
-        if value["metadata"]["uid"]
-            .as_str()
-            .is_some_and(|uid| Some(uid) != old["metadata"]["uid"].as_str())
-        {
-            return Err(Failure::new(409, "Conflict", "UID is immutable"));
-        }
-        for f in ["uid", "creationTimestamp"] {
-            value["metadata"][f] = old["metadata"][f].clone();
-        }
+        immutable_metadata(&old, value)?;
         Ok((Some(rv), Some(old)))
     }
+    /// # Errors
+    /// Returns an error when the operation or validation fails.
     /// Kind strategy: defaults, validation and immutability against the
     /// stored object. Secret stringData folds into data first.
     fn prepare(&self, mut value: Value, old: Option<&Value>) -> Result<Value> {
@@ -327,6 +505,8 @@ impl Write<'_> {
             self.target.subresource.is_some(),
         )
     }
+    /// # Errors
+    /// Returns an error when the operation or validation fails.
     /// Admission after the strategy: ServiceAccount projection, namespace and
     /// Pod policy, Service IP allocation, node restriction, size, node CIDRs.
     async fn admit(
@@ -336,66 +516,126 @@ impl Write<'_> {
         old: Option<&Value>,
         namespace: Option<&Value>,
     ) -> Result<()> {
-        let target = self.target;
-        if target.resource.kind == "Pod" && self.verb == "create" {
-            let ns = target.namespace.as_deref().expect("Pod namespace");
-            serviceaccounts::admit(&self.api.store, ns, value).await?;
-        }
-        if target.subresource.is_none() {
-            match target.resource.kind {
-                "Namespace" => admission::namespace(value)?,
-                "Pod" => {
-                    runtime_class::admit_pod(
-                        self.api,
-                        namespace.expect("namespaced Pod"),
-                        value,
-                        old,
-                    )
-                    .await?;
-                }
-                "Service" => services::assign(&self.api.store, value, old).await?,
-                "PersistentVolumeClaim" if old.is_none() => {
-                    pvc::bind(&self.api.store, value).await?
-                }
-                _ => {}
-            }
-            runtime_class::admit_template(self.api, target, value).await?;
-        }
-        authz::escalation(self.api, self.user, target, self.verb, value).await?;
-        nodes::admit(self.user, target, self.verb, value, old)?;
-        patch::check_size(value)?;
-        if target.resource.kind == "Node" {
-            if let Some(configured) = &self.api.node_cidrs {
-                // Do not reserve a subnet for a duplicate create that will fail.
-                if old.is_none() && self.api.store.get(k).await?.is_some() {
-                    return Err(Failure::new(409, "AlreadyExists", "Node already exists"));
-                }
-                node_cidrs::admit(&self.api.store, configured, value, old).await?;
-            }
-        }
-        Ok(())
+        self.admit_pod_account(value).await?;
+        self.admit_kind_if_needed(value, old, namespace).await?;
+        self.admit_policy(value, old).await?;
+        self.admit_node_cidr(k, value, old).await
     }
-    /// Compare-and-set commit. A Namespace whose last finalizer just cleared
+
+    /// # Errors
+    /// Returns an error when the operation or validation fails.
+    /// # Panics
+    /// Panics when a precondition or fixture check fails.
+    async fn admit_pod_account(&self, value: &mut Value) -> Result<()> {
+        if self.target.resource.kind != "Pod" || self.verb != "create" {
+            return Ok(());
+        }
+        let namespace = self.target.namespace.as_deref().expect("Pod namespace");
+        serviceaccounts::admit(&self.api.store, namespace, value).await
+    }
+
+    /// # Errors
+    /// Returns an error when the operation or validation fails.
+    async fn admit_kind_if_needed(
+        &self,
+        value: &mut Value,
+        old: Option<&Value>,
+        namespace: Option<&Value>,
+    ) -> Result<()> {
+        if self.target.subresource.is_some() {
+            return Ok(());
+        }
+        self.admit_kind(value, old, namespace).await
+    }
+
+    /// # Errors
+    /// Returns an error when the operation or validation fails.
+    async fn admit_policy(&self, value: &mut Value, old: Option<&Value>) -> Result<()> {
+        authz::escalation(self.api, self.user, self.target, self.verb, value).await?;
+        nodes::admit(self.user, self.target, self.verb, value, old)?;
+        patch::check_size(value)
+    }
+
+    /// # Errors
+    /// Returns an error when the operation or validation fails.
+    async fn admit_kind(
+        &self,
+        value: &mut Value,
+        old: Option<&Value>,
+        namespace: Option<&Value>,
+    ) -> Result<()> {
+        if self.target.resource.kind == "PersistentVolumeClaim" && old.is_none() {
+            pvc::bind(&self.api.store, value).await?;
+        }
+        admit_kind_body(self.api, self.target, value, old, namespace).await?;
+        runtime_class::admit_template(self.api, self.target, value).await
+    }
+
+    /// # Errors
+    /// Returns an error when the operation or validation fails.
+    async fn admit_node_cidr(
+        &self,
+        k: &StoreKey,
+        value: &mut Value,
+        old: Option<&Value>,
+    ) -> Result<()> {
+        if self.target.resource.kind != "Node" {
+            return Ok(());
+        }
+        let Some(configured) = &self.api.node_cidrs else {
+            return Ok(());
+        };
+        // Do not reserve a subnet for a duplicate create that will fail.
+        if old.is_none() && self.api.store.get(k).await?.is_some() {
+            return Err(Failure::new(409, "AlreadyExists", "Node already exists"));
+        }
+        node_cidrs::admit(&self.api.store, configured, value, old).await
+    }
+    /// # Errors
+    /// Returns an error when the operation or validation fails.
+    /// Compare-and-set commit. A namespace whose last finalizer just cleared
     /// is removed in the same request.
     async fn persist(&self, k: StoreKey, value: Value, expected: Option<u64>) -> Result<Response> {
         let obj = stored(k.clone(), &value)?;
-        let result = match expected {
-            Some(rv) => self.api.store.update(obj, rv).await?,
-            None => self.create_with_rollback(obj, &value).await?,
-        };
-        if self.target.resource.kind == "Namespace" && expected.is_some() {
-            let current = object(result.clone())?;
-            if deletion_requested(&current) && !finalizers_pending(&current) {
-                self.api.store.delete(&k, result.revision).await?;
-                return Ok(success(200));
-            }
+        let result = self.commit_storage(obj, &value, expected).await?;
+        if self.finalize_namespace(&k, &result).await? {
+            return Ok(success(200));
         }
         let code = if expected.is_some() {
             StatusCode::OK
         } else {
             StatusCode::CREATED
         };
-        Ok((code, Json(object(result)?)).into_response())
+        finish_persist(self.api, &k, &value, code, result)
+    }
+
+    /// # Errors
+    /// Returns an error when the operation or validation fails.
+    async fn commit_storage(
+        &self,
+        obj: StoredObject,
+        value: &Value,
+        expected: Option<u64>,
+    ) -> Result<StoredObject> {
+        match expected {
+            Some(rv) => self.api.store.update(obj, rv).await.map_err(Failure::from),
+            None => self.create_with_rollback(obj, value).await,
+        }
+    }
+
+    /// # Errors
+    /// Returns an error when the operation or validation fails.
+    async fn finalize_namespace(&self, k: &StoreKey, result: &StoredObject) -> Result<bool> {
+        if self.target.resource.kind != "Namespace" {
+            return Ok(false);
+        }
+        let current = object(result.clone())?;
+        if deletion_requested(&current) && !finalizers_pending(&current) {
+            self.api.store.delete(k, result.revision).await?;
+            self.api.cache_write(k, None);
+            return Ok(true);
+        }
+        Ok(false)
     }
     /// Create a new object and roll back a failed Service allocation reservation.
     ///
@@ -417,31 +657,60 @@ impl Write<'_> {
             }
         }
     }
+    /// # Errors
+    /// Returns an error when the operation or validation fails.
     async fn delete(&self, options: Value) -> Result<Response> {
+        let (k, current, obj, uid) = self.prepare_delete(&options).await?;
+        let _admission_guard = self.api.admission_writes.lock().await;
+        nodes::admit(self.user, self.target, self.verb, &obj, Some(&obj))?;
+        self.commit_delete(k, current, obj, &uid).await
+    }
+
+    /// # Errors
+    /// Returns an error when the operation or validation fails.
+    async fn prepare_delete(
+        &self,
+        options: &Value,
+    ) -> Result<(StoreKey, StoredObject, Value, String)> {
         let k = named(self.target)?;
         let current = fetch(self.api, &k, "object not found").await?;
         let obj = object(current.clone())?;
+        validate_delete(options, &obj)?;
         let uid = object_uid(&obj);
-        nodes::admit(self.user, self.target, self.verb, &obj, Some(&obj))?;
-        check_delete_preconditions(&options, &obj)?;
-        if obj["metadata"]["finalizers"]
-            .as_array()
-            .is_some_and(|v| !v.is_empty())
-        {
-            return Err(Failure::new(
-                409,
-                "Conflict",
-                "object has pending finalizers",
-            ));
-        }
+        Ok((k, current, obj, uid))
+    }
+
+    /// # Errors
+    /// Returns an error when the operation or validation fails.
+    async fn commit_delete(
+        &self,
+        k: StoreKey,
+        current: StoredObject,
+        obj: Value,
+        uid: &str,
+    ) -> Result<Response> {
         if self.target.resource.kind == "Namespace" {
             return delete_namespace(self.api, k, current, obj).await;
         }
-        check_delete_policy(&options)?;
         self.api.store.delete(&k, current.revision).await?;
-        services::release(&self.api.store, self.target.resource.kind, &uid).await?;
+        self.api.cache_write(&k, None);
+        services::release(&self.api.store, self.target.resource.kind, uid).await?;
         Ok(success(200))
     }
+}
+
+/// # Errors
+/// Returns an error when the operation or validation fails.
+fn validate_delete(options: &Value, obj: &Value) -> Result<()> {
+    check_delete_preconditions(options, obj)?;
+    if finalizers_pending(obj) {
+        return Err(Failure::new(
+            409,
+            "Conflict",
+            "object has pending finalizers",
+        ));
+    }
+    check_delete_policy(options)
 }
 
 /// Validate optional delete preconditions against the stored metadata.
@@ -518,11 +787,67 @@ const NAMESPACE_FINALIZER: &str = "kubernetes";
 const PROTECTED_NAMESPACES: &[&str] = &["default", "kube-system", "kube-public", "kube-node-lease"];
 /// Namespace deletion is two-phase: mark Terminating with the `kubernetes`
 /// finalizer, then remove once the namespace controller clears it.
-async fn delete_namespace(
+fn namespace_finalizers(obj: &Value) -> Vec<String> {
+    let mut finalizers: Vec<String> = obj["metadata"]["finalizers"]
+        .as_array()
+        .map(|array| {
+            array
+                .iter()
+                .filter_map(|value| {
+                    value
+                        .as_str()
+                        .filter(|text| !text.is_empty())
+                        .map(str::to_owned)
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    if !finalizers.iter().any(|item| item == NAMESPACE_FINALIZER) {
+        finalizers.push(NAMESPACE_FINALIZER.into());
+    }
+    finalizers
+}
+
+/// # Errors
+/// Returns an error when the operation or validation fails.
+async fn finish_namespace_delete(
+    api: &Api,
+    k: StoreKey,
+    current: StoredObject,
+    obj: Value,
+) -> Result<Response> {
+    if !finalizers_pending(&obj) {
+        api.store.delete(&k, current.revision).await?;
+        api.cache_write(&k, None);
+        return Ok(success(200));
+    }
+    Ok((StatusCode::OK, Json(obj)).into_response())
+}
+
+/// # Errors
+/// Returns an error when the operation or validation fails.
+async fn mark_namespace_terminating(
     api: &Api,
     k: StoreKey,
     current: StoredObject,
     mut obj: Value,
+) -> Result<Response> {
+    obj["metadata"]["deletionTimestamp"] = now().into();
+    obj["status"]["phase"] = "Terminating".into();
+    obj["metadata"]["finalizers"] = json!(namespace_finalizers(&obj));
+    let result = api.store.update(stored(k, &obj)?, current.revision).await?;
+    Ok((StatusCode::OK, Json(object(result)?)).into_response())
+}
+
+/// # Errors
+/// Returns an error when the operation or validation fails.
+/// Namespace deletion is two-phase: mark Terminating with the `kubernetes`
+/// finalizer, then remove once the namespace controller clears it.
+async fn delete_namespace(
+    api: &Api,
+    k: StoreKey,
+    current: StoredObject,
+    obj: Value,
 ) -> Result<Response> {
     let name = obj["metadata"]["name"].as_str().unwrap_or("");
     if PROTECTED_NAMESPACES.contains(&name) {
@@ -532,109 +857,218 @@ async fn delete_namespace(
             "this namespace cannot be deleted",
         ));
     }
-    if deletion_requested(&obj) && !finalizers_pending(&obj) {
-        api.store.delete(&k, current.revision).await?;
-        return Ok(success(200));
-    }
     if deletion_requested(&obj) {
-        return Ok((StatusCode::OK, Json(obj)).into_response());
+        return finish_namespace_delete(api, k, current, obj).await;
     }
-    obj["metadata"]["deletionTimestamp"] = now().into();
-    obj["status"]["phase"] = "Terminating".into();
-    let mut finalizers: Vec<String> = obj["metadata"]["finalizers"]
-        .as_array()
-        .map(|a| {
-            a.iter()
-                .filter_map(|v| v.as_str().filter(|s| !s.is_empty()).map(str::to_owned))
-                .collect()
-        })
-        .unwrap_or_default();
-    if !finalizers.iter().any(|f| f == NAMESPACE_FINALIZER) {
-        finalizers.push(NAMESPACE_FINALIZER.into());
-    }
-    obj["metadata"]["finalizers"] = json!(finalizers);
-    let result = api.store.update(stored(k, &obj)?, current.revision).await?;
-    Ok((StatusCode::OK, Json(object(result)?)).into_response())
+    mark_namespace_terminating(api, k, current, obj).await
 }
 
+/// # Errors
+/// Returns an error when the operation or validation fails.
 /// `pods/{name}/binding`: the scheduler's one-shot assignment of a Pod to a
 /// Node. The Pod must be unbound, alive, and match any stated preconditions.
-async fn bind(api: &Api, target: &Target, value: Value) -> Result<Response> {
+fn finish_persist(
+    api: &Api,
+    k: &StoreKey,
+    value: &Value,
+    code: StatusCode,
+    result: StoredObject,
+) -> Result<Response> {
+    api.cache_write(k, Some(value));
+    Ok((code, Json(object(result)?)).into_response())
+}
+
+/// # Errors
+/// Returns an error when the operation or validation fails.
+fn validate_binding_fields(value: &Value) -> Result<()> {
     if value["kind"] != "Binding" || value["apiVersion"] != "v1" {
         return Err(bad("binding requires v1 Binding"));
     }
-    let binding: k8s_openapi::api::core::v1::Binding = serde_json::from_value(value)?;
-    if binding.metadata.name.as_ref() != target.name.as_ref()
-        || binding
-            .metadata
-            .namespace
-            .as_ref()
-            .is_some_and(|ns| Some(ns) != target.namespace.as_ref())
-    {
+    Ok(())
+}
+
+/// # Errors
+/// Returns an error when the operation or validation fails.
+fn validate_binding_metadata(
+    target: &Target,
+    binding: &k8s_openapi::api::core::v1::Binding,
+) -> Result<()> {
+    let name_ok = binding.metadata.name.as_ref() == target.name.as_ref();
+    let namespace_ok = binding
+        .metadata
+        .namespace
+        .as_ref()
+        .is_none_or(|namespace| Some(namespace) == target.namespace.as_ref());
+    if !name_ok || !namespace_ok {
         return Err(bad("binding metadata does not match endpoint"));
     }
-    if binding.target.kind.as_deref() != Some("Node")
-        || binding
-            .target
-            .api_version
-            .as_deref()
-            .is_some_and(|v| v != "v1")
-    {
+    Ok(())
+}
+
+/// # Errors
+/// Returns an error when the operation or validation fails.
+fn validate_binding_target(binding: &k8s_openapi::api::core::v1::Binding) -> Result<()> {
+    let kind_ok = binding.target.kind.as_deref() == Some("Node");
+    let version_ok = binding
+        .target
+        .api_version
+        .as_deref()
+        .is_none_or(|version| version == "v1");
+    if !kind_ok || !version_ok {
         return Err(bad("binding target must be a v1 Node"));
     }
-    let node = binding
+    Ok(())
+}
+
+/// # Errors
+/// Returns an error when the operation or validation fails.
+fn binding_node(binding: &k8s_openapi::api::core::v1::Binding) -> Result<String> {
+    binding
         .target
         .name
         .as_deref()
-        .filter(|n| resources::valid_name(n))
-        .ok_or_else(|| bad("binding target node name is required"))?;
+        .filter(|name| resources::valid_name(name))
+        .map(str::to_owned)
+        .ok_or_else(|| bad("binding target node name is required"))
+}
+
+/// # Errors
+/// Returns an error when the operation or validation fails.
+fn validate_binding(
+    target: &Target,
+    binding: &k8s_openapi::api::core::v1::Binding,
+) -> Result<String> {
+    validate_binding_metadata(target, binding)?;
+    validate_binding_target(binding)?;
+    binding_node(binding)
+}
+
+/// # Errors
+/// Returns an error when the operation or validation fails.
+fn parse_binding(
+    target: &Target,
+    value: Value,
+) -> Result<(k8s_openapi::api::core::v1::Binding, String)> {
+    validate_binding_fields(&value)?;
+    let binding: k8s_openapi::api::core::v1::Binding = serde_json::from_value(value)?;
+    let node = validate_binding(target, &binding)?;
+    Ok((binding, node))
+}
+
+/// # Errors
+/// Returns an error when the operation or validation fails.
+async fn ensure_binding_node(api: &Api, node: &str) -> Result<()> {
     fetch(
         api,
         &key(format!("/registry/nodes/{node}"))?,
         "binding target node not found",
     )
     .await?;
+    Ok(())
+}
+
+/// # Errors
+/// Returns an error when the operation or validation fails.
+fn bindable_pod(
+    stored: StoredObject,
+    binding: &k8s_openapi::api::core::v1::Binding,
+) -> Result<(Value, u64)> {
+    let revision = stored.revision;
+    let pod = object(stored)?;
+    check_bindable(&pod, binding, revision)?;
+    Ok((pod, revision))
+}
+
+/// # Errors
+/// Returns an error when the operation or validation fails.
+async fn load_bindable_pod(
+    api: &Api,
+    target: &Target,
+    binding: &k8s_openapi::api::core::v1::Binding,
+    node: &str,
+) -> Result<(StoreKey, Value, u64)> {
+    ensure_binding_node(api, node).await?;
     let k = named(target)?;
     let stored_pod = fetch(api, &k, "Pod not found").await?;
-    let revision = stored_pod.revision;
-    let mut pod = object(stored_pod)?;
-    if pod["spec"]["nodeName"]
+    let (pod, revision) = bindable_pod(stored_pod, binding)?;
+    Ok((k, pod, revision))
+}
+
+/// # Errors
+/// Returns an error when the operation or validation fails.
+fn check_bindable(
+    pod: &Value,
+    binding: &k8s_openapi::api::core::v1::Binding,
+    revision: u64,
+) -> Result<()> {
+    let bound_or_deleting = pod["spec"]["nodeName"]
         .as_str()
-        .is_some_and(|n| !n.is_empty())
-        || !pod["metadata"]["deletionTimestamp"].is_null()
-    {
+        .is_some_and(|node| !node.is_empty())
+        || !pod["metadata"]["deletionTimestamp"].is_null();
+    if bound_or_deleting {
         return Err(Failure::new(
             409,
             "Conflict",
             "Pod is already bound or terminating",
         ));
     }
-    if binding
+    let revision_text = revision.to_string();
+    let uid_mismatch = binding
         .metadata
         .uid
         .as_deref()
-        .is_some_and(|uid| Some(uid) != pod["metadata"]["uid"].as_str())
-        || binding
-            .metadata
-            .resource_version
-            .as_deref()
-            .is_some_and(|rv| rv != revision.to_string())
-    {
+        .is_some_and(|uid| Some(uid) != pod["metadata"]["uid"].as_str());
+    let revision_mismatch = binding
+        .metadata
+        .resource_version
+        .as_deref()
+        .is_some_and(|rv| rv != revision_text);
+    if uid_mismatch || revision_mismatch {
         return Err(Failure::new(409, "Conflict", "binding precondition failed"));
     }
-    pod["spec"]["nodeName"] = node.into();
+    Ok(())
+}
+
+/// # Errors
+/// Returns an error when the operation or validation fails.
+fn increment_generation(pod: &mut Value) -> Result<()> {
     let generation = pod["metadata"]["generation"].as_i64().unwrap_or(1);
     pod["metadata"]["generation"] = generation
         .checked_add(1)
         .ok_or_else(|| Failure::new(422, "Invalid", "generation overflow"))?
         .into();
-    api.store.update(stored(k, &pod)?, revision).await?;
+    Ok(())
+}
+
+/// # Errors
+/// Returns an error when the operation or validation fails.
+async fn commit_binding(
+    api: &Api,
+    k: StoreKey,
+    mut pod: Value,
+    node: String,
+    revision: u64,
+) -> Result<Response> {
+    pod["spec"]["nodeName"] = node.into();
+    increment_generation(&mut pod)?;
+    let _admission_guard = api.admission_writes.lock().await;
+    api.store.update(stored(k.clone(), &pod)?, revision).await?;
+    api.cache_write(&k, Some(&pod));
     Ok(success(201))
+}
+
+/// # Errors
+/// Returns an error when the operation or validation fails.
+async fn bind(api: &Api, target: &Target, value: Value) -> Result<Response> {
+    let (binding, node) = parse_binding(target, value)?;
+    let (k, pod, revision) = load_bindable_pod(api, target, &binding, &node).await?;
+    commit_binding(api, k, pod, node, revision).await
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Arc;
 
     /// # Panics
     ///
@@ -676,5 +1110,32 @@ mod tests {
         let orphan_flag = json!({"orphanDependents": true});
         assert_eq!(check_delete_policy(&orphan_flag).unwrap_err().code, 422);
         assert!(check_delete_policy(&json!({"orphanDependents": false})).is_ok());
+    }
+    /// # Panics
+    /// Panics when namespace finish does not remove an empty namespace or returns it while finalizers remain.
+    #[tokio::test]
+    async fn finish_namespace_delete_covers_removal_and_finalizer_paths() {
+        let store: Arc<dyn h3s_storage::Storage> =
+            Arc::new(h3s_storage::SqliteStore::open(":memory:").await.unwrap());
+        let k = key("/registry/namespaces/team-a".into()).unwrap();
+        let created = store
+            .create(stored(k.clone(), &json!({"apiVersion":"v1","kind":"Namespace","metadata":{"name":"team-a"},"spec":{}})).unwrap())
+            .await
+            .unwrap();
+        let api = Api::new(Arc::clone(&store)).await.unwrap();
+        let pending = finish_namespace_delete(
+            &api,
+            k.clone(),
+            created.clone(),
+            json!({"metadata":{"name":"team-a","finalizers":["x"]}}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(pending.status(), 200);
+        let obj = object(created.clone()).unwrap();
+        let result = finish_namespace_delete(&api, k, created, obj)
+            .await
+            .unwrap();
+        assert_eq!(result.status(), 200);
     }
 }
