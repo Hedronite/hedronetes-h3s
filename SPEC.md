@@ -791,8 +791,9 @@ sudo integration/install-runtime.sh --prefix /opt/hedronetes/runtime \
 h3s server
 
 # multi-server Postgres store (shipped; one primary, two or more servers with
-# v0.13.0 HA — etcd, MySQL and Xline are not implemented)
-h3s server --store=postgres --datastore-endpoint postgres://registry:5432/h3s
+# v0.13.0 HA and v0.14.0 TLS — etcd, MySQL and Xline are not implemented)
+h3s server --store=postgres --datastore-endpoint "postgres://registry@db.internal:5432/h3s?sslmode=verify-full" \
+  --datastore-ca-file /etc/hedronetes/postgres-ca.crt
 h3s server --store=postgres --datastore-endpoint postgres://registry:5432/h3s --token "$TOKEN"
 
 # worker
@@ -919,7 +920,8 @@ second versioning axis.
 | **v0.11.1** (shipped, tag) | Postgres one-primary store, plus `h3s token rotate`, `h3s backup`, and `h3s restore` | the store half of “v0.3 — HA and hardening”, and the durability commands; the HA half stays reserved |
 | **v0.12.0** (shipped, tag) | GC maintenance + Rust-TOPS 0.7.0 + `RuntimeClass` + Cloud Hypervisor microVMs | the microVM and runtime-handler slice before the HA/conformance milestone |
 | **v0.13.0** (shipped, tag) | **`KP-38` Multi-Server HA + `NodeRestriction` hardening** — Postgres CAS/PKI/read-replica refusal, Lease leader election, multi-endpoint agent failover + WSS tunnel fanout, live 3-server proof | the HA control-plane slice before `v1.0.0` release automation, conformance and soak |
-| **v1.0.0** (reserved) | **M2** — conformance/soak/release milestone: official Kubernetes conformance, musl release automation (`KP-39`), Sonobuoy (`KP-41`), soak (`KP-42`), remaining security baseline (no Raft or read-replica auto-promotion; etcd/MySQL/Xline not implemented) | the rest of “v0.3 — HA and hardening” merged with the old “v1.0” conformance list |
+| **v0.14.0** (shipped, tag) | **`KP-39` static `musl` attested releases + `KP-42` soak slice + GKE join** — external lazy runtime installer, native Postgres `rustls` TLS (`--datastore-ca-file`, `sslmode`), `h3s agent --kubeconfig` for stock Kubernetes/GKE Standard `v1.34`, `--max-nodes` (`1..=192`), live GKE Standard `v1.34` join and GCE 3-server HA/TLS soak proofs (2 agents + 3 servers) | the release-artifact, TLS and soak slice before `v1.0.0` conformance |
+| **v1.0.0** (reserved) | **M2** — conformance/50-node soak milestone: official Kubernetes conformance (`KP-41` Sonobuoy `v1.34`), 50-node soak, remaining security baseline (no Raft or read-replica auto-promotion; etcd/MySQL/Xline not implemented) | the rest of “v0.3 — HA and hardening” merged with the old “v1.0” conformance list |
 
 ### v0.9.0 — M1 subset (shipped)
 
@@ -1060,6 +1062,59 @@ Shipped on `e64c14c4fa9b00035a6f65fcf2ef974ed354464c`, merged in PR #71 on
   musl release automation (`KP-39`), no Sonobuoy (`KP-41`), no soak (`KP-42`),
   and no Firecracker, `libkrun` or macOS `h3s agent`.
 
+### v0.14.0 — KP-39 static releases, Postgres TLS, GKE join and KP-42 soak slice (shipped)
+
+- **Static `musl` attested releases (`KP-39`):** GitHub Releases publish
+  static `musl` Linux `amd64` and `arm64` binaries (`h3s-v<version>-linux-amd64`,
+  `h3s-v<version>-linux-arm64`) with `SHA256SUMS` and GitHub build-provenance
+  attestations (`gh attestation verify`). The binary embeds no runtime;
+  `integration/install-runtime.sh` is the opt-in, checksum-verified external
+  installer for containerd `2.3.5`, seccomp/cgroup-v2 youki `0.7.0`, CNI and
+  Flannel CNI (`docs/runtime-install.md`).
+- **Native Postgres TLS:** `tokio-postgres-rustls` with the workspace
+  `rustls`/`aws-lc-rs` provider, `--datastore-ca-file` (or config YAML), and
+  DSN `sslmode=disable|require|verify-ca|verify-full` (absent defaults to
+  `verify-full` with a CA file, otherwise `disable`; no silent downgrade;
+  `disable` rejected with a CA file). `verify-full` is recommended for HA.
+- **Stock-Kubernetes / GKE Standard join:** `h3s agent --kubeconfig <path>`
+  joins an existing Kubernetes/GKE Standard `v1.34` cluster using a standard
+  approved node CSR (`kubernetes.io/kube-apiserver-client-kubelet`,
+  `system:node:<name>`, `system:nodes`); no h3s server, token, serving
+  certificate flow, cluster CA private key, or `/v1-h3s` route is used. Reports
+  `status.nodeInfo` and `--node-labels`; Lease `renewTime` uses RFC 3339
+  microsecond precision; bound `TokenRequest`s include
+  `boundObjectRef.apiVersion: v1` and omit `audiences` by default so the
+  cluster issuer supplies its default audience. See `docs/gke-join.md`.
+- **Boundaries:** GKE Standard only (not Autopilot); no GKE CNI, kube-proxy or
+  cluster DNS integration (`--service-proxy-nft` stays off); native
+  `restricted-v1` Pod subset only (GKE system DaemonSet Pods outside it remain
+  unsynced); no public-GKE Konnectivity `kubectl logs`/`exec` path (use local
+  `crictl` on the node). Not Kubernetes conformance and not `v1.0.0`.
+- **`--max-nodes`:** `h3s server --max-nodes <1..=192>` (`max-nodes` in
+  `config.yaml`, default `64`) bounds registered nodes.
+- **Live proofs:** GKE Standard `1.34.13` join registered `Ready=True` with
+  `nodeInfo` and `h3s.hedronite.io/role=agentic`, renewed Lease across restart,
+  logged zero `/v1-h3s` lines, and ran a GKE-scheduled `restricted-v1` Pod
+  reading ConfigMap/Secret data with a GKE-issued bound ServiceAccount JWT. The
+  GCE proof ran 3 `h3s server` VMs on one Postgres `18.7` primary with
+  `sslmode=verify-full` (`ssl=t`, `TLSv1.3` on all three connections) plus 2
+  `h3s agent` VMs joined to the three server endpoints:
+  - Idle RSS (60 s, excluding containerd/youki/workloads): server medians
+    `24,542` / `19,740` / `19,742` KiB; agent medians `16,752` / `16,640` KiB;
+    single-node server+agent median sum **35.6 MiB** against the `<= 250 MiB`
+    target.
+  - Leader failover: three `kill -9` cycles took over in **11,443 ms**,
+    **11,703 ms**, and **10,811 ms** (`leaseTransitions` `1 -> 4`); surviving
+    `/readyz` and node `proxy/healthz` stayed `ok`.
+  - Churn soak (`integration/soak/gce-soak.sh`, 660 s churn + 120 s settle):
+    **299 operations, 299 successes, 0 errors**; Pod Ready latency p50
+    **4,454 ms**, p95 **5,123 ms**, max **6,124 ms**; worst measured
+    server+agent peak RSS sum **41.8 MiB**.
+  - Tested topology is **2 agents + 3 HA servers** — not a 50-node soak, not
+    Kubernetes conformance.
+- **Not in this release:** Firecracker, `libkrun`, macOS `h3s agent`, official
+  Kubernetes conformance (`KP-41` Sonobuoy), 50-node soak, and `v1.0.0`.
+
 ### v1.0.0 — M2 (reserved; contains the old “v0.3” and “v1.0” scopes)
 
 Not shipped. Nothing below is present tense.
@@ -1071,14 +1126,17 @@ Not shipped. Nothing below is present tense.
   hardening slices. Server-Side Apply, Geode secrets encryption, and Traefik
   and ServiceLB shipped in v0.11.0; bound ServiceAccount tokens in v0.10.0.
 - Full Kubernetes conformance at the k3s bar for the pinned minor;
-  official conformance runs, not claims.
-- musl static release binaries, amd64 + arm64. Offline `h3s backup`,
+  official conformance runs (`KP-41` Sonobuoy `v1.34`), not claims.
+- musl static release binaries, `amd64` + `arm64`, and the external lazy
+  runtime installer shipped in v0.14.0 (`KP-39`). Offline `h3s backup`,
   `h3s restore`, and the written upgrade sentence shipped in v0.11.1.
-- Soak: 50 nodes, not 5,000.
+- Soak: 50 nodes, not 5,000. The v0.14.0 `KP-42` slice proves 2 agents + 3 HA
+  servers with 11-minute churn and 2-minute settle; it is not a 50-node run.
 - Security baseline in §15 complete.
 - Idle single-node server+agent target: **≤ 250 MB RSS** excluding
   containerd and workloads (aspirational vs k3s ~300–500 MB after GOGC
-  games). Publish the measured number; do not invent it.
+  games). Publish the measured number; do not invent it. Measured on GCE in
+  v0.14.0: server+agent median **35.6 MiB** idle; churn peak sum **41.8 MiB**.
 
 **DoD:** kill one server, `kubectl` still works, agents stay Ready.
 

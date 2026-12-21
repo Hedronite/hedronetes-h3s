@@ -3,6 +3,69 @@
 All notable changes to h3s are recorded here. The version is the git tag,
 the Cargo workspace version, and `h3s --version`.
 
+## 0.14.0 — 2026-12-20
+
+Compatible additions on 0.x. Not Kubernetes conformance. Not `v1.0.0`.
+
+### Added
+
+- **Static `musl` attested releases (`KP-39`):** GitHub Releases publish
+  static `musl` Linux `amd64` and `arm64` binaries
+  (`h3s-v<version>-linux-amd64`, `h3s-v<version>-linux-arm64`) with
+  `SHA256SUMS` and build-provenance attestations (`gh attestation verify`). The
+  binary embeds no runtime; `integration/install-runtime.sh` is the opt-in,
+  checksum-verified external installer for containerd `2.3.5`, a
+  seccomp/cgroup-v2 youki `0.7.0`, CNI and Flannel CNI
+  (`docs/runtime-install.md`).
+- **Native Postgres TLS:** `tokio-postgres-rustls` with the workspace
+  `rustls`/`aws-lc-rs` provider, `--datastore-ca-file` (and
+  `datastore-ca-file` in `config.yaml`), and DSN
+  `sslmode=disable|require|verify-ca|verify-full` (absent defaults to
+  `verify-full` with a CA file, otherwise `disable`; no silent downgrade).
+- **Stock-Kubernetes / GKE Standard join (`h3s agent --kubeconfig`):** join an
+  existing Kubernetes or GKE Standard `v1.34` cluster with an approved
+  `kubernetes.io/kube-apiserver-client-kubelet` node CSR and `0600` kubeconfig
+  — no h3s server, token, serving-certificate flow, cluster CA private key or
+  `/v1-h3s` route. Reports `status.nodeInfo` and `--node-labels`; Lease
+  `renewTime` uses RFC 3339 microsecond precision; bound `TokenRequest`s send
+  `boundObjectRef.apiVersion: v1` and omit `audiences` by default so the
+  cluster issuer supplies its default audience. Guide: `docs/gke-join.md`.
+- **`--max-nodes`:** `h3s server --max-nodes <1..=192>` (`max-nodes` in
+  `config.yaml`, default `64`) bounds registered nodes.
+- **Live proofs:** GKE Standard `1.34.13` external-VM join (`Ready=True`,
+  `nodeInfo`, `h3s.hedronite.io/role=agentic`, Lease renewal across restart,
+  zero `/v1-h3s` log lines, GKE-scheduled `restricted-v1` Pod reading
+  ConfigMap/Secret data with a GKE-issued bound ServiceAccount JWT) and a GCE
+  3-server HA + Postgres `18.7` TLS `verify-full` soak proof (`ssl=t`,
+  `TLSv1.3` on all three connections) with 2 agents:
+  - Idle RSS (60 s, excluding containerd/youki/workloads): server medians
+    `24,542` / `19,740` / `19,742` KiB; agent medians `16,752` / `16,640` KiB;
+    single-node server+agent median sum **35.6 MiB** vs `<= 250 MiB` target.
+  - Leader failover: three `kill -9` cycles took over in **11,443 ms**,
+    **11,703 ms**, and **10,811 ms** (`leaseTransitions` `1 -> 4`); surviving
+    `/readyz` and node `proxy/healthz` stayed `ok`.
+  - Churn soak (660 s churn + 120 s quiet settle): **299 operations, 299
+    successes, 0 errors**; Pod Ready p50 **4,454 ms**, p95 **5,123 ms**, max
+    **6,124 ms**; worst measured server+agent peak RSS sum **41.8 MiB**.
+    Reusable script: `integration/soak/gce-soak.sh`.
+  - Tested topology is **2 agents + 3 HA servers**, not a 50-node soak.
+
+### Changed
+
+- Workspace and member Cargo pins bumped from `0.13.0` to `0.14.0`; `h3s
+  --version` reports `h3s 0.14.0`.
+- README, SPEC §16, `docs/ha-control-plane.md` and `docs/gke-join.md` updated
+  with measured 0.14.0 results and honest boundaries.
+
+### Not in this release
+
+No GKE Autopilot, no GKE CNI/Service proxy/cluster DNS integration on the
+external node, no public-GKE Konnectivity `kubectl logs`/`exec` path, no
+Firecracker, no `libkrun`, no macOS `h3s agent`, no official Kubernetes
+conformance (`KP-41` Sonobuoy), no 50-node soak, no read-replica
+auto-promotion, no Postgres `LISTEN/NOTIFY` watch cache, no
+`certificates.k8s.io/v1` CSR API, and no crates.io upload.
+
 ## 0.13.0 — 2026-12-20
 
 Compatible additions on 0.x. Not Kubernetes conformance. Not `v1.0.0`.
