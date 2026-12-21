@@ -11,7 +11,7 @@ use async_trait::async_trait;
 use rusqlite::{
     params, Connection, OpenFlags, OptionalExtension, Transaction, TransactionBehavior,
 };
-use tokio::sync::Semaphore;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use crate::rows::{
     decode_change_row, decode_pre_image, decode_row_value, is_secret_key, RawChange,
@@ -153,35 +153,71 @@ async fn run_single<T: Send + 'static>(
 
 /// # Errors
 /// Returns an error when the storage operation or validation fails.
+fn pop_reader(pool: &PoolState) -> Result<Connection> {
+    let mut idle = pool
+        .idle
+        .lock()
+        .map_err(|error| Error::Worker(format!("sqlite reader pool poisoned: {error}")))?;
+    idle.pop()
+        .ok_or_else(|| Error::Worker("sqlite reader pool has no connection".into()))
+}
+
+fn return_reader(pool: &PoolState, connection: Connection) {
+    pool.idle
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .push(connection);
+}
+
+/// Keeps a checked-out reader connection owned by the blocking task. Dropping
+/// the guard (on normal return, cancellation or panic) returns the connection
+/// before releasing its semaphore permit.
+struct ReturnReader {
+    pool: Arc<PoolState>,
+    connection: Option<Connection>,
+    _permit: OwnedSemaphorePermit,
+}
+
+impl ReturnReader {
+    /// # Errors
+    /// Returns an error when the reader guard has lost its connection or `f` fails.
+    fn run<T>(mut self, f: impl FnOnce(&mut Connection) -> Result<T>) -> Result<T> {
+        let Some(connection) = self.connection.as_mut() else {
+            return Err(Error::Worker(
+                "sqlite reader guard missing connection".into(),
+            ));
+        };
+        f(connection)
+    }
+}
+
+impl Drop for ReturnReader {
+    fn drop(&mut self) {
+        if let Some(connection) = self.connection.take() {
+            return_reader(&self.pool, connection);
+        }
+    }
+}
+
+/// # Errors
+/// Returns an error when the storage operation or validation fails.
 async fn run_pool<T: Send + 'static>(
     pool: Arc<PoolState>,
     f: impl FnOnce(&mut Connection) -> Result<T> + Send + 'static,
 ) -> Result<T> {
-    let _permit = Arc::clone(&pool.permits)
+    let permit = Arc::clone(&pool.permits)
         .acquire_owned()
         .await
         .map_err(|error| Error::Worker(format!("sqlite reader pool closed: {error}")))?;
-    let connection = {
-        let mut idle = pool
-            .idle
-            .lock()
-            .map_err(|error| Error::Worker(format!("sqlite reader pool poisoned: {error}")))?;
-        idle.pop()
-            .ok_or_else(|| Error::Worker("sqlite reader pool has no connection".into()))?
+    let connection = pop_reader(&pool)?;
+    let reader = ReturnReader {
+        pool,
+        connection: Some(connection),
+        _permit: permit,
     };
-    let joined = tokio::task::spawn_blocking(move || {
-        let mut connection = connection;
-        let result = f(&mut connection);
-        (connection, result)
-    })
-    .await
-    .map_err(|e| Error::Worker(e.to_string()))?;
-    let (connection, result) = joined;
-    pool.idle
-        .lock()
-        .map_err(|error| Error::Worker(format!("sqlite reader pool poisoned: {error}")))?
-        .push(connection);
-    result
+    tokio::task::spawn_blocking(move || reader.run(f))
+        .await
+        .map_err(|e| Error::Worker(e.to_string()))?
 }
 
 /// # Errors
@@ -1235,6 +1271,47 @@ impl Storage for SqliteStore {
 mod tests {
     use super::*;
     use crate::rows::GEO_ENVELOPE;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    /// # Panics
+    /// Panics when the counter does not reach `target` within two seconds.
+    async fn wait_counter(counter: &AtomicUsize, target: usize) {
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while counter.load(Ordering::SeqCst) < target {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("counter target reached");
+    }
+
+    type ReaderTestState = (AtomicUsize, AtomicUsize, AtomicBool);
+
+    /// Spawns sixteen reader-pool reads blocked until the release flag is set.
+    fn spawn_blocked_pool_reads(
+        readers: &ReaderPool,
+        state: &Arc<ReaderTestState>,
+    ) -> Vec<tokio::task::JoinHandle<Result<()>>> {
+        let mut handles = Vec::new();
+        for _ in 0..16 {
+            let readers = readers.clone();
+            let state = Arc::clone(state);
+            handles.push(tokio::spawn(async move {
+                readers
+                    .run(move |_connection| {
+                        let (started, finished, release) = &*state;
+                        started.fetch_add(1, Ordering::SeqCst);
+                        while !release.load(Ordering::SeqCst) {
+                            std::thread::yield_now();
+                        }
+                        finished.fetch_add(1, Ordering::SeqCst);
+                        Ok(())
+                    })
+                    .await
+            }));
+        }
+        handles
+    }
 
     struct PrefixSealer;
 
@@ -1420,6 +1497,46 @@ mod tests {
         assert!(matches!(store.readers.kind, ReaderKind::Pool(_)));
         let memory = SqliteStore::open(":memory:").await.unwrap();
         assert!(matches!(memory.readers.kind, ReaderKind::Single(_)));
+    }
+
+    /// # Panics
+    /// Panics when aborted file-DB reader reads leak connections or block later reads.
+    #[tokio::test]
+    async fn aborted_reader_pool_reads_return_all_connections() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SqliteStore::open(dir.path().join("cancel.db"))
+            .await
+            .unwrap();
+        let readers = store.readers.clone();
+        let state = Arc::new((
+            AtomicUsize::new(0),
+            AtomicUsize::new(0),
+            AtomicBool::new(false),
+        ));
+        let handles = spawn_blocked_pool_reads(&readers, &state);
+        wait_counter(&state.0, READER_POOL_SIZE).await;
+        for handle in &handles {
+            handle.abort();
+        }
+        state.2.store(true, Ordering::SeqCst);
+        wait_counter(&state.1, READER_POOL_SIZE).await;
+        for _ in 0..READER_POOL_SIZE {
+            readers
+                .run(|_connection| Ok(()))
+                .await
+                .expect("post-cancel pool read succeeds");
+        }
+        let idle = match &readers.kind {
+            ReaderKind::Pool(pool) => pool.idle.lock().unwrap().len(),
+            ReaderKind::Single(_) => usize::MAX,
+        };
+        assert_eq!(
+            idle, READER_POOL_SIZE,
+            "all reader connections must return to idle"
+        );
+        for handle in handles {
+            assert!(handle.await.unwrap_err().is_cancelled());
+        }
     }
 
     /// # Panics

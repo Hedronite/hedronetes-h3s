@@ -13,7 +13,9 @@ use async_trait::async_trait;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::{oneshot, watch};
 use tokio_postgres::types::ToSql;
-use tokio_postgres::{AsyncMessage, Client, Connection, GenericClient, NoTls, Transaction};
+use tokio_postgres::{
+    AsyncMessage, Client, Connection, GenericClient, NoTls, SimpleQueryMessage, Transaction,
+};
 
 use crate::rows::{
     decode_change_row, decode_current_parts, decode_pre_image, decode_row_value, RawChange,
@@ -30,6 +32,7 @@ const HUB_CAPACITY: usize = 1024;
 const WATCH_SAFETY_POLL: Duration = Duration::from_secs(3);
 const LISTEN_CHANNEL: &str = "h3s_registry";
 const LISTEN_SQL: &str = "LISTEN h3s_registry";
+const LISTEN_REVISION_SQL: &str = "SELECT revision FROM registry_meta WHERE singleton";
 
 const SCHEMA_TABLES: &str = "
 CREATE TABLE IF NOT EXISTS registry_meta (
@@ -1493,6 +1496,30 @@ fn parse_notify_revision(payload: &str) -> Option<ResourceVersion> {
         .filter(|rev| *rev > 0)
 }
 
+/// # Errors
+/// Returns an error when the listener revision query has no row or an invalid value.
+fn parse_listener_revision(value: Option<&str>) -> Result<ResourceVersion> {
+    let Some(value) = value else {
+        return Err(Error::Worker(
+            "postgres listener revision query returned no row".into(),
+        ));
+    };
+    value
+        .parse::<ResourceVersion>()
+        .map_err(|error| Error::Worker(format!("postgres listener revision is invalid: {error}")))
+}
+
+/// # Errors
+/// Returns an error when the listener revision query fails or returns no valid revision.
+async fn fetch_listener_revision(client: &Client) -> Result<ResourceVersion> {
+    let messages = client.simple_query(LISTEN_REVISION_SQL).await.map_err(db)?;
+    let value = messages.iter().find_map(|message| match message {
+        SimpleQueryMessage::Row(row) => row.get(0),
+        _ => None,
+    });
+    parse_listener_revision(value)
+}
+
 fn listener_backoff(delay: Duration) -> Duration {
     (delay * 2).min(Duration::from_secs(5))
 }
@@ -1533,15 +1560,15 @@ async fn handle_pg_message(
 
 /// # Errors
 /// Returns an error when the storage operation or validation fails.
-async fn subscribe_listener<S, T, F>(
+async fn subscribe_listener<S, T, F, R>(
     connection: &mut std::pin::Pin<Box<Connection<S, T>>>,
     listen: &mut std::pin::Pin<Box<F>>,
     hub: &WatchHub,
-) -> Result<()>
+) -> Result<R>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     T: AsyncRead + AsyncWrite + Unpin + Send + 'static,
-    F: Future<Output = Result<()>> + Send,
+    F: Future<Output = Result<R>> + Send,
 {
     loop {
         tokio::select! {
@@ -1588,8 +1615,12 @@ where
     T: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
     let mut connection = Box::pin(connection);
-    let mut listen = Box::pin(async { client.batch_execute(LISTEN_SQL).await.map_err(db) });
-    subscribe_listener(&mut connection, &mut listen, &hub).await?;
+    let mut listen = Box::pin(async {
+        client.batch_execute(LISTEN_SQL).await.map_err(db)?;
+        fetch_listener_revision(client).await
+    });
+    let revision = subscribe_listener(&mut connection, &mut listen, &hub).await?;
+    hub.notify_revision(revision).await;
     if let Some(sender) = ready.take() {
         let _sent = sender.send(Ok(()));
     }
@@ -2206,6 +2237,20 @@ mod unit_tests {
         assert_eq!(parse_notify_revision("7"), Some(7));
         assert_eq!(parse_notify_revision("0"), None);
         assert_eq!(parse_notify_revision("x"), None);
+        assert_eq!(parse_listener_revision(Some("0")).unwrap(), 0);
+        assert_eq!(parse_listener_revision(Some("42")).unwrap(), 42);
+        assert!(matches!(
+            parse_listener_revision(None),
+            Err(Error::Worker(_))
+        ));
+        assert!(matches!(
+            parse_listener_revision(Some("-1")),
+            Err(Error::Worker(_))
+        ));
+        assert!(matches!(
+            parse_listener_revision(Some("x")),
+            Err(Error::Worker(_))
+        ));
         assert_eq!(
             listener_backoff(Duration::from_secs(4)),
             Duration::from_secs(5)
@@ -2678,9 +2723,53 @@ mod unit_tests {
 
     /// # Errors
     /// Returns an error when the storage operation or validation fails.
+    async fn write_pg_message(
+        stream: &mut tokio::net::TcpStream,
+        tag: u8,
+        body: &[u8],
+    ) -> std::io::Result<()> {
+        use tokio::io::AsyncWriteExt;
+        let len = u32::try_from(4 + body.len())
+            .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidInput, error))?;
+        let mut frame = Vec::with_capacity(5 + body.len());
+        frame.push(tag);
+        frame.extend_from_slice(&len.to_be_bytes());
+        frame.extend_from_slice(body);
+        stream.write_all(&frame).await
+    }
+
+    /// # Errors
+    /// Returns an error when the storage operation or validation fails.
+    async fn send_revision_row(
+        stream: &mut tokio::net::TcpStream,
+        revision: &str,
+    ) -> std::io::Result<()> {
+        let mut row_description = Vec::new();
+        row_description.extend_from_slice(&1_i16.to_be_bytes());
+        row_description.extend_from_slice(b"revision\0");
+        row_description.extend_from_slice(&0_i32.to_be_bytes());
+        row_description.extend_from_slice(&0_i16.to_be_bytes());
+        row_description.extend_from_slice(&20_i32.to_be_bytes());
+        row_description.extend_from_slice(&8_i16.to_be_bytes());
+        row_description.extend_from_slice(&(-1_i32).to_be_bytes());
+        row_description.extend_from_slice(&0_i16.to_be_bytes());
+        write_pg_message(stream, b'T', &row_description).await?;
+        let mut data_row = Vec::new();
+        data_row.extend_from_slice(&1_i16.to_be_bytes());
+        let len = i32::try_from(revision.len())
+            .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidInput, error))?;
+        data_row.extend_from_slice(&len.to_be_bytes());
+        data_row.extend_from_slice(revision.as_bytes());
+        write_pg_message(stream, b'D', &data_row).await?;
+        write_pg_message(stream, b'C', b"SELECT 1\0").await?;
+        write_pg_message(stream, b'Z', b"I").await
+    }
+
+    /// # Errors
+    /// Returns an error when the storage operation or validation fails.
     /// # Panics
     /// Panics only when a checked invariant or test fixture assertion fails.
-    async fn handshake(stream: &mut tokio::net::TcpStream) -> std::io::Result<()> {
+    async fn handshake(stream: &mut tokio::net::TcpStream, revision: &str) -> std::io::Result<()> {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let mut len = read_u32(stream).await?;
         if len == 8 {
@@ -2694,17 +2783,21 @@ mod unit_tests {
         let ready = [b'Z', 0, 0, 0, 5, b'I'];
         stream.write_all(&auth).await?;
         stream.write_all(&ready).await?;
+        let mut listened = false;
         loop {
             let mut tag = [0_u8; 1];
             stream.read_exact(&mut tag).await?;
             let len = read_u32(stream).await?;
             let body = read_body(stream, len).await?;
             if tag[0] == b'Q' {
+                if listened {
+                    assert!(body.starts_with(b"SELECT revision FROM registry_meta WHERE singleton"));
+                    return send_revision_row(stream, revision).await;
+                }
                 assert!(body.starts_with(b"LISTEN h3s_registry"));
-                let complete = [b'C', 0, 0, 0, 11, b'L', b'I', b'S', b'T', b'E', b'N', 0];
-                stream.write_all(&complete).await?;
-                stream.write_all(&[b'Z', 0, 0, 0, 5, b'I']).await?;
-                return Ok(());
+                write_pg_message(stream, b'C', b"LISTEN\0").await?;
+                write_pg_message(stream, b'Z', b"I").await?;
+                listened = true;
             }
         }
     }
@@ -2754,11 +2847,12 @@ mod unit_tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let (notify_go, notify_go_rx) = oneshot::channel();
+        let (reconnect_go, reconnect_go_rx) = oneshot::channel();
         let server = tokio::spawn(async move {
             let Ok((mut first, _)) = listener.accept().await else {
                 return;
             };
-            handshake(&mut first).await.unwrap();
+            handshake(&mut first, "4").await.unwrap();
             if notify_go_rx.await.is_err() {
                 return;
             }
@@ -2773,8 +2867,11 @@ mod unit_tests {
             let Ok((mut second, _)) = listener.accept().await else {
                 return;
             };
-            handshake(&mut second).await.unwrap();
-            send_notification(&mut second, LISTEN_CHANNEL, "6")
+            handshake(&mut second, "9").await.unwrap();
+            if reconnect_go_rx.await.is_err() {
+                return;
+            }
+            send_notification(&mut second, LISTEN_CHANNEL, "10")
                 .await
                 .unwrap();
             tokio::time::sleep(Duration::from_millis(300)).await;
@@ -2792,9 +2889,12 @@ mod unit_tests {
         .await
         .expect("listener start deadline")
         .unwrap();
+        wait_hub_revision(&hub, 4).await;
         notify_go.send(()).unwrap();
         wait_hub_revision(&hub, 5).await;
-        wait_hub_revision(&hub, 6).await;
+        wait_hub_revision(&hub, 9).await;
+        reconnect_go.send(()).unwrap();
+        wait_hub_revision(&hub, 10).await;
         let _ = shutdown_tx.send(true);
         tokio::time::timeout(Duration::from_secs(2), server)
             .await
