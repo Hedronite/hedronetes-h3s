@@ -217,8 +217,8 @@ fn build_discovery() -> DiscoveryIndex {
     );
     for name in &groups {
         let mut result = group_json(name);
-        result["apiVersion"] = "v1".into();
-        result["kind"] = "APIGroup".into();
+        crate::json_set(&mut result, &["apiVersion"], "v1".into());
+        crate::json_set(&mut result, &["kind"], "APIGroup".into());
         paths.insert(format!("/apis/{name}"), result);
     }
     let mut versions: Vec<_> = RESOURCES

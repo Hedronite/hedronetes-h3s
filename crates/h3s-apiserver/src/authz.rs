@@ -455,6 +455,8 @@ fn allowed_action(rbac: &Rbac, user: &User, action: &Action<'_>) -> bool {
     )
 }
 
+/// # Errors
+/// Returns an error when the operation or validation fails.
 fn ensure_granted(
     rules: &Value,
     mut allowed: impl FnMut(&str, &str, &str, Option<&str>) -> bool,
@@ -735,6 +737,8 @@ mod tests {
         }
     }
 
+    /// # Panics
+    /// Panics when a fixture key is invalid or assertions fail.
     fn apply_local_item(
         cache: &RbacCache,
         kind: &str,

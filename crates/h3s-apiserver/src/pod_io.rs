@@ -90,7 +90,7 @@ struct LogRequest {
 /// # Errors
 /// Returns an error when the operation or validation fails.
 fn pod_uid(pod: &Value) -> Result<String> {
-    pod["metadata"]["uid"]
+    crate::json_at(pod, &["metadata", "uid"])
         .as_str()
         .filter(|uid| !uid.is_empty())
         .map(str::to_owned)

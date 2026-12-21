@@ -233,6 +233,8 @@ struct KubeletCall<'a> {
     max_bytes: usize,
 }
 
+/// # Errors
+/// Returns an error when the operation or validation fails.
 async fn kubelet_exchange(
     api: &Api,
     state: &Bootstrap,

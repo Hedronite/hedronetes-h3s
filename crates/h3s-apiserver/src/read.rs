@@ -496,7 +496,11 @@ fn error_line(error: &Failure) -> Bytes {
 fn bookmark_line(version: &str, kind: &str, revision: ResourceVersion, bound: bool) -> Bytes {
     let mut metadata = json!({"resourceVersion":revision.to_string()});
     if bound {
-        metadata["annotations"] = json!({"k8s.io/initial-events-end":"true"});
+        crate::json_set(
+            &mut metadata,
+            &["annotations"],
+            json!({"k8s.io/initial-events-end":"true"}),
+        );
     }
     json_line(
         &json!({"type":"BOOKMARK","object":{"apiVersion":version,"kind":kind,"metadata":metadata}}),
@@ -588,7 +592,11 @@ fn stored_value(value: Option<h3s_storage::StoredObject>) -> Result<Option<serde
 
 fn event_line(revision: ResourceVersion, wire_type: &str, value: &serde_json::Value) -> Bytes {
     let mut value = value.clone();
-    value["metadata"]["resourceVersion"] = revision.to_string().into();
+    crate::json_set(
+        &mut value,
+        &["metadata", "resourceVersion"],
+        revision.to_string().into(),
+    );
     json_line(&json!({"type":wire_type,"object":value}))
 }
 

@@ -325,7 +325,7 @@ fn check_probe_hosts(container: &Value, path: &str) -> std::result::Result<(), S
         let handler = container.pointer(pointer).unwrap_or(&Value::Null);
         if ["httpGet", "tcpSocket"]
             .iter()
-            .any(|probe| nonempty(&handler[probe]["host"]))
+            .any(|probe| nonempty(crate::json_at(handler, &[probe, "host"])))
         {
             return Err(format!("{path}{pointer} must not set a host"));
         }

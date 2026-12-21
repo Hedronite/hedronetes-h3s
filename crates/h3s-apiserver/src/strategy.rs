@@ -118,7 +118,7 @@ fn prepare_non_status(resource: &Resource, value: &mut Value, old: Option<&Value
 /// Returns an error when the operation or validation fails.
 fn prepare_status(value: &mut Value, old: Option<&Value>, kind: &str) -> Result<()> {
     let old = old.ok_or_else(|| invalid("status updates require an existing object"))?;
-    let rv = value["metadata"]["resourceVersion"].clone();
+    let rv = crate::json_at(value, &["metadata", "resourceVersion"]).clone();
     // Node status writers (including Flannel) update labels/annotations.
     // Node admission still enforces ownership and administrative labels.
     // Other status resources retain the existing frozen metadata boundary.
@@ -126,10 +126,10 @@ fn prepare_status(value: &mut Value, old: Option<&Value>, kind: &str) -> Result<
     if kind != "Node" {
         value["metadata"] = old["metadata"].clone();
     }
-    value["metadata"]["resourceVersion"] = rv;
-    if kind == "Pod" && !value["status"]["phase"].is_null() {
+    crate::json_set(value, &["metadata", "resourceVersion"], rv);
+    if kind == "Pod" && !crate::json_at(value, &["status", "phase"]).is_null() {
         one_of(
-            &value["status"]["phase"],
+            crate::json_at(value, &["status", "phase"]),
             &["Pending", "Running", "Succeeded", "Failed", "Unknown"],
             "invalid Pod status.phase",
         )?;
@@ -175,7 +175,7 @@ fn prepare_template(spec: &mut Value) -> Result<()> {
         .filter(|template| template.is_object())
         .ok_or_else(|| invalid("template is required"))?;
     pod(&mut template["spec"])?;
-    if template["spec"]["restartPolicy"] != "Always" {
+    if crate::json_at(template, &["spec", "restartPolicy"]) != "Always" {
         return Err(invalid("workload template restartPolicy must be Always"));
     }
     PodRuntimeProfile
@@ -187,7 +187,7 @@ fn prepare_template(spec: &mut Value) -> Result<()> {
                 PodRuntimeProfile::CONTRACT_SET
             ))
         })?;
-    selector_matches(&selector, &template["metadata"]["labels"])
+    selector_matches(&selector, crate::json_at(template, &["metadata", "labels"]))
 }
 
 /// # Errors
@@ -212,11 +212,11 @@ fn prepare_deployment(spec: &mut Value) -> Result<()> {
     default(spec, "strategy", json!({}));
     default(&mut spec["strategy"], "type", json!("RollingUpdate"));
     one_of(
-        &spec["strategy"]["type"],
+        crate::json_at(spec, &["strategy", "type"]),
         &["RollingUpdate", "Recreate"],
         "invalid deployment strategy",
     )?;
-    if spec["strategy"]["type"] != "RollingUpdate" {
+    if crate::json_at(spec, &["strategy", "type"]) != "RollingUpdate" {
         if spec["strategy"]
             .get("rollingUpdate")
             .is_some_and(|value| !value.is_null())
@@ -227,12 +227,12 @@ fn prepare_deployment(spec: &mut Value) -> Result<()> {
     }
     default(&mut spec["strategy"], "rollingUpdate", json!({}));
     default(
-        &mut spec["strategy"]["rollingUpdate"],
+        crate::json_at_mut(spec, &["strategy", "rollingUpdate"]),
         "maxSurge",
         json!("25%"),
     );
     default(
-        &mut spec["strategy"]["rollingUpdate"],
+        crate::json_at_mut(spec, &["strategy", "rollingUpdate"]),
         "maxUnavailable",
         json!("25%"),
     );
@@ -298,7 +298,7 @@ fn ingress(value: &mut Value) -> Result<()> {
 /// Returns an error when the operation or validation fails.
 fn node(value: &mut Value) -> Result<()> {
     default(value, "spec", json!({}));
-    if let Some(cidr) = value["spec"]["podCIDR"]
+    if let Some(cidr) = crate::json_at(value, &["spec", "podCIDR"])
         .as_str()
         .filter(|cidr| !cidr.is_empty())
     {
@@ -312,7 +312,7 @@ fn node(value: &mut Value) -> Result<()> {
 /// # Errors
 /// Returns an error when the operation or validation fails.
 fn lease(value: &Value) -> Result<()> {
-    if value["spec"]["leaseDurationSeconds"]
+    if crate::json_at(value, &["spec", "leaseDurationSeconds"])
         .as_i64()
         .is_some_and(|seconds| seconds <= 0)
     {
@@ -331,7 +331,11 @@ fn check_existing(value: &mut Value, old: Option<&Value>, kind: &str) -> Result<
         return Ok(());
     };
     check_immutable(value, old, kind)?;
-    value["metadata"]["generation"] = old["metadata"]["generation"].clone();
+    crate::json_set(
+        value,
+        &["metadata", "generation"],
+        crate::json_at(old, &["metadata", "generation"]).clone(),
+    );
     Ok(())
 }
 
@@ -339,7 +343,8 @@ fn check_existing(value: &mut Value, old: Option<&Value>, kind: &str) -> Result<
 /// Returns an error when the operation or validation fails.
 fn check_selector_immutable(value: &Value, old: &Value, kind: &str) -> Result<()> {
     if matches!(kind, "Deployment" | "ReplicaSet")
-        && value["spec"]["selector"] != old["spec"]["selector"]
+        && crate::json_at(value, &["spec", "selector"])
+            != crate::json_at(old, &["spec", "selector"])
     {
         return Err(invalid("workload selector is immutable"));
     }
@@ -411,14 +416,19 @@ fn update_generation(resource: Resource, value: &mut Value, old: Option<&Value>)
     let changed = old.is_some_and(|old| {
         old["spec"] != value["spec"]
             || (resource.kind == "Deployment"
-                && old["metadata"]["annotations"] != value["metadata"]["annotations"])
+                && crate::json_at(old, &["metadata", "annotations"])
+                    != crate::json_at(value, &["metadata", "annotations"]))
     });
     let generation = old
-        .and_then(|old| old["metadata"]["generation"].as_i64())
+        .and_then(|old| crate::json_at(old, &["metadata", "generation"]).as_i64())
         .unwrap_or(1);
-    value["metadata"]["generation"] = json!(generation
-        .checked_add(i64::from(changed))
-        .ok_or_else(|| invalid("generation overflow"))?);
+    crate::json_set(
+        value,
+        &["metadata", "generation"],
+        json!(generation
+            .checked_add(i64::from(changed))
+            .ok_or_else(|| invalid("generation overflow"))?),
+    );
     Ok(())
 }
 
@@ -513,7 +523,7 @@ fn container_image(container: &mut Value) -> Result<()> {
         .filter(|image| !image.trim().is_empty())
         .ok_or_else(|| invalid("container image is required"))?;
     let latest = !image.contains('@')
-        && (image.ends_with(":latest") || !image.rsplit('/').next().unwrap().contains(':'));
+        && (image.ends_with(":latest") || !image.rsplit('/').next().unwrap_or(image).contains(':'));
     default(
         container,
         "imagePullPolicy",

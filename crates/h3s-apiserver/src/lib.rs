@@ -139,6 +139,46 @@ fn bad(message: &str) -> Failure {
 /// Returns an error when the operation or validation fails.
 /// # Panics
 /// Panics when a precondition or fixture check fails.
+pub(crate) fn json_at<'a>(mut value: &'a Value, path: &[&str]) -> &'a Value {
+    for key in path {
+        value = value.get(*key).unwrap_or(&Value::Null);
+    }
+    value
+}
+
+pub(crate) fn json_at_mut<'a>(value: &'a mut Value, path: &[&str]) -> &'a mut Value {
+    let Some((first, rest)) = path.split_first() else {
+        return value;
+    };
+    match value {
+        Value::Object(map) => {
+            let child = map.entry((*first).to_owned()).or_insert(Value::Null);
+            if rest.is_empty() {
+                child
+            } else {
+                json_at_mut(child, rest)
+            }
+        }
+        _ => {
+            *value = Value::Object(serde_json::Map::new());
+            json_at_mut(value, path)
+        }
+    }
+}
+
+pub(crate) fn json_set(value: &mut Value, path: &[&str], new: Value) {
+    let Some((last, parents)) = path.split_last() else {
+        return;
+    };
+    let slot = json_at_mut(value, parents);
+    if !slot.is_object() {
+        *slot = Value::Object(serde_json::Map::new());
+    }
+    if let Some(map) = slot.as_object_mut() {
+        map.insert((*last).to_owned(), new);
+    }
+}
+
 fn object(stored: StoredObject) -> Result<Value> {
     let mut value: Value = serde_json::from_slice(&stored.value)
         .map_err(|_| Failure::new(500, "InternalError", "invalid stored object"))?;
@@ -395,5 +435,25 @@ mod tests {
             ),
             "second node hits the configured cap"
         );
+    }
+    /// # Panics
+    /// Panics when JSON path helpers fail to read, create or overwrite nested values.
+    #[test]
+    fn json_helpers_cover_read_write_and_missing_paths() {
+        let value = json!({"a":{"b":1}});
+        assert_eq!(crate::json_at(&value, &["a", "b"]), &json!(1));
+        assert_eq!(crate::json_at(&value, &[]), &value);
+        assert!(crate::json_at(&value, &["missing", "b"]).is_null());
+        let mut changed = json!({});
+        crate::json_set(&mut changed, &[], json!(9));
+        assert_eq!(changed, json!({}));
+        crate::json_set(&mut changed, &["a", "b"], json!(2));
+        assert_eq!(crate::json_at(&changed, &["a", "b"]), &json!(2));
+        assert!(crate::json_at_mut(&mut changed, &["a", "c"]).is_null());
+        *crate::json_at_mut(&mut changed, &[]) = json!(3);
+        assert_eq!(changed, json!(3));
+        let mut scalar = json!(1);
+        *crate::json_at_mut(&mut scalar, &["a", "b"]) = json!(4);
+        assert_eq!(scalar, json!({"a":{"b":4}}));
     }
 }

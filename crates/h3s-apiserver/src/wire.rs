@@ -139,8 +139,8 @@ fn decode_inner(envelope: &DynamicMessage) -> Result<(String, String, Value)> {
 fn decode_protobuf(raw: &[u8]) -> Result<Value> {
     let envelope = decode_envelope(raw)?;
     let (version, kind, mut value) = decode_inner(&envelope)?;
-    value["apiVersion"] = version.into();
-    value["kind"] = kind.into();
+    crate::json_set(&mut value, &["apiVersion"], version.into());
+    crate::json_set(&mut value, &["kind"], kind.into());
     Ok(value)
 }
 

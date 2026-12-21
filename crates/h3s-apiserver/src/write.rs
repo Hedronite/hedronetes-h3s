@@ -173,13 +173,25 @@ fn validate_gvk(target: &Target, value: &Value) -> Result<()> {
 /// # Errors
 /// Returns an error when the operation or validation fails.
 fn normalized_name(verb: &str, value: &mut Value) -> Result<String> {
-    if verb == "create" && value["metadata"]["name"].as_str().is_none_or(str::is_empty) {
-        if let Some(prefix) = value["metadata"]["generateName"].as_str() {
+    if verb == "create"
+        && crate::json_at(value, &["metadata", "name"])
+            .as_str()
+            .is_none_or(str::is_empty)
+    {
+        if let Some(prefix) = crate::json_at(value, &["metadata", "generateName"])
+            .as_str()
+            .map(str::to_owned)
+        {
             let suffix = uuid::Uuid::new_v4().simple().to_string();
-            value["metadata"]["name"] = format!("{prefix}{}", &suffix[..8]).into();
+            let short = suffix.get(..8).unwrap_or(&suffix);
+            crate::json_set(
+                value,
+                &["metadata", "name"],
+                format!("{prefix}{short}").into(),
+            );
         }
     }
-    value["metadata"]["name"]
+    crate::json_at(value, &["metadata", "name"])
         .as_str()
         .map(str::to_owned)
         .ok_or_else(|| bad("metadata.name is required"))
@@ -214,13 +226,13 @@ async fn resolve_namespace(
     let Some(namespace) = &target.namespace else {
         return cluster_namespace(value);
     };
-    if value["metadata"]["namespace"]
+    if crate::json_at(value, &["metadata", "namespace"])
         .as_str()
         .is_some_and(|declared| !declared.is_empty() && declared != namespace)
     {
         return Err(bad("metadata.namespace mismatch"));
     }
-    value["metadata"]["namespace"] = namespace.clone().into();
+    crate::json_set(value, &["metadata", "namespace"], namespace.clone().into());
     let current = fetch_namespace(api, namespace).await?;
     admission::lifecycle(&current, verb == "create")?;
     Ok(Some(current))
@@ -229,7 +241,7 @@ async fn resolve_namespace(
 /// # Errors
 /// Returns an error when the operation or validation fails.
 fn cluster_namespace(value: &mut Value) -> Result<Option<Value>> {
-    if value["metadata"]["namespace"]
+    if crate::json_at(value, &["metadata", "namespace"])
         .as_str()
         .is_some_and(|namespace| !namespace.is_empty())
     {
@@ -264,12 +276,20 @@ fn applied_value(
         None => {
             let mut created = apply::server_side(
                 resource,
-                json!({"apiVersion": applied["apiVersion"], "kind": applied["kind"], "metadata": {}}),
+                json!({"apiVersion": crate::json_at(&applied, &["apiVersion"]), "kind": crate::json_at(&applied, &["kind"]), "metadata": {}}),
                 applied,
                 options,
             )?;
-            created["metadata"]["uid"] = uuid::Uuid::new_v4().to_string().into();
-            created["metadata"]["creationTimestamp"] = now().into();
+            crate::json_set(
+                &mut created,
+                &["metadata", "uid"],
+                uuid::Uuid::new_v4().to_string().into(),
+            );
+            crate::json_set(
+                &mut created,
+                &["metadata", "creationTimestamp"],
+                now().into(),
+            );
             Ok(created)
         }
     }
@@ -278,21 +298,25 @@ fn applied_value(
 /// # Errors
 /// Returns an error when the operation or validation fails.
 fn create_concurrency(value: &mut Value) -> Result<(Option<u64>, Option<Value>)> {
-    if value["metadata"]["resourceVersion"]
+    if crate::json_at(value, &["metadata", "resourceVersion"])
         .as_str()
         .is_some_and(|version| !version.is_empty())
     {
         return Err(bad("create cannot set resourceVersion"));
     }
-    value["metadata"]["uid"] = uuid::Uuid::new_v4().to_string().into();
-    value["metadata"]["creationTimestamp"] = now().into();
+    crate::json_set(
+        value,
+        &["metadata", "uid"],
+        uuid::Uuid::new_v4().to_string().into(),
+    );
+    crate::json_set(value, &["metadata", "creationTimestamp"], now().into());
     Ok((None, None))
 }
 
 /// # Errors
 /// Returns an error when the operation or validation fails.
 fn observed_revision(value: &Value) -> Result<Option<u64>> {
-    let observed = value["metadata"]["resourceVersion"]
+    let observed = crate::json_at(value, &["metadata", "resourceVersion"])
         .as_str()
         .filter(|version| !version.is_empty());
     match observed {
@@ -334,14 +358,15 @@ fn update_revision(old: &StoredObject, value: &Value, kind: &str) -> Result<u64>
 /// # Errors
 /// Returns an error when the operation or validation fails.
 fn immutable_metadata(old: &Value, value: &mut Value) -> Result<()> {
-    if value["metadata"]["uid"]
+    if crate::json_at(value, &["metadata", "uid"])
         .as_str()
-        .is_some_and(|uid| Some(uid) != old["metadata"]["uid"].as_str())
+        .is_some_and(|uid| Some(uid) != crate::json_at(old, &["metadata", "uid"]).as_str())
     {
         return Err(Failure::new(409, "Conflict", "UID is immutable"));
     }
     for field in ["uid", "creationTimestamp"] {
-        value["metadata"][field] = old["metadata"][field].clone();
+        let copied = crate::json_at(old, &["metadata", field]).clone();
+        crate::json_set(value, &["metadata", field], copied);
     }
     Ok(())
 }
@@ -788,7 +813,7 @@ const PROTECTED_NAMESPACES: &[&str] = &["default", "kube-system", "kube-public",
 /// Namespace deletion is two-phase: mark Terminating with the `kubernetes`
 /// finalizer, then remove once the namespace controller clears it.
 fn namespace_finalizers(obj: &Value) -> Vec<String> {
-    let mut finalizers: Vec<String> = obj["metadata"]["finalizers"]
+    let mut finalizers: Vec<String> = crate::json_at(obj, &["metadata", "finalizers"])
         .as_array()
         .map(|array| {
             array
@@ -832,9 +857,10 @@ async fn mark_namespace_terminating(
     current: StoredObject,
     mut obj: Value,
 ) -> Result<Response> {
-    obj["metadata"]["deletionTimestamp"] = now().into();
-    obj["status"]["phase"] = "Terminating".into();
-    obj["metadata"]["finalizers"] = json!(namespace_finalizers(&obj));
+    crate::json_set(&mut obj, &["metadata", "deletionTimestamp"], now().into());
+    crate::json_set(&mut obj, &["status", "phase"], "Terminating".into());
+    let finalizers = json!(namespace_finalizers(&obj));
+    crate::json_set(&mut obj, &["metadata", "finalizers"], finalizers);
     let result = api.store.update(stored(k, &obj)?, current.revision).await?;
     Ok((StatusCode::OK, Json(object(result)?)).into_response())
 }
@@ -1001,10 +1027,10 @@ fn check_bindable(
     binding: &k8s_openapi::api::core::v1::Binding,
     revision: u64,
 ) -> Result<()> {
-    let bound_or_deleting = pod["spec"]["nodeName"]
+    let bound_or_deleting = crate::json_at(pod, &["spec", "nodeName"])
         .as_str()
         .is_some_and(|node| !node.is_empty())
-        || !pod["metadata"]["deletionTimestamp"].is_null();
+        || !crate::json_at(pod, &["metadata", "deletionTimestamp"]).is_null();
     if bound_or_deleting {
         return Err(Failure::new(
             409,
@@ -1017,7 +1043,7 @@ fn check_bindable(
         .metadata
         .uid
         .as_deref()
-        .is_some_and(|uid| Some(uid) != pod["metadata"]["uid"].as_str());
+        .is_some_and(|uid| Some(uid) != crate::json_at(pod, &["metadata", "uid"]).as_str());
     let revision_mismatch = binding
         .metadata
         .resource_version
@@ -1049,7 +1075,7 @@ async fn commit_binding(
     node: String,
     revision: u64,
 ) -> Result<Response> {
-    pod["spec"]["nodeName"] = node.into();
+    crate::json_set(&mut pod, &["spec", "nodeName"], node.into());
     increment_generation(&mut pod)?;
     let _admission_guard = api.admission_writes.lock().await;
     api.store.update(stored(k.clone(), &pod)?, revision).await?;
@@ -1154,6 +1180,8 @@ mod tests {
             .unwrap();
         assert_eq!(result.status(), 200);
     }
+    /// # Panics
+    /// Panics when the requested resource kind is unknown.
     fn write_target(kind: &str, namespace: Option<&str>, name: Option<&str>) -> Target {
         Target {
             resource: *crate::resources::RESOURCES

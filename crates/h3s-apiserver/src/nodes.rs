@@ -30,31 +30,51 @@ fn push_ref(out: &mut BTreeSet<(String, String)>, kind: &str, value: &Value) {
 }
 
 fn volume_references(volume: &Value, out: &mut BTreeSet<(String, String)>) {
-    push_ref(out, "secrets", &volume["secret"]["secretName"]);
-    push_ref(out, "configmaps", &volume["configMap"]["name"]);
-    for source in items(&volume["projected"]["sources"]) {
-        push_ref(out, "secrets", &source["secret"]["name"]);
-        push_ref(out, "configmaps", &source["configMap"]["name"]);
+    push_ref(
+        out,
+        "secrets",
+        crate::json_at(volume, &["secret", "secretName"]),
+    );
+    push_ref(
+        out,
+        "configmaps",
+        crate::json_at(volume, &["configMap", "name"]),
+    );
+    for source in items(crate::json_at(volume, &["projected", "sources"])) {
+        push_ref(out, "secrets", crate::json_at(source, &["secret", "name"]));
+        push_ref(
+            out,
+            "configmaps",
+            crate::json_at(source, &["configMap", "name"]),
+        );
     }
     push_ref(
         out,
         "secrets",
-        &volume["csi"]["nodePublishSecretRef"]["name"],
+        crate::json_at(volume, &["csi", "nodePublishSecretRef", "name"]),
     );
 }
 
 fn container_references(container: &Value, out: &mut BTreeSet<(String, String)>) {
     for env in items(&container["env"]) {
-        push_ref(out, "secrets", &env["valueFrom"]["secretKeyRef"]["name"]);
+        push_ref(
+            out,
+            "secrets",
+            crate::json_at(env, &["valueFrom", "secretKeyRef", "name"]),
+        );
         push_ref(
             out,
             "configmaps",
-            &env["valueFrom"]["configMapKeyRef"]["name"],
+            crate::json_at(env, &["valueFrom", "configMapKeyRef", "name"]),
         );
     }
     for env in items(&container["envFrom"]) {
-        push_ref(out, "secrets", &env["secretRef"]["name"]);
-        push_ref(out, "configmaps", &env["configMapRef"]["name"]);
+        push_ref(out, "secrets", crate::json_at(env, &["secretRef", "name"]));
+        push_ref(
+            out,
+            "configmaps",
+            crate::json_at(env, &["configMapRef", "name"]),
+        );
     }
 }
 
@@ -126,8 +146,11 @@ impl PodIndexState {
             return;
         };
         self.remove(namespace, name);
-        let uid = value["metadata"]["uid"].as_str().unwrap_or("").to_owned();
-        let node = value["spec"]["nodeName"]
+        let uid = crate::json_at(value, &["metadata", "uid"])
+            .as_str()
+            .unwrap_or("")
+            .to_owned();
+        let node = crate::json_at(value, &["spec", "nodeName"])
             .as_str()
             .filter(|node| !node.is_empty())
             .map(str::to_owned);
@@ -348,7 +371,7 @@ pub fn admit(
 /// # Errors
 /// Returns an error when the operation or validation fails.
 fn node_identity_allowed(node: &str, verb: &str, value: &Value) -> Result<()> {
-    if value["metadata"]["name"] != node {
+    if crate::json_at(value, &["metadata", "name"]) != node {
         return Err(deny(
             "a node may modify only its own Node and may not delete it",
         ));
@@ -424,7 +447,9 @@ fn admit_pod(
     if target.subresource != Some("status") {
         return Err(deny("node Pod updates must use the status subresource"));
     }
-    if value["status"]["resourceClaimStatuses"] != old["status"]["resourceClaimStatuses"] {
+    if crate::json_at(value, &["status", "resourceClaimStatuses"])
+        != crate::json_at(old, &["status", "resourceClaimStatuses"])
+    {
         return Err(deny("node may not alter Pod resource claim allocation"));
     }
     Ok(())

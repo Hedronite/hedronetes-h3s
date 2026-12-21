@@ -384,8 +384,8 @@ async fn node_bound_pod(api: &Api, namespace: &str, reference: &Bound) -> Result
 /// # Errors
 /// Returns an error when the operation or validation fails.
 fn pod_matches_node(pod: &Value, node: &str, reference: &Bound) -> Result<()> {
-    if pod["metadata"]["uid"].as_str() != Some(reference.uid.as_str())
-        || pod["spec"]["nodeName"].as_str() != Some(node)
+    if crate::json_at(pod, &["metadata", "uid"]).as_str() != Some(reference.uid.as_str())
+        || crate::json_at(pod, &["spec", "nodeName"]).as_str() != Some(node)
     {
         return Err(denied(
             "a node may only mint a token bound to a Pod it is running",
@@ -416,7 +416,7 @@ async fn verify_node_bound_pod(
 /// # Errors
 /// Returns an error when the operation or validation fails.
 fn account_active(account_object: &Value) -> Result<()> {
-    if account_object["metadata"]["deletionTimestamp"].is_null() {
+    if crate::json_at(account_object, &["metadata", "deletionTimestamp"]).is_null() {
         return Ok(());
     }
     Err(denied("service account is terminating"))
