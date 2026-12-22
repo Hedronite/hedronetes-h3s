@@ -101,7 +101,7 @@ fn kubelet_path(route: &str, query: &[(String, String)]) -> Result<String> {
     }
     Ok(format!(
         "/{route}?{}",
-        serde_urlencoded::to_string(query).map_err(|error| bad_query(error))?
+        serde_urlencoded::to_string(query).map_err(bad_query)?
     ))
 }
 
@@ -118,7 +118,7 @@ fn kubelet_request(method: &str, path: &str) -> Result<Request<Empty<axum::body:
         .map_err(gateway)
 }
 
-fn response_content_type(response: &hyper::Response<hyper::body::Incoming>) -> String {
+fn response_content_type<B>(response: &hyper::Response<B>) -> String {
     response
         .headers()
         .get("content-type")
@@ -349,5 +349,28 @@ mod tests {
         assert!(kubelet_request("GET", "/healthz").is_ok());
         assert!(route("/api/v1/nodes/node-a/proxy/healthz").is_some());
         assert!(route("/api/v1/nodes//proxy/healthz").is_none());
+    }
+    /// # Panics
+    /// Panics when content-type fallback or route status mapping diverges.
+    #[test]
+    fn content_type_fallback_and_route_status_edges_cover_boundaries() {
+        let response = hyper::Response::builder()
+            .header("content-type", "application/json")
+            .body(())
+            .unwrap();
+        assert_eq!(response_content_type(&response), "application/json");
+        let empty: hyper::Response<()> = hyper::Response::builder().body(()).unwrap();
+        assert_eq!(response_content_type(&empty), "text/plain; charset=utf-8");
+        assert_eq!(
+            kubelet_response(
+                "other",
+                StatusCode::SERVICE_UNAVAILABLE,
+                "text/plain",
+                "down".into()
+            )
+            .unwrap_err()
+            .code,
+            503
+        );
     }
 }

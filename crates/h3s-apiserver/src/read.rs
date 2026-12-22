@@ -1006,6 +1006,10 @@ mod tests {
             let map = query_map(&pairs);
             assert!(WatchOptions::parse(&map).is_err(), "{pairs:?}");
         }
+        let wrong_match = WatchOptions::parse(&query_map(&[("sendInitialEvents", "true")]))
+            .err()
+            .unwrap();
+        assert!(wrong_match.message.contains("NotOlderThan"));
         let valid = query_map(&[
             ("sendInitialEvents", "true"),
             ("resourceVersionMatch", "NotOlderThan"),
@@ -1039,6 +1043,9 @@ mod tests {
         assert!(apply_continue(&mut select, &target(), "", "", &encoded).is_ok());
         assert!(apply_continue(&mut select, &target(), "x", "", &encoded).is_err());
         assert!(apply_continue(&mut select, &target(), "", "", "not-base64!").is_err());
+        let mut select = ListSelect::new(target().prefix());
+        select.at_revision = Some(0);
+        assert!(apply_continue(&mut select, &target(), "", "", &encoded).is_ok());
         let mut select = ListSelect::new(target().prefix());
         select.at_revision = Some(6);
         assert!(apply_continue(&mut select, &target(), "", "", &encoded).is_err());
@@ -1211,7 +1218,39 @@ mod tests {
         body.deadline = tokio::time::Instant::now() + Duration::from_secs(1);
         body.bookmark_at = tokio::time::Instant::now();
         assert!(!body.wait_step().await.lines.is_empty());
+        assert!(body.bookmark_at > tokio::time::Instant::now());
         body.deadline = tokio::time::Instant::now();
         assert!(body.wait_step().await.done);
+    }
+    /// # Panics
+    /// Panics when paged list steps miscount scanned objects.
+    #[tokio::test]
+    async fn list_step_increments_scanned_from_nonzero_start() {
+        let store: Arc<dyn Storage> = Arc::new(SqliteStore::open(":memory:").await.unwrap());
+        store
+            .create(StoredObject {
+                key: StoreKey::new("/registry/configmaps/team-a/a").unwrap(),
+                value: serde_json::to_vec(&json!({"metadata":{"name":"a","namespace":"team-a"}}))
+                    .unwrap(),
+                revision: 0,
+            })
+            .await
+            .unwrap();
+        let api = Api::new(store).await.unwrap();
+        let selection = selection();
+        let list = api
+            .store
+            .list(ListSelect::new(target().prefix()))
+            .await
+            .unwrap();
+        let context = ListContext {
+            api: &api,
+            selection: &selection,
+            read_guard: None,
+            limit: 2,
+        };
+        let step = list_step(&context, list, 1, 0).await.unwrap();
+        assert_eq!(step.scanned, 2);
+        assert_eq!(step.returned, 1);
     }
 }

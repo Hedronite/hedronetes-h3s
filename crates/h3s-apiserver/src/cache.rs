@@ -185,9 +185,7 @@ impl WatchTask {
     async fn event(&mut self, caches: &Caches, event: WatchEvent) -> bool {
         if event.kind == EventKind::Bookmark {
             self.cursor = event.revision;
-            if self.cursor > caches.hub.current_revision().await {
-                caches.hub.notify_revision(self.cursor).await;
-            }
+            caches.hub.notify_revision(self.cursor).await;
             return true;
         }
         if !caches.apply_event(&event) {
@@ -571,5 +569,19 @@ mod tests {
             .caches
             .pod_refs
             .related("node-a", &secret_target(), "team-a", "pull"));
+    }
+    /// # Panics
+    /// Panics when watch-task backoff does not double delay or cap it.
+    #[tokio::test]
+    async fn watch_task_sleep_backs_off_from_milliseconds() {
+        let store = memory_store().await;
+        let caches = Arc::new(Caches::empty());
+        let mut task = task_for(&store, &caches, 0);
+        assert_eq!(task.delay, Duration::from_millis(1));
+        task.sleep().await;
+        assert_eq!(task.delay, Duration::from_millis(2));
+        task.delay = Duration::from_secs(4);
+        task.sleep().await;
+        assert_eq!(task.delay, Duration::from_secs(5));
     }
 }

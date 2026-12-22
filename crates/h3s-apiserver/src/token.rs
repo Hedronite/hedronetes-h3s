@@ -954,4 +954,53 @@ mod tests {
             403
         );
     }
+    /// # Panics
+    /// Panics when empty SA UIDs, cache clear, expiration parsing or bound fields fail.
+    #[test]
+    fn cache_change_clear_expiration_and_bound_fields_cover_edges() {
+        let cache = ServiceAccountCache::default();
+        let key = crate::key("/registry/serviceaccounts/team-a/default".into()).unwrap();
+        assert!(cache.apply_local(
+            &key,
+            Some(&json!({"metadata":{"name":"default","namespace":"team-a","uid":""}}))
+        ));
+        assert_eq!(cache.cached("team-a", "default"), None);
+        assert!(cache.apply_local(
+            &key,
+            Some(&json!({"metadata":{"name":"default","namespace":"team-a","uid":"uid-1"}}))
+        ));
+        assert_eq!(cache.cached("team-a", "default"), Some("uid-1".into()));
+        cache.clear();
+        assert_eq!(cache.cached("team-a", "default"), None);
+        assert_eq!(
+            parse_expiration(&json!({"expirationSeconds":"600"}))
+                .unwrap_err()
+                .code,
+            422
+        );
+        assert!(validate_bound_fields(&json!({"extra":1})).is_err());
+        assert!(validate_bound_fields(&json!({"kind":"Pod"})).is_ok());
+    }
+
+    /// # Panics
+    /// Panics when token authorization accepts a principal with no serviceaccount permission.
+    #[tokio::test]
+    async fn authorize_token_denies_unprivileged_user() {
+        let store: Arc<dyn Storage> = Arc::new(SqliteStore::open(":memory:").await.unwrap());
+        let api = crate::Api::new(store).await.unwrap();
+        let user = User {
+            name: "nobody".into(),
+            groups: vec!["system:authenticated".into()],
+        };
+        let error = authorize_token(
+            &api,
+            &user,
+            &target(Some("team-a"), Some("default")),
+            &query(&[]),
+            "POST",
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.code, 403);
+    }
 }

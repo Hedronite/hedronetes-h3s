@@ -639,6 +639,13 @@ mod tests {
         assert!(admit(&user, &other, "create", &renamed, None).is_err());
         // The node's own object stays writable for the fields a node owns.
         assert!(admit(&user, &nodes, "update", &own, Some(&own)).is_ok());
+        let runtime = target("RuntimeClass", None, "kata", None);
+        assert_eq!(
+            admit(&user, &runtime, "create", &json!({}), None)
+                .unwrap_err()
+                .code,
+            403
+        );
     }
     fn with_section_field(base: &Value, section: &str, field: &str, value: Value) -> Value {
         let mut changed = base.clone();
@@ -816,6 +823,10 @@ mod tests {
         assert!(!index.related("a", &target, "team-a", "pull"));
         assert!(index.related("b", &target, "team-a", "pull"));
         assert!(index.apply_local(&key, None));
+        assert!(!index.related("b", &target, "team-a", "pull"));
+        assert!(index.apply_local(&key, Some(&pod)));
+        assert!(index.related("b", &target, "team-a", "pull"));
+        index.invalidate();
         assert!(!index.related("b", &target, "team-a", "pull"));
         let unsynced = PodRefIndex::empty();
         assert!(!unsynced.related("a", &target, "team-a", "pull"));

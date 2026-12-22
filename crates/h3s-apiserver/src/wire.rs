@@ -749,4 +749,47 @@ mod tests {
             other_message_json("k8s.io.api.core.v1.Namespace", &namespace, 0, &mut 100).is_ok()
         );
     }
+    /// # Panics
+    /// Panics when budget accounting or depth guards allow over-limit nested values.
+    #[test]
+    fn protobuf_budget_depth_and_float_cover_limits() {
+        let mut budget = 5;
+        assert!(check_budget(2, &mut budget).is_ok());
+        assert_eq!(budget, 4);
+        let mut budget = 100;
+        let nested = Pb::List(vec![Pb::List(vec![])]);
+        assert!(to_json(&nested, 64, &mut budget).is_err());
+        let mut budget = 100;
+        let mut entries = std::collections::HashMap::new();
+        entries.insert(MapKey::String("a".into()), Pb::List(vec![]));
+        assert!(to_json(&Pb::Map(entries), 64, &mut budget).is_err());
+        assert_eq!(float_json(&Pb::F32(1.5)), json!(1.5));
+        let mut intstr = dynamic("k8s.io.apimachinery.pkg.util.intstr.IntOrString").unwrap();
+        intstr.set_field_by_name("type", Pb::I64(0));
+        intstr.set_field_by_name("intVal", Pb::I32(1));
+        assert!(int_or_string_json(&intstr, 64, &mut 100).is_err());
+        let mut namespace = dynamic("k8s.io.api.core.v1.Namespace").unwrap();
+        namespace.set_field_by_name(
+            "metadata",
+            Pb::Message(dynamic("k8s.io.apimachinery.pkg.apis.meta.v1.ObjectMeta").unwrap()),
+        );
+        assert!(object_json(&namespace, 64, &mut 100).is_err());
+    }
+
+    /// # Panics
+    /// Panics when encoded envelopes or timestamps with one field are misread.
+    #[test]
+    fn protobuf_envelope_and_timestamp_presence_cover_edges() {
+        let mut envelope = dynamic("k8s.io.apimachinery.pkg.runtime.Unknown").unwrap();
+        envelope.set_field_by_name("contentEncoding", Pb::String("gzip".into()));
+        assert!(ensure_unencoded(&envelope).is_err());
+        envelope.set_field_by_name("contentEncoding", Pb::String(String::new()));
+        assert!(ensure_unencoded(&envelope).is_ok());
+        let mut seconds = dynamic("k8s.io.apimachinery.pkg.apis.meta.v1.Time").unwrap();
+        seconds.set_field_by_name("seconds", Pb::I64(2));
+        assert!(time_json(&seconds).unwrap().is_string());
+        let mut nanos = dynamic("k8s.io.apimachinery.pkg.apis.meta.v1.Time").unwrap();
+        nanos.set_field_by_name("nanos", Pb::I32(500));
+        assert!(time_json(&nanos).unwrap().is_string());
+    }
 }

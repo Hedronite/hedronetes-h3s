@@ -645,8 +645,20 @@ mod tests {
         );
         assert!(validate_join(&JoinRequest {
             node_name: "worker".into(),
-            password: "a".repeat(64),
+            password: "bad".into(),
             csr_pem: String::new()
+        })
+        .is_err());
+        assert!(validate_join(&JoinRequest {
+            node_name: "worker".into(),
+            password: "a".repeat(64),
+            csr_pem: "x".repeat(8193)
+        })
+        .is_err());
+        assert!(validate_join(&JoinRequest {
+            node_name: "worker".into(),
+            password: "a".repeat(64),
+            csr_pem: "x".repeat(8192)
         })
         .is_ok());
     }

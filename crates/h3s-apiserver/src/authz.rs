@@ -407,6 +407,10 @@ fn split_resource(resource: &str) -> (&str, Option<&str>) {
 /// object kind. A binding asks the same question about the role it references,
 /// unless the principal may `bind` that role. A bootstrap administrator is
 /// unaffected, so cluster bootstrap still works.
+fn nonempty_namespace(namespace: Option<&str>) -> Option<&str> {
+    namespace.filter(|namespace| !namespace.is_empty())
+}
+
 pub(crate) async fn escalation(
     api: &Api,
     user: &User,
@@ -425,10 +429,7 @@ pub(crate) async fn escalation(
         return Ok(());
     }
     let rbac = api.rbac_snapshot()?;
-    let namespace = target
-        .namespace
-        .as_deref()
-        .filter(|namespace| !namespace.is_empty());
+    let namespace = nonempty_namespace(target.namespace.as_deref());
     if matches!(plural, "roles" | "clusterroles") {
         return ensure_role_within(&rbac, user, namespace, plural, value);
     }
@@ -804,6 +805,8 @@ mod tests {
             .iter()
             .any(|role| role.metadata.namespace.as_deref() == Some("team-b")));
         let binding = rbac_json("rolebindings", Some("team-a"), "reader");
+        let writer_binding = rbac_json("rolebindings", Some("team-a"), "writer");
+        let other_binding = rbac_json("rolebindings", Some("team-b"), "reader");
         assert!(apply_local_item(
             &cache,
             "rolebindings",
@@ -815,10 +818,32 @@ mod tests {
             &cache,
             "rolebindings",
             Some("team-a"),
+            "writer",
+            Some(&writer_binding)
+        ));
+        assert!(apply_local_item(
+            &cache,
+            "rolebindings",
+            Some("team-b"),
+            "reader",
+            Some(&other_binding)
+        ));
+        assert!(apply_local_item(
+            &cache,
+            "rolebindings",
+            Some("team-a"),
             "reader",
             None
         ));
-        assert!(cache.snapshot().unwrap().role_bindings.is_empty());
+        let snapshot = cache.snapshot().unwrap();
+        let bindings = &snapshot.role_bindings;
+        assert_eq!(bindings.len(), 2);
+        assert!(bindings
+            .iter()
+            .any(|binding| binding.metadata.name.as_deref() == Some("writer")));
+        assert!(bindings
+            .iter()
+            .any(|binding| binding.metadata.namespace.as_deref() == Some("team-b")));
         let clusterrole = rbac_json("clusterroles", None, "all");
         assert!(apply_local_item(
             &cache,
@@ -845,5 +870,13 @@ mod tests {
             None
         ));
         assert!(cache.snapshot().unwrap().cluster_role_bindings.is_empty());
+    }
+    /// # Panics
+    /// Panics when empty target namespaces are not normalized before RBAC checks.
+    #[test]
+    fn nonempty_namespace_ignores_empty_strings() {
+        assert_eq!(nonempty_namespace(Some("")), None);
+        assert_eq!(nonempty_namespace(Some("team-a")), Some("team-a"));
+        assert_eq!(nonempty_namespace(None), None);
     }
 }

@@ -1349,4 +1349,90 @@ mod tests {
         )
         .is_err());
     }
+    /// # Panics
+    /// Panics when network or storage dispatch skips a supported resource kind.
+    #[test]
+    fn network_and_storage_dispatch_cover_supported_kinds() {
+        let mut ingress = json!({"spec":{}});
+        assert!(prepare_network("Ingress", &mut ingress).is_ok());
+        let mut service = json!({"spec":{"type":"ClusterIP","ports":[{"port":80}]}});
+        assert!(prepare_network("Service", &mut service).is_ok());
+        let mut pv = json!({"spec":{"accessModes":["ReadWriteOnce"],"capacity":{"storage":"1Gi"},"local":{"path":"/tmp/pv"}}});
+        assert!(prepare_storage_kind("PersistentVolume", &mut pv, None).is_ok());
+        let mut class = json!({"provisioner":"h3s.io/local-path"});
+        assert!(prepare_storage_kind("StorageClass", &mut class, None).is_ok());
+        let mut lease = json!({"spec":{"leaseDurationSeconds":5}});
+        assert!(prepare_storage_kind("Lease", &mut lease, None).is_ok());
+        let mut unknown = json!({});
+        assert!(prepare_storage_kind("ConfigMap", &mut unknown, None).is_ok());
+    }
+
+    /// # Panics
+    /// Panics when immutability, generation or grace-period guards accept bad updates.
+    #[test]
+    fn immutability_generation_and_grace_cover_edge_cases() {
+        let base = json!({"immutable":true,"data":{"a":"x"},"binaryData":{"b":"y"}});
+        assert!(!immutable_data_changed(&base, &base));
+        let mut changed = base.clone();
+        crate::json_set(&mut changed, &["data"], json!({"a":"z"}));
+        assert!(immutable_data_changed(&changed, &base));
+        let mut binary = base.clone();
+        crate::json_set(&mut binary, &["binaryData"], json!({"b":"z"}));
+        assert!(immutable_data_changed(&binary, &base));
+        let mut data_changed = json!({"metadata":{},"immutable":false,"data":{"a":"y"}});
+        assert!(immutable_data_changed(
+            &data_changed,
+            &json!({"immutable":false,"data":{"a":"x"}})
+        ));
+        crate::json_set(&mut data_changed, &["immutable"], json!(true));
+        assert!(check_immutable_data(
+            &data_changed,
+            &json!({"immutable":true,"data":{"a":"x"}}),
+            "Secret"
+        )
+        .is_err());
+        let deployment = resource("Deployment");
+        let old = json!({"metadata":{"generation":1,"annotations":{"a":"1"}},"spec":{}});
+        let mut new = json!({"metadata":{"annotations":{"a":"2"}},"spec":{}});
+        update_generation(deployment, &mut new, Some(&old)).unwrap();
+        assert_eq!(crate::json_at(&new, &["metadata", "generation"]), &json!(2));
+        assert!(check_termination_grace(&json!({"restartPolicy":"Always","dnsPolicy":"ClusterFirst","terminationGracePeriodSeconds":0})).is_ok());
+        assert!(check_termination_grace(&json!({"restartPolicy":"Always","dnsPolicy":"ClusterFirst","terminationGracePeriodSeconds":-1})).is_err());
+    }
+
+    /// # Panics
+    /// Panics when image pull policy defaults or port name validation diverge.
+    #[test]
+    fn container_image_and_port_names_cover_latest_digest_and_duplicates() {
+        let mut latest = json!({"image":"foo:latest"});
+        container_image(&mut latest).unwrap();
+        assert_eq!(
+            crate::json_at(&latest, &["imagePullPolicy"]),
+            &json!("Always")
+        );
+        let mut versioned = json!({"image":"foo:v1"});
+        container_image(&mut versioned).unwrap();
+        assert_eq!(
+            crate::json_at(&versioned, &["imagePullPolicy"]),
+            &json!("IfNotPresent")
+        );
+        let mut digest = json!({"image":"foo@bar"});
+        container_image(&mut digest).unwrap();
+        assert_eq!(
+            crate::json_at(&digest, &["imagePullPolicy"]),
+            &json!("IfNotPresent")
+        );
+        let mut registry = json!({"image":"registry:5000/foo"});
+        container_image(&mut registry).unwrap();
+        assert_eq!(
+            crate::json_at(&registry, &["imagePullPolicy"]),
+            &json!("Always")
+        );
+        let mut names = BTreeSet::new();
+        assert!(validate_port_name(&json!({"name":"http"}), true, &mut names).is_ok());
+        assert!(validate_port_name(&json!({"name":"http"}), true, &mut names).is_err());
+        assert!(validate_port_name(&json!({"name":""}), true, &mut names).is_err());
+        assert!(validate_port_name(&json!({"name":"bad name"}), true, &mut names).is_err());
+        assert!(validate_port_name(&json!({"name":""}), false, &mut names).is_ok());
+    }
 }

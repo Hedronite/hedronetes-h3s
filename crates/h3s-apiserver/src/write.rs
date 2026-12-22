@@ -1174,11 +1174,13 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(pending.status(), 200);
+        assert!(store.get(&k).await.unwrap().is_some());
         let obj = object(created.clone()).unwrap();
-        let result = finish_namespace_delete(&api, k, created, obj)
+        let result = finish_namespace_delete(&api, k.clone(), created, obj)
             .await
             .unwrap();
         assert_eq!(result.status(), 200);
+        assert!(store.get(&k).await.unwrap().is_none());
     }
     /// # Panics
     /// Panics when the requested resource kind is unknown.
@@ -1284,6 +1286,42 @@ mod tests {
         assert_eq!(
             validate_binding_target(&wrong_target).unwrap_err().code,
             400
+        );
+    }
+    /// # Panics
+    /// Panics when naming, binding preconditions or generation updates accept bad input.
+    #[test]
+    fn normalized_name_binding_preconditions_and_generation_cover_edges() {
+        let mut update = json!({"metadata":{"generateName":"x-"}});
+        assert!(normalized_name("update", &mut update).is_err());
+        let mut created = json!({"metadata":{"generateName":"pod-"}});
+        assert!(normalized_name("create", &mut created)
+            .unwrap()
+            .starts_with("pod-"));
+        let pod = json!({"metadata":{"uid":"u1"},"spec":{}});
+        let wrong_uid: k8s_openapi::api::core::v1::Binding = serde_json::from_value(
+            json!({"metadata":{"uid":"wrong"},"target":{"kind":"Node","name":"n"}}),
+        )
+        .unwrap();
+        assert_eq!(check_bindable(&pod, &wrong_uid, 7).unwrap_err().code, 409);
+        let wrong_revision: k8s_openapi::api::core::v1::Binding = serde_json::from_value(
+            json!({"metadata":{"resourceVersion":"8"},"target":{"kind":"Node","name":"n"}}),
+        )
+        .unwrap();
+        assert_eq!(
+            check_bindable(&pod, &wrong_revision, 7).unwrap_err().code,
+            409
+        );
+        let good: k8s_openapi::api::core::v1::Binding =
+            serde_json::from_value(json!({"target":{"kind":"Node","name":"n"}})).unwrap();
+        assert!(check_bindable(&pod, &good, 7).is_ok());
+        let bound = json!({"metadata":{"uid":"u1"},"spec":{"nodeName":"node-a"}});
+        assert_eq!(check_bindable(&bound, &good, 7).unwrap_err().code, 409);
+        let mut generation = json!({"metadata":{"generation":4}});
+        increment_generation(&mut generation).unwrap();
+        assert_eq!(
+            crate::json_at(&generation, &["metadata", "generation"]),
+            &json!(5)
         );
     }
 }
