@@ -131,14 +131,16 @@ struct WatchTask {
     delay: Duration,
 }
 
+struct WatchSession;
+
 impl WatchTask {
     async fn run(mut self) {
         while self.caches.upgrade().is_some() {
-            self.session().await;
+            let _ = self.session().await;
         }
     }
 
-    async fn session(&mut self) {
+    async fn session(&mut self) -> WatchSession {
         let select = WatchSelect::new("/registry/", Some(self.cursor));
         match self.store.watch(select).await {
             Ok(stream) => {
@@ -150,6 +152,7 @@ impl WatchTask {
                 self.sleep().await;
             }
         }
+        WatchSession
     }
 
     async fn consume(&mut self, mut stream: h3s_storage::WatchStream) {
@@ -583,5 +586,23 @@ mod tests {
         task.delay = Duration::from_secs(4);
         task.sleep().await;
         assert_eq!(task.delay, Duration::from_secs(5));
+    }
+    /// # Panics
+    /// Panics when consuming a valid event returns early without invalidating at stream end.
+    #[tokio::test]
+    async fn watch_task_consume_invalidates_after_valid_events() {
+        let store = memory_store().await;
+        let caches = Arc::new(Caches::empty());
+        let mut task = task_for(&store, &caches, 0);
+        let event = event(
+            EventKind::Added,
+            2,
+            "/registry/configmaps/default/a",
+            &json!({}),
+        );
+        task.consume(Box::pin(futures_util::stream::iter(vec![Ok(event)])))
+            .await;
+        assert!(caches.rbac.snapshot().is_err());
+        assert_eq!(task.delay, Duration::from_millis(2));
     }
 }
