@@ -398,6 +398,8 @@ fn timestamp_nanos(message: &DynamicMessage) -> Result<i32> {
     }
 }
 
+/// # Errors
+/// Returns an error when the stored timestamp fields are invalid.
 fn time_parts(message: &DynamicMessage) -> Result<(i64, i32)> {
     Ok((timestamp_seconds(message)?, timestamp_nanos(message)?))
 }
