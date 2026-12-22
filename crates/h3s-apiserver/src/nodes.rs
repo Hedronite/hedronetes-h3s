@@ -640,12 +640,9 @@ mod tests {
         // The node's own object stays writable for the fields a node owns.
         assert!(admit(&user, &nodes, "update", &own, Some(&own)).is_ok());
         let runtime = target("RuntimeClass", None, "kata", None);
-        assert_eq!(
-            admit(&user, &runtime, "create", &json!({}), None)
-                .unwrap_err()
-                .code,
-            403
-        );
+        let denied = admit(&user, &runtime, "create", &json!({}), None).unwrap_err();
+        assert_eq!(denied.code, 403);
+        assert!(denied.message.contains("RuntimeClasses"));
     }
     fn with_section_field(base: &Value, section: &str, field: &str, value: Value) -> Value {
         let mut changed = base.clone();

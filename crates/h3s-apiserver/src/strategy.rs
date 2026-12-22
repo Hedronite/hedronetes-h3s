@@ -1359,10 +1359,18 @@ mod tests {
         assert!(prepare_network("Service", &mut service).is_ok());
         let mut pv = json!({"spec":{"accessModes":["ReadWriteOnce"],"capacity":{"storage":"1Gi"},"local":{"path":"/tmp/pv"}}});
         assert!(prepare_storage_kind("PersistentVolume", &mut pv, None).is_ok());
+        assert!(prepare_storage_kind("PersistentVolume", &mut json!({"spec":{}}), None).is_err());
         let mut class = json!({"provisioner":"h3s.io/local-path"});
         assert!(prepare_storage_kind("StorageClass", &mut class, None).is_ok());
+        assert!(prepare_storage_kind("StorageClass", &mut json!({}), None).is_err());
         let mut lease = json!({"spec":{"leaseDurationSeconds":5}});
         assert!(prepare_storage_kind("Lease", &mut lease, None).is_ok());
+        assert!(prepare_storage_kind(
+            "Lease",
+            &mut json!({"spec":{"leaseDurationSeconds":0}}),
+            None
+        )
+        .is_err());
         let mut unknown = json!({});
         assert!(prepare_storage_kind("ConfigMap", &mut unknown, None).is_ok());
     }
