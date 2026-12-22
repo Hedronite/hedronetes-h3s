@@ -879,4 +879,37 @@ mod tests {
         assert_eq!(nonempty_namespace(Some("team-a")), Some("team-a"));
         assert_eq!(nonempty_namespace(None), None);
     }
+    /// # Panics
+    /// Panics when a namespaced RoleBinding is checked with cluster scope instead of namespace scope.
+    #[tokio::test]
+    async fn binding_escalation_checks_role_rules_in_namespace_scope() {
+        let store: Arc<dyn Storage> = Arc::new(SqliteStore::open(":memory:").await.unwrap());
+        store
+            .create(object("/registry/roles/team-a/reader", &role_value()))
+            .await
+            .unwrap();
+        let api = Api::new(store).await.unwrap();
+        let cache = RbacCache::empty();
+        cache.replace(Rbac::default());
+        assert!(cache.apply_local(
+            &StoreKey::new("/registry/roles/team-a/reader").unwrap(),
+            Some(&role_value())
+        ));
+        let binding = json!({"apiVersion":"rbac.authorization.k8s.io/v1","kind":"RoleBinding","metadata":{"name":"read","namespace":"team-a"},"roleRef":{"apiGroup":"rbac.authorization.k8s.io","kind":"Role","name":"reader"},"subjects":[{"apiGroup":"rbac.authorization.k8s.io","kind":"User","name":"alice"}]});
+        assert!(cache.apply_local(
+            &StoreKey::new("/registry/rolebindings/team-a/read").unwrap(),
+            Some(&binding)
+        ));
+        let rbac = cache.snapshot().unwrap();
+        let user = User {
+            name: "alice".into(),
+            groups: vec!["system:authenticated".into()],
+        };
+        let value = json!({"roleRef":{"kind":"Role","name":"reader"}});
+        assert!(
+            ensure_binding_within(&api, &rbac, &user, Some("team-a"), &value)
+                .await
+                .is_ok()
+        );
+    }
 }
