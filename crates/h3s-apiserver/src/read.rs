@@ -1253,4 +1253,13 @@ mod tests {
         assert_eq!(step.scanned, 2);
         assert_eq!(step.returned, 1);
     }
+    /// # Panics
+    /// Panics when a zero list limit is not replaced by the default page size.
+    #[test]
+    fn parse_list_query_zero_limit_defaults_to_page_size() {
+        let query = parse_list_query(&target(), &query_map(&[("limit", "0")])).unwrap();
+        assert_eq!(query.limit, 256);
+        let capped = parse_list_query(&target(), &query_map(&[("limit", "5000")])).unwrap();
+        assert_eq!(capped.limit, 4096);
+    }
 }

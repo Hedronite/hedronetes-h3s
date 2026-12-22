@@ -717,4 +717,23 @@ mod tests {
             .unwrap_err();
         assert_eq!(error.code, 400);
     }
+    /// # Panics
+    /// Panics when failure status payloads or exit-code frame selection are wrong.
+    #[test]
+    fn exec_success_frames_and_failure_status_cover_status_payloads() {
+        let failure = failure_status(axum::http::StatusCode::INTERNAL_SERVER_ERROR, b"boom");
+        assert_eq!(crate::json_at(&failure, &["code"]), &json!(500));
+        assert_eq!(
+            crate::json_at(&failure, &["message"]).as_str(),
+            Some("boom")
+        );
+        for (exit, expected) in [(0, "Success"), (7, "NonZeroExitCode")] {
+            let frames = exec_success_frames(&json!({"exitCode":exit}));
+            let Some(Message::Binary(bytes)) = frames.first() else {
+                panic!("missing status frame");
+            };
+            let text = String::from_utf8_lossy(bytes.get(1..).unwrap_or_default());
+            assert!(text.contains(expected), "{text}");
+        }
+    }
 }
