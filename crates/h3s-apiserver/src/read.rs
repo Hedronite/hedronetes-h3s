@@ -1277,6 +1277,12 @@ mod tests {
         let current = current_revision(&api.store, &target().prefix())
             .await
             .unwrap();
+        assert!(validate_anchor(&api.store, &target().prefix(), current + 1)
+            .await
+            .is_err());
+        assert!(validate_anchor(&api.store, &target().prefix(), current)
+            .await
+            .is_ok());
         assert!(anchor_initial(&api, &target().prefix(), Some(current + 1))
             .await
             .is_err());
