@@ -1134,6 +1134,10 @@ mod tests {
             vec!["x".to_owned(), "kubernetes".to_owned()]
         );
         assert_eq!(
+            namespace_finalizers(&json!({"metadata":{"finalizers":["x"]}})),
+            vec!["x".to_owned(), "kubernetes".to_owned()]
+        );
+        assert_eq!(
             namespace_finalizers(&json!({})),
             vec!["kubernetes".to_owned()]
         );

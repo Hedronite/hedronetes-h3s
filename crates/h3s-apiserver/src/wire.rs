@@ -792,4 +792,14 @@ mod tests {
         nanos.set_field_by_name("nanos", Pb::I32(500));
         assert!(time_json(&nanos).unwrap().is_string());
     }
+    /// # Panics
+    /// Panics when protobuf enum numbers are not converted as small integers.
+    #[test]
+    fn protobuf_enum_numbers_convert_as_small_integers() {
+        assert_eq!(small_integer_json(&Pb::EnumNumber(7)), Some(json!(7)));
+        assert_eq!(
+            to_json(&Pb::EnumNumber(-2), 0, &mut 100).unwrap(),
+            json!(-2)
+        );
+    }
 }

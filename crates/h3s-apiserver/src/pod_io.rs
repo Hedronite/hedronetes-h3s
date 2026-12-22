@@ -729,10 +729,15 @@ mod tests {
         );
         for (exit, expected) in [(0, "Success"), (7, "NonZeroExitCode")] {
             let frames = exec_success_frames(&json!({"exitCode":exit}));
-            let Some(Message::Binary(bytes)) = frames.first() else {
-                panic!("missing status frame");
-            };
-            let text = String::from_utf8_lossy(bytes.get(1..).unwrap_or_default());
+            let text = frames
+                .first()
+                .and_then(|frame| match frame {
+                    Message::Binary(bytes) => Some(
+                        String::from_utf8_lossy(bytes.get(1..).unwrap_or_default()).into_owned(),
+                    ),
+                    _ => None,
+                })
+                .unwrap_or_default();
             assert!(text.contains(expected), "{text}");
         }
     }
