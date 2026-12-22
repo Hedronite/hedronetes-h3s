@@ -115,7 +115,7 @@ fn kubelet_request(method: &str, path: &str) -> Result<Request<Empty<axum::body:
         .header("host", "kubelet")
         .header("connection", "close")
         .body(Empty::<axum::body::Bytes>::new())
-        .map_err(|error| gateway(error))
+        .map_err(gateway)
 }
 
 fn response_content_type(response: &hyper::Response<hyper::body::Incoming>) -> String {
@@ -196,15 +196,11 @@ async fn kubelet_tls(
     state: &Bootstrap,
     node: &str,
 ) -> Result<tokio_rustls::client::TlsStream<h3s_supervisor::TunnelStream>> {
-    let stream = api
-        .supervisor
-        .open_kubelet(node)
-        .await
-        .map_err(|error| gateway(error))?;
+    let stream = api.supervisor.open_kubelet(node).await.map_err(gateway)?;
     tokio_rustls::TlsConnector::from(Arc::clone(&state.kubelet_client))
         .connect(h3s_certs::kubelet_server_name(node), stream)
         .await
-        .map_err(|error| gateway(error))
+        .map_err(gateway)
 }
 
 /// # Errors
@@ -219,15 +215,12 @@ async fn send_kubelet_request(
     let tls = kubelet_tls(api, state, node).await?;
     let (mut sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(tls))
         .await
-        .map_err(|error| gateway(error))?;
+        .map_err(gateway)?;
     let driver = Driver(tokio::spawn(async move {
         let _ = connection.await;
     }));
     let outgoing = kubelet_request(method, path)?;
-    let response = sender
-        .send_request(outgoing)
-        .await
-        .map_err(|error| gateway(error))?;
+    let response = sender.send_request(outgoing).await.map_err(gateway)?;
     Ok((response, driver))
 }
 
@@ -254,7 +247,7 @@ async fn kubelet_exchange(
     let content_type = response_content_type(&response);
     let bytes = to_bytes(Body::new(response.into_body()), call.max_bytes)
         .await
-        .map_err(|error| gateway(error))?;
+        .map_err(gateway)?;
     kubelet_response(call.route, status, &content_type, bytes)
 }
 
