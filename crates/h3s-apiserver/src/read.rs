@@ -1068,6 +1068,12 @@ mod tests {
         ));
         pending = true;
         assert!(matches!(
+            bookmark_outcome(&bookmark, false, &mut pending, "v1", "ConfigMap"),
+            EventOutcome::Line(_)
+        ));
+        assert!(!pending);
+        pending = true;
+        assert!(matches!(
             bookmark_outcome(&bookmark, true, &mut pending, "v1", "ConfigMap"),
             EventOutcome::Line(_)
         ));
@@ -1261,5 +1267,39 @@ mod tests {
         assert_eq!(query.limit, 256);
         let capped = parse_list_query(&target(), &query_map(&[("limit", "5000")])).unwrap();
         assert_eq!(capped.limit, 4096);
+    }
+    /// # Panics
+    /// Panics when the hub event branch is skipped or initial watch anchors accept future revisions.
+    #[tokio::test]
+    async fn poll_hub_and_anchor_initial_cover_error_paths() {
+        let store: Arc<dyn Storage> = Arc::new(SqliteStore::open(":memory:").await.unwrap());
+        let api = Api::new(Arc::clone(&store)).await.unwrap();
+        let current = current_revision(&api.store, &target().prefix())
+            .await
+            .unwrap();
+        assert!(anchor_initial(&api, &target().prefix(), Some(current + 1))
+            .await
+            .is_err());
+        let event_value = event(
+            EventKind::Added,
+            current + 1,
+            r#"{"metadata":{"name":"a","namespace":"team-a"}}"#,
+        );
+        assert!(api.caches.hub.publish(event_value).await);
+        let options = WatchOptions {
+            initial: None,
+            requested: None,
+            timeout: Duration::from_millis(1),
+            bookmarks: false,
+        };
+        let anchor = WatchAnchor {
+            cursor: current,
+            snapshot: None,
+            initial_pending: false,
+        };
+        let mut body = WatchBody::new(&api, &target(), selection(), None, &options, &anchor);
+        let batch = body.poll_hub().await;
+        assert_eq!(batch.lines.len(), 1);
+        assert_eq!(body.cursor, current + 1);
     }
 }
