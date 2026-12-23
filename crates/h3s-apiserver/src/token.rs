@@ -424,3 +424,36 @@ pub async fn authenticate(api: &Api, token: &str) -> Result<User> {
         ],
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use h3s_storage::StoredObject;
+
+    /// # Panics
+    /// Panics when the ServiceAccount UID cache fails to filter, clear or store UID changes.
+    #[test]
+    fn service_account_cache_tracks_uid_changes_clear_and_remember() {
+        let cache = ServiceAccountCache::default();
+        let sa_key = key("/registry/serviceaccounts/team-a/default".into()).unwrap();
+        assert!(cache.apply_local(&sa_key, Some(&json!({"metadata":{"uid":""}}))));
+        assert_eq!(cache.cached("team-a", "default"), None);
+        assert!(cache.apply_local(&sa_key, Some(&json!({"metadata":{"uid":"uid-1"}}))));
+        assert_eq!(cache.cached("team-a", "default"), Some("uid-1".into()));
+        cache.clear();
+        assert_eq!(cache.cached("team-a", "default"), None);
+        cache.remember("team-a", "default", "uid-2");
+        assert_eq!(cache.cached("team-a", "default"), Some("uid-2".into()));
+        assert!(cache.apply_event(&WatchEvent {
+            previous: None,
+            kind: EventKind::Deleted,
+            revision: 2,
+            object: Some(StoredObject {
+                key: sa_key,
+                value: Vec::new(),
+                revision: 2,
+            }),
+        }));
+        assert_eq!(cache.cached("team-a", "default"), None);
+    }
+}
