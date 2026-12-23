@@ -71,6 +71,8 @@ fn same_port(before: &Value, after: &Value) -> bool {
     }
     before["port"] == after["port"] && before["protocol"] == after["protocol"]
 }
+/// # Errors
+/// Returns an error when the operation or validation fails.
 /// Service IPs and node ports already published by the other Services.
 async fn published(
     store: &Arc<dyn Storage>,

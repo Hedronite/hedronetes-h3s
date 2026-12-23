@@ -23,6 +23,8 @@ pub(crate) struct ConnectionContext {
     _permit: Arc<OwnedSemaphorePermit>,
 }
 
+/// # Errors
+/// Returns an error when the operation or validation fails.
 /// Identity is derived from the completed rustls handshake, never from headers.
 /// Bound accepted connections and TLS handshake time; shutdown drops all peers.
 pub async fn serve(

@@ -19,6 +19,8 @@ fn corrupt(message: &str) -> Failure {
     Failure::new(500, "InternalError", message)
 }
 
+/// # Errors
+/// Returns an error when the operation or validation fails.
 fn node_cidr(node: &Value) -> Result<Option<&str>> {
     let cidr = node["spec"]["podCIDR"].as_str().filter(|v| !v.is_empty());
     if let Some(list) = node["spec"].get("podCIDRs").filter(|v| !v.is_null()) {
@@ -34,6 +36,8 @@ fn node_cidr(node: &Value) -> Result<Option<&str>> {
     }
     Ok(cidr)
 }
+/// # Errors
+/// Returns an error when the operation or validation fails.
 async fn load(
     store: &Arc<dyn Storage>,
     configured: &NodeCidrAllocations,
@@ -53,12 +57,16 @@ async fn load(
     }
     Ok((saved, state))
 }
+/// # Errors
+/// Returns an error when the operation or validation fails.
 pub(crate) async fn snapshot(
     store: &Arc<dyn Storage>,
     configured: &NodeCidrAllocations,
 ) -> Result<NodeCidrAllocations> {
     Ok(load(store, configured).await?.1)
 }
+/// # Errors
+/// Returns an error when the operation or validation fails.
 pub(crate) async fn initialize(
     store: &Arc<dyn Storage>,
     configured: &NodeCidrAllocations,
@@ -175,6 +183,8 @@ mod tests {
     use h3s_storage::SqliteStore;
     use serde_json::json;
 
+    /// # Panics
+    /// Panics when a precondition or fixture check fails.
     #[tokio::test]
     async fn reserved_before_node_write_survives_reopen_and_rejects_pool_drift() {
         let dir = tempfile::tempdir().unwrap();
@@ -215,6 +225,8 @@ mod tests {
         assert!(snapshot(&store, &config).await.is_err());
     }
 
+    /// # Panics
+    /// Panics when a precondition or fixture check fails.
     #[tokio::test]
     async fn imports_all_pages_and_rejects_ambiguous_registry_without_partial_commit() {
         let dir = tempfile::tempdir().unwrap();

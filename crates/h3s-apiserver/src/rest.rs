@@ -7,6 +7,8 @@ use crate::{
 use axum::{body::Body, http::Request, response::Response};
 use h3s_auth::User;
 
+/// # Errors
+/// Returns an error when the operation or validation fails.
 pub(crate) async fn execute(
     api: &Api,
     user: &User,
@@ -74,6 +76,8 @@ pub(crate) async fn execute(
     }
 }
 
+/// # Errors
+/// Returns an error when the operation or validation fails.
 /// The Kubernetes verb for a method and target, checked against what each
 /// subresource supports.
 fn verb(method: &str, target: &Target, watch: bool) -> Result<&'static str> {
