@@ -43,7 +43,7 @@ pub async fn proxy(
         namespace: None,
         name: Some(node),
     });
-    if !api.rbac().await?.allows(user, &auth) {
+    if !api.rbac_snapshot()?.allows(user, &auth) {
         return Err(Failure::new(403, "Forbidden", "node proxy access denied"));
     }
     if request.method() != "GET" {

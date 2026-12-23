@@ -725,3 +725,211 @@ async fn patch_growth_is_bounded_before_persistence() {
     assert_eq!(code, 413, "{failure}");
     assert_eq!(s.json(s.admin(), "GET", path, json!({})).await.1, original);
 }
+
+const RBAC: &str = "/apis/rbac.authorization.k8s.io/v1/namespaces/team-a";
+const CONFIGMAPS: &str = "/api/v1/namespaces/team-a/configmaps";
+const CUSTOM_ACCOUNT: &str = "/api/v1/namespaces/team-a/serviceaccounts/custom";
+
+fn role(rules: &Value) -> Value {
+    json!({"apiVersion":"rbac.authorization.k8s.io/v1","kind":"Role","metadata":{"name":"reader"},"rules":rules})
+}
+
+fn binding(subject: &str) -> Value {
+    json!({"apiVersion":"rbac.authorization.k8s.io/v1","kind":"RoleBinding","metadata":{"name":"reader"},"roleRef":{"apiGroup":"rbac.authorization.k8s.io","kind":"Role","name":"reader"},"subjects":[{"apiGroup":"rbac.authorization.k8s.io","kind":"User","name":subject}]})
+}
+
+fn reader_rules() -> Value {
+    json!([{"apiGroups":[""],"resources":["configmaps"],"verbs":["get","list"]}])
+}
+
+fn versioned_role(rules: &Value, resource_version: &Value) -> Value {
+    json!({"apiVersion":"rbac.authorization.k8s.io/v1","kind":"Role","metadata":{"name":"reader","resourceVersion":resource_version},"rules":rules})
+}
+
+async fn status(server: &Server, name: &str, path: &str) -> Option<u16> {
+    let cert = server.pki.issue_client(name, None).ok()?;
+    let client = server.pki.client_config(Some(&cert)).ok()?;
+    Some(server.json(client, "GET", path, json!({})).await.0)
+}
+
+/// # Panics
+/// Panics when the reader role or binding cannot be seeded.
+async fn seed_reader_grant(server: &Server, subject: &str) -> Value {
+    let (code, created) = server
+        .json(
+            server.admin(),
+            "POST",
+            &format!("{RBAC}/roles"),
+            role(&reader_rules()),
+        )
+        .await;
+    assert_eq!(code, 201, "{created}");
+    let (code, bound) = server
+        .json(
+            server.admin(),
+            "POST",
+            &format!("{RBAC}/rolebindings"),
+            binding(subject),
+        )
+        .await;
+    assert_eq!(code, 201, "{bound}");
+    created
+}
+
+async fn anonymous_status(server: &Server, bearer: &str) -> Option<u16> {
+    let client = server.pki.client_config(None).ok()?;
+    let headers = [("authorization", bearer)];
+    let response = server.raw(client, "GET", "/api", json!({}), &headers).await;
+    Some(response.status().as_u16())
+}
+
+/// # Panics
+/// Panics when the custom ServiceAccount or token cannot be created.
+async fn issue_custom(server: &Server) -> String {
+    let (code, created) = server
+        .json(
+            server.admin(),
+            "POST",
+            "/api/v1/namespaces/team-a/serviceaccounts",
+            json!({"apiVersion":"v1","kind":"ServiceAccount","metadata":{"name":"custom"}}),
+        )
+        .await;
+    assert_eq!(code, 201, "{created}");
+    let (code, issued) = server
+        .json(
+            server.admin(),
+            "POST",
+            &format!("{CUSTOM_ACCOUNT}/token"),
+            json!({"apiVersion":"authentication.k8s.io/v1","kind":"TokenRequest","spec":{"expirationSeconds":600}}),
+        )
+        .await;
+    assert_eq!(code, 201, "{issued}");
+    let token = issued
+        .pointer("/status/token")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    format!("Bearer {token}")
+}
+
+/// # Panics
+/// Panics when the server fixture or assertion setup fails.
+#[tokio::test]
+async fn rbac_cache_invalidates_immediately_on_role_update() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = Server::start(dir.path()).await;
+    s.namespace("team-a").await;
+    let created = seed_reader_grant(&s, "alice").await;
+    assert_eq!(status(&s, "alice", CONFIGMAPS).await.unwrap(), 200);
+    let version = created
+        .pointer("/metadata/resourceVersion")
+        .cloned()
+        .unwrap_or_default();
+    let cleared = versioned_role(&json!([]), &version);
+    let (code, updated) = s
+        .json(s.admin(), "PUT", &format!("{RBAC}/roles/reader"), cleared)
+        .await;
+    assert_eq!(code, 200, "{updated}");
+    assert_eq!(status(&s, "alice", CONFIGMAPS).await.unwrap(), 403);
+    let version = updated
+        .pointer("/metadata/resourceVersion")
+        .cloned()
+        .unwrap_or_default();
+    let restored = versioned_role(&reader_rules(), &version);
+    let (code, updated) = s
+        .json(s.admin(), "PUT", &format!("{RBAC}/roles/reader"), restored)
+        .await;
+    assert_eq!(code, 200, "{updated}");
+    assert_eq!(status(&s, "alice", CONFIGMAPS).await.unwrap(), 200);
+}
+
+/// # Panics
+/// Panics when the server fixture or assertion setup fails.
+#[tokio::test]
+async fn rbac_cache_invalidates_immediately_on_role_delete() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = Server::start(dir.path()).await;
+    s.namespace("team-a").await;
+    seed_reader_grant(&s, "alice").await;
+    assert_eq!(status(&s, "alice", CONFIGMAPS).await.unwrap(), 200);
+    assert_eq!(
+        s.json(
+            s.admin(),
+            "DELETE",
+            &format!("{RBAC}/roles/reader"),
+            json!({})
+        )
+        .await
+        .0,
+        200
+    );
+    assert_eq!(status(&s, "alice", CONFIGMAPS).await.unwrap(), 403);
+}
+
+/// # Panics
+/// Panics when the server fixture or assertion setup fails.
+#[tokio::test]
+async fn rbac_cache_invalidates_immediately_on_binding_delete() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = Server::start(dir.path()).await;
+    s.namespace("team-a").await;
+    let _ = seed_reader_grant(&s, "bob").await;
+    assert_eq!(status(&s, "bob", CONFIGMAPS).await.unwrap(), 200);
+    assert_eq!(
+        s.json(
+            s.admin(),
+            "DELETE",
+            &format!("{RBAC}/rolebindings/reader"),
+            json!({})
+        )
+        .await
+        .0,
+        200
+    );
+    assert_eq!(status(&s, "bob", CONFIGMAPS).await.unwrap(), 403);
+}
+
+/// # Panics
+/// Panics when the server fixture or assertion setup fails.
+#[tokio::test]
+async fn service_account_uid_cache_revokes_immediately_on_delete() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = Server::start(dir.path()).await;
+    s.namespace("team-a").await;
+    let bearer = issue_custom(&s).await;
+    assert_eq!(anonymous_status(&s, &bearer).await.unwrap(), 200);
+    assert_eq!(
+        s.json(s.admin(), "DELETE", CUSTOM_ACCOUNT, json!({}))
+            .await
+            .0,
+        200
+    );
+    assert_eq!(anonymous_status(&s, &bearer).await.unwrap(), 401);
+}
+
+/// # Panics
+/// Panics when the server fixture or assertion setup fails.
+#[tokio::test]
+async fn service_account_uid_cache_revokes_on_delete_and_recreate() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = Server::start(dir.path()).await;
+    s.namespace("team-a").await;
+    let bearer = issue_custom(&s).await;
+    assert_eq!(anonymous_status(&s, &bearer).await.unwrap(), 200);
+    assert_eq!(
+        s.json(s.admin(), "DELETE", CUSTOM_ACCOUNT, json!({}))
+            .await
+            .0,
+        200
+    );
+    assert_eq!(anonymous_status(&s, &bearer).await.unwrap(), 401);
+    let (code, recreated) = s
+        .json(
+            s.admin(),
+            "POST",
+            "/api/v1/namespaces/team-a/serviceaccounts",
+            json!({"apiVersion":"v1","kind":"ServiceAccount","metadata":{"name":"custom"}}),
+        )
+        .await;
+    assert_eq!(code, 201, "{recreated}");
+    assert_eq!(anonymous_status(&s, &bearer).await.unwrap(), 401);
+}
