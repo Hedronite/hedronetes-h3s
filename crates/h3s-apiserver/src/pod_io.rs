@@ -8,7 +8,8 @@ use axum::{
         ws::{close_code, CloseFrame, Message, WebSocketUpgrade},
         FromRequest,
     },
-    http::Request,
+    http::{Request, StatusCode},
+    response::Response,
 };
 use futures_util::SinkExt;
 use serde_json::{json, Value};
@@ -16,11 +17,9 @@ use std::collections::BTreeMap;
 
 const LOG_BYTES: usize = 2 * 1024 * 1024;
 
-pub async fn logs(
-    api: &Api,
-    target: &Target,
-    q: &BTreeMap<String, String>,
-) -> Result<axum::response::Response> {
+/// # Errors
+/// Returns an error when the operation or validation fails.
+fn validate_log_query(q: &BTreeMap<String, String>) -> Result<()> {
     for key in q.keys() {
         if !matches!(
             key.as_str(),
@@ -29,34 +28,46 @@ pub async fn logs(
             return Err(bad("unsupported log query parameter"));
         }
     }
-    if flag(q, "follow")? {
-        return Err(Failure::new(
-            400,
-            "BadRequest",
-            "log follow is not implemented",
-        ));
-    }
-    let pod = load_pod(api, target).await?;
+    Ok(())
+}
+
+/// # Errors
+/// Returns an error when the operation or validation fails.
+fn log_attempt(pod: &Value, q: &BTreeMap<String, String>) -> Result<(String, u32)> {
     let previous = flag(q, "previous")?;
-    let timestamps = flag(q, "timestamps")?;
-    let tail_lines = match q.get("tailLines") {
-        None => None,
-        Some(v) => Some(v.parse::<u32>().map_err(|_| bad("invalid tailLines"))?),
-    };
     let (container, mut attempt, _) =
-        resolve_container(&pod, q.get("container").map(String::as_str))?;
+        resolve_container(pod, q.get("container").map(String::as_str))?;
     if previous {
         if attempt == 0 {
             return Err(bad("previous container log is not available"));
         }
         attempt -= 1;
     }
-    let node = assigned_node(&pod)?;
-    let uid = pod["metadata"]["uid"]
-        .as_str()
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| Failure::new(500, "InternalError", "Pod uid is missing"))?
-        .to_owned();
+    Ok((container, attempt))
+}
+
+/// # Errors
+/// Returns an error when the operation or validation fails.
+fn tail_lines(q: &BTreeMap<String, String>) -> Result<Option<u32>> {
+    match q.get("tailLines") {
+        None => Ok(None),
+        Some(value) => value
+            .parse::<u32>()
+            .map(Some)
+            .map_err(|error| bad(format!("invalid tailLines: {error}"))),
+    }
+}
+
+/// # Errors
+/// Returns an error when the operation or validation fails.
+fn log_query(
+    q: &BTreeMap<String, String>,
+    container: String,
+    attempt: u32,
+    uid: String,
+) -> Result<Vec<(String, String)>> {
+    let timestamps = flag(q, "timestamps")?;
+    let tail_lines = tail_lines(q)?;
     let mut query = vec![
         ("uid".to_string(), uid),
         ("container".to_string(), container),
@@ -65,19 +76,68 @@ pub async fn logs(
     if timestamps {
         query.push(("timestamps".to_string(), "true".into()));
     }
-    if let Some(n) = tail_lines {
-        query.push(("tailLines".to_string(), n.to_string()));
+    if let Some(lines) = tail_lines {
+        query.push(("tailLines".to_string(), lines.to_string()));
     }
-    kubelet::forward(api, node, "GET", "containerLogs", &query, LOG_BYTES).await
+    Ok(query)
 }
 
-pub async fn exec(
+struct LogRequest {
+    node: String,
+    query: Vec<(String, String)>,
+}
+
+/// # Errors
+/// Returns an error when the operation or validation fails.
+fn pod_uid(pod: &Value) -> Result<String> {
+    crate::json_at(pod, &["metadata", "uid"])
+        .as_str()
+        .filter(|uid| !uid.is_empty())
+        .map(str::to_owned)
+        .ok_or_else(|| Failure::new(500, "InternalError", "Pod uid is missing"))
+}
+
+/// # Errors
+/// Returns an error when the operation or validation fails.
+fn log_request(pod: &Value, q: &BTreeMap<String, String>) -> Result<LogRequest> {
+    let node = assigned_node(pod)?.to_owned();
+    let (container, attempt) = log_attempt(pod, q)?;
+    let uid = pod_uid(pod)?;
+    let query = log_query(q, container, attempt, uid)?;
+    Ok(LogRequest { node, query })
+}
+
+/// # Errors
+/// Returns an error when the operation or validation fails.
+pub async fn logs(
     api: &Api,
     target: &Target,
     q: &BTreeMap<String, String>,
-    commands: &[String],
-    request: Request<Body>,
 ) -> Result<axum::response::Response> {
+    validate_log_query(q)?;
+    if flag(q, "follow")? {
+        return Err(Failure::new(
+            400,
+            "BadRequest",
+            "log follow is not implemented",
+        ));
+    }
+    let pod = load_pod(api, target).await?;
+    let request = log_request(&pod, q)?;
+    kubelet::forward(
+        api,
+        &request.node,
+        "GET",
+        "containerLogs",
+        &request.query,
+        LOG_BYTES,
+    )
+    .await
+}
+
+/// # Errors
+/// Returns an error when the operation or validation fails.
+fn validate_exec_keys(q: &BTreeMap<String, String>) -> Result<()> {
     for key in q.keys() {
         if !matches!(
             key.as_str(),
@@ -93,6 +153,12 @@ pub async fn exec(
             return Err(bad("unsupported exec query parameter"));
         }
     }
+    Ok(())
+}
+
+/// # Errors
+/// Returns an error when the operation or validation fails.
+fn validate_exec_streaming(q: &BTreeMap<String, String>) -> Result<()> {
     if flag(q, "stdin")? || flag(q, "tty")? {
         return Err(Failure::new(
             400,
@@ -100,23 +166,34 @@ pub async fn exec(
             "streaming exec (stdin/tty) is not implemented",
         ));
     }
-    if commands.is_empty() || commands.iter().any(|c| c.is_empty()) {
+    Ok(())
+}
+
+/// # Errors
+/// Returns an error when the operation or validation fails.
+fn validate_exec_query(q: &BTreeMap<String, String>, commands: &[String]) -> Result<()> {
+    validate_exec_keys(q)?;
+    validate_exec_streaming(q)?;
+    if commands.is_empty() || commands.iter().any(String::is_empty) {
         return Err(bad("exec requires a command"));
     }
-    let pod = load_pod(api, target).await?;
-    let (_, _, container_id) = resolve_container(&pod, q.get("container").map(String::as_str))?;
-    if container_id.is_empty() {
-        return Err(Failure::new(409, "Conflict", "container is not running"));
-    }
-    let node = assigned_node(&pod)?.to_owned();
-    let timeout = match q.get("timeoutSeconds") {
-        None => 10u32,
-        Some(v) => v
+    Ok(())
+}
+
+/// # Errors
+/// Returns an error when the operation or validation fails.
+fn exec_timeout(q: &BTreeMap<String, String>) -> Result<u32> {
+    match q.get("timeoutSeconds") {
+        None => Ok(10),
+        Some(value) => value
             .parse::<u32>()
             .ok()
-            .filter(|n| (1..=30).contains(n))
-            .ok_or_else(|| bad("invalid timeoutSeconds"))?,
-    };
+            .filter(|seconds| (1..=30).contains(seconds))
+            .ok_or_else(|| bad("invalid timeoutSeconds")),
+    }
+}
+
+fn exec_query(container_id: String, timeout: u32, commands: &[String]) -> Vec<(String, String)> {
     let mut query = vec![
         ("containerId".to_string(), container_id),
         ("timeoutSeconds".to_string(), timeout.to_string()),
@@ -124,17 +201,61 @@ pub async fn exec(
     for command in commands {
         query.push(("command".to_string(), command.clone()));
     }
-    let upgrade = request
+    query
+}
+
+fn websocket_upgrade(request: &Request<Body>) -> bool {
+    request
         .headers()
         .get("upgrade")
-        .and_then(|v| v.to_str().ok())
-        .is_some_and(|v| v.eq_ignore_ascii_case("websocket"));
-    if upgrade {
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| value.eq_ignore_ascii_case("websocket"))
+}
+
+/// # Errors
+/// Returns an error when the operation or validation fails.
+fn exec_container(pod: &Value, q: &BTreeMap<String, String>) -> Result<String> {
+    let (_, _, container_id) = resolve_container(pod, q.get("container").map(String::as_str))?;
+    if container_id.is_empty() {
+        return Err(Failure::new(409, "Conflict", "container is not running"));
+    }
+    Ok(container_id)
+}
+
+/// # Errors
+/// Returns an error when the operation or validation fails.
+async fn resolve_exec(
+    api: &Api,
+    target: &Target,
+    q: &BTreeMap<String, String>,
+    commands: &[String],
+) -> Result<(String, Vec<(String, String)>)> {
+    validate_exec_query(q, commands)?;
+    let pod = load_pod(api, target).await?;
+    let container_id = exec_container(&pod, q)?;
+    let node = assigned_node(&pod)?.to_owned();
+    let timeout = exec_timeout(q)?;
+    Ok((node, exec_query(container_id, timeout, commands)))
+}
+
+/// # Errors
+/// Returns an error when the operation or validation fails.
+pub async fn exec(
+    api: &Api,
+    target: &Target,
+    q: &BTreeMap<String, String>,
+    commands: &[String],
+    request: Request<Body>,
+) -> Result<axum::response::Response> {
+    let (node, query) = resolve_exec(api, target, q, commands).await?;
+    if websocket_upgrade(&request) {
         return websocket_exec(api.clone(), node, query, request).await;
     }
     kubelet::forward(api, &node, "POST", "exec", &query, LOG_BYTES).await
 }
 
+/// # Errors
+/// Returns an error when the operation or validation fails.
 async fn websocket_exec(
     api: Api,
     node: String,
@@ -151,14 +272,7 @@ async fn websocket_exec(
             "v3.channel.k8s.io",
         ])
         .on_upgrade(move |mut socket| async move {
-            let frame = match kubelet::forward(&api, &node, "POST", "exec", &query, LOG_BYTES).await
-            {
-                Ok(response) => match exec_frames(response).await {
-                    Ok(frames) => frames,
-                    Err(error) => vec![status_frame(&error.value())],
-                },
-                Err(error) => vec![status_frame(&error.value())],
-            };
+            let frame = exec_forward_frames(&api, &node, &query).await;
             for message in frame {
                 if socket.send(message).await.is_err() {
                     break;
@@ -179,42 +293,59 @@ fn exec_websocket_close() -> Message {
     }))
 }
 
-async fn exec_frames(response: axum::response::Response) -> Result<Vec<Message>> {
+async fn exec_forward_frames(api: &Api, node: &str, query: &[(String, String)]) -> Vec<Message> {
+    match kubelet::forward(api, node, "POST", "exec", query, LOG_BYTES).await {
+        Ok(response) => exec_frames(response)
+            .await
+            .unwrap_or_else(|error| vec![status_frame(&error.value())]),
+        Err(error) => vec![status_frame(&error.value())],
+    }
+}
+
+/// # Errors
+/// Returns an error when the operation or validation fails.
+async fn exec_frames(response: Response) -> Result<Vec<Message>> {
     let (parts, body) = response.into_parts();
     let bytes = to_bytes(body, LOG_BYTES)
         .await
         .map_err(|_| Failure::new(502, "BadGateway", "kubelet exec response failed"))?;
     if !parts.status.is_success() {
-        let value: Value = serde_json::from_slice(&bytes).unwrap_or_else(|_| {
-            json!({"apiVersion":"v1","kind":"Status","status":"Failure","message":String::from_utf8_lossy(&bytes),"code":parts.status.as_u16()})
-        });
-        return Ok(vec![status_frame(&value)]);
+        return Ok(vec![status_frame(&failure_status(parts.status, &bytes))]);
     }
     let value: Value = serde_json::from_slice(&bytes)
         .map_err(|_| Failure::new(502, "BadGateway", "kubelet exec returned invalid JSON"))?;
+    Ok(exec_success_frames(&value))
+}
+
+fn failure_status(status: StatusCode, bytes: &[u8]) -> Value {
+    serde_json::from_slice(bytes).unwrap_or_else(|_| {
+        json!({"apiVersion":"v1","kind":"Status","status":"Failure","message":String::from_utf8_lossy(bytes),"code":status.as_u16()})
+    })
+}
+
+fn exec_success_frames(value: &Value) -> Vec<Message> {
     let mut frames = Vec::new();
-    if let Some(stdout) = value["stdout"].as_str().filter(|s| !s.is_empty()) {
+    if let Some(stdout) = value["stdout"].as_str().filter(|text| !text.is_empty()) {
         frames.push(channel(1, stdout.as_bytes()));
     }
-    if let Some(stderr) = value["stderr"].as_str().filter(|s| !s.is_empty()) {
+    if let Some(stderr) = value["stderr"].as_str().filter(|text| !text.is_empty()) {
         frames.push(channel(2, stderr.as_bytes()));
     }
     let exit = value["exitCode"].as_i64().unwrap_or(0);
-    if exit == 0 {
-        frames.push(status_frame(
-            &json!({"apiVersion":"v1","kind":"Status","status":"Success","metadata":{}}),
-        ));
+    frames.push(if exit == 0 {
+        status_frame(&json!({"apiVersion":"v1","kind":"Status","status":"Success","metadata":{}}))
     } else {
-        frames.push(status_frame(&json!({
+        status_frame(&json!({
             "apiVersion":"v1",
             "kind":"Status",
             "status":"Failure",
             "reason":"NonZeroExitCode",
             "details":{"causes":[{"reason":"ExitCode","message":exit.to_string()}]}
-        })));
-    }
-    Ok(frames)
+        }))
+    });
+    frames
 }
+
 fn channel(id: u8, data: &[u8]) -> Message {
     let mut buf = Vec::with_capacity(1 + data.len());
     buf.push(id);
@@ -225,6 +356,8 @@ fn status_frame(value: &Value) -> Message {
     channel(3, value.to_string().as_bytes())
 }
 
+/// # Errors
+/// Returns an error when the operation or validation fails.
 async fn load_pod(api: &Api, target: &Target) -> Result<Value> {
     let ns = target
         .namespace
@@ -241,12 +374,16 @@ async fn load_pod(api: &Api, target: &Target) -> Result<Value> {
         .ok_or_else(|| Failure::new(404, "NotFound", "object not found"))?;
     object(stored)
 }
+/// # Errors
+/// Returns an error when the operation or validation fails.
 fn assigned_node(pod: &Value) -> Result<&str> {
     pod["spec"]["nodeName"]
         .as_str()
         .filter(|s| !s.is_empty())
         .ok_or_else(|| bad("Pod is not assigned to a node"))
 }
+/// # Errors
+/// Returns an error when the operation or validation fails.
 fn resolve_container(pod: &Value, requested: Option<&str>) -> Result<(String, u32, String)> {
     let spec = pod["spec"]["containers"]
         .as_array()
@@ -285,6 +422,8 @@ fn resolve_container(pod: &Value, requested: Option<&str>) -> Result<(String, u3
         .to_owned();
     Ok((name, attempt, id))
 }
+/// # Errors
+/// Returns an error when the operation or validation fails.
 fn flag(q: &BTreeMap<String, String>, name: &str) -> Result<bool> {
     match q.get(name).map(String::as_str) {
         None => Ok(false),
@@ -298,6 +437,8 @@ fn flag(q: &BTreeMap<String, String>, name: &str) -> Result<bool> {
 mod tests {
     use super::*;
 
+    /// # Panics
+    /// Panics when a precondition or fixture check fails.
     #[test]
     fn exec_websocket_closes_with_normal_code() {
         match exec_websocket_close() {
@@ -306,6 +447,298 @@ mod tests {
                 assert!(frame.reason.is_empty());
             }
             other => panic!("expected Close 1000, got {other:?}"),
+        }
+    }
+    fn query(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
+        pairs
+            .iter()
+            .map(|(key, value)| ((*key).to_owned(), (*value).to_owned()))
+            .collect()
+    }
+
+    /// # Panics
+    /// Panics when a precondition or fixture check fails.
+    fn response(status: u16, body: &str) -> Response {
+        Response::builder()
+            .status(status)
+            .body(Body::from(body.to_owned()))
+            .unwrap()
+    }
+
+    /// # Panics
+    /// Panics when a precondition or fixture check fails.
+    fn frame_id(frame: &Message) -> u8 {
+        match frame {
+            Message::Binary(bytes) => bytes.first().copied().unwrap_or_default(),
+            _ => unreachable!("expected binary frame"),
+        }
+    }
+
+    /// # Panics
+    /// Panics when exec response frames or query/flag helpers misclassify inputs.
+    #[tokio::test]
+    async fn exec_frames_and_query_helpers_cover_success_failure_and_errors() {
+        let frames = exec_frames(response(
+            200,
+            r#"{"stdout":"out","stderr":"err","exitCode":0}"#,
+        ))
+        .await
+        .unwrap();
+        assert_eq!(
+            frames.iter().map(frame_id).collect::<Vec<_>>(),
+            vec![1, 2, 3]
+        );
+        let nonzero = exec_frames(response(200, r#"{"stdout":"out","exitCode":7}"#))
+            .await
+            .unwrap();
+        assert_eq!(nonzero.iter().map(frame_id).collect::<Vec<_>>(), vec![1, 3]);
+        let empty = exec_frames(response(200, "{}")).await.unwrap();
+        assert_eq!(empty.iter().map(frame_id).collect::<Vec<_>>(), vec![3]);
+        let json_error = exec_frames(response(409, r#"{"kind":"Status","status":"Failure"}"#))
+            .await
+            .unwrap();
+        assert_eq!(json_error.first().map(frame_id), Some(3));
+        let text_error = exec_frames(response(500, "kubelet exploded"))
+            .await
+            .unwrap();
+        assert_eq!(text_error.first().map(frame_id), Some(3));
+        assert_eq!(
+            exec_frames(response(200, "not-json"))
+                .await
+                .unwrap_err()
+                .code,
+            502
+        );
+        assert!(exec_success_frames(&json!({"stdout":"x","stderr":"y","exitCode":2})).len() == 3);
+        assert_eq!(exec_query("cid".into(), 5, &["echo".into()]).len(), 3);
+        assert_eq!(exec_timeout(&query(&[])).unwrap(), 10);
+        assert_eq!(exec_timeout(&query(&[("timeoutSeconds", "1")])).unwrap(), 1);
+        assert_eq!(
+            exec_timeout(&query(&[("timeoutSeconds", "30")])).unwrap(),
+            30
+        );
+        assert_eq!(
+            exec_timeout(&query(&[("timeoutSeconds", "31")]))
+                .unwrap_err()
+                .code,
+            400
+        );
+        assert_eq!(
+            exec_timeout(&query(&[("timeoutSeconds", "x")]))
+                .unwrap_err()
+                .code,
+            400
+        );
+        assert!(validate_exec_query(&query(&[("container", "c")]), &["sh".into()]).is_ok());
+        assert_eq!(
+            validate_exec_query(&query(&[("bad", "1")]), &["sh".into()])
+                .unwrap_err()
+                .code,
+            400
+        );
+        assert_eq!(
+            validate_exec_query(&query(&[("stdin", "true")]), &["sh".into()])
+                .unwrap_err()
+                .code,
+            400
+        );
+        assert_eq!(
+            validate_exec_query(&query(&[("tty", "1")]), &["sh".into()])
+                .unwrap_err()
+                .code,
+            400
+        );
+        assert_eq!(validate_exec_query(&query(&[]), &[]).unwrap_err().code, 400);
+        assert_eq!(
+            validate_exec_query(&query(&[]), &["".into()])
+                .unwrap_err()
+                .code,
+            400
+        );
+        let ws = Request::builder()
+            .header("upgrade", "websocket")
+            .body(Body::empty())
+            .unwrap();
+        assert!(websocket_upgrade(&ws));
+        let plain = Request::builder().body(Body::empty()).unwrap();
+        assert!(!websocket_upgrade(&plain));
+        let pod = json!({"metadata":{"uid":"uid-1"},"spec":{"nodeName":"node-a","containers":[{"name":"web"}]},"status":{"containerStatuses":[{"name":"web","restartCount":2,"containerID":"containerd://abc"}]}});
+        assert_eq!(
+            resolve_container(&pod, None).unwrap(),
+            ("web".into(), 2, "abc".into())
+        );
+        assert_eq!(resolve_container(&pod, Some("web")).unwrap().2, "abc");
+        assert!(resolve_container(&pod, Some("missing")).is_err());
+        assert_eq!(pod_uid(&pod).unwrap(), "uid-1");
+        assert_eq!(pod_uid(&json!({})).unwrap_err().code, 500);
+        assert_eq!(assigned_node(&pod).unwrap(), "node-a");
+        assert_eq!(assigned_node(&json!({"spec":{}})).unwrap_err().code, 400);
+        assert!(flag(&query(&[("stdout", "true")]), "stdout").unwrap());
+        assert!(flag(&query(&[("stdout", "0")]), "stdout").is_ok());
+        assert!(flag(&query(&[("stdout", "bad")]), "stdout").is_err());
+        assert_eq!(
+            query(&[("container", "web")])
+                .get("container")
+                .map(String::as_str),
+            Some("web")
+        );
+        let missing = json!({"spec":{"containers":[]}});
+        assert!(resolve_container(&missing, None).is_err());
+        let multi = json!({"spec":{"containers":[{"name":"a"},{"name":"b"}]}});
+        assert!(resolve_container(&multi, None).is_err());
+        assert!(validate_log_query(&query(&[("container", "c")])).is_ok());
+        assert!(validate_log_query(&query(&[("bad", "1")])).is_err());
+        assert!(tail_lines(&query(&[("tailLines", "10")])).unwrap() == Some(10));
+        assert!(tail_lines(&query(&[("tailLines", "x")])).is_err());
+        assert!(
+            log_query(
+                &query(&[("timestamps", "true"), ("tailLines", "5")]),
+                "c".into(),
+                1,
+                "uid".into()
+            )
+            .unwrap()
+            .len()
+                == 5
+        );
+        assert_eq!(exec_container(&json!({"spec":{"containers":[{"name":"a"}]},"status":{"containerStatuses":[{"name":"a","containerID":"containerd://x"}]}}), &query(&[])).unwrap(), "x");
+        assert_eq!(
+            exec_container(&json!({"spec":{"containers":[{"name":"a"}]}}), &query(&[]))
+                .unwrap_err()
+                .code,
+            409
+        );
+        assert_eq!(exec_container(&json!({"spec":{"containers":[{"name":"a"}]},"status":{"containerStatuses":[{"name":"a","containerID":"containerd://x"}]}}), &query(&[("container","missing")])).unwrap_err().code, 400);
+        assert_eq!(frames.len(), 3);
+    }
+
+    /// # Panics
+    /// Panics when a missing node is not turned into an ERROR status frame.
+    #[tokio::test]
+    async fn exec_forward_frames_reports_missing_node() {
+        let store: std::sync::Arc<dyn h3s_storage::Storage> =
+            std::sync::Arc::new(h3s_storage::SqliteStore::open(":memory:").await.unwrap());
+        let api = Api::new(store).await.unwrap();
+        let frames = exec_forward_frames(&api, "missing", &[("command".into(), "sh".into())]).await;
+        assert_eq!(frames.len(), 1);
+        assert_eq!(frames.first().map(frame_id), Some(3));
+    }
+    /// # Panics
+    /// Panics when log request assembly misses assigned node or uid validation.
+    #[test]
+    fn log_request_assembles_kubelet_query_and_rejects_missing_uid() {
+        let pod = json!({"metadata":{"uid":"uid-1"},"spec":{"nodeName":"node-a","containers":[{"name":"web"}]},"status":{"containerStatuses":[{"name":"web","restartCount":1,"containerID":"containerd://abc"}]}});
+        let request = log_request(
+            &pod,
+            &query(&[
+                ("container", "web"),
+                ("previous", "true"),
+                ("timestamps", "true"),
+                ("tailLines", "5"),
+            ]),
+        )
+        .unwrap();
+        assert_eq!(request.node, "node-a");
+        assert_eq!(request.query.len(), 5);
+        assert_eq!(
+            request.query.get(2),
+            Some(&("attempt".to_string(), "0".to_string()))
+        );
+        assert!(log_request(
+            &json!({"metadata":{},"spec":{"nodeName":"node-a","containers":[{"name":"web"}]}}),
+            &query(&[])
+        )
+        .is_err());
+        assert!(log_request(&json!({"metadata":{"uid":"u"},"spec":{}}), &query(&[])).is_err());
+    }
+
+    /// # Panics
+    /// Panics when exec resolution accepts invalid targets or omits node assignment.
+    #[tokio::test]
+    async fn resolve_exec_handles_validation_errors_and_success() {
+        let store: std::sync::Arc<dyn h3s_storage::Storage> =
+            std::sync::Arc::new(h3s_storage::SqliteStore::open(":memory:").await.unwrap());
+        store
+            .create(h3s_storage::StoredObject {
+                key: h3s_storage::StoreKey::new("/registry/pods/team-a/owned").unwrap(),
+                value: serde_json::to_vec(&json!({"apiVersion":"v1","kind":"Pod","metadata":{"name":"owned","namespace":"team-a","uid":"u"},"spec":{"nodeName":"node-a","containers":[{"name":"web","image":"x"}]},"status":{"containerStatuses":[{"name":"web","containerID":"containerd://abc"}]}})).unwrap(),
+                revision: 0,
+            })
+            .await
+            .unwrap();
+        let api = Api::new(store).await.unwrap();
+        let target =
+            crate::resources::Target::parse("/api/v1/namespaces/team-a/pods/owned/exec").unwrap();
+        assert!(
+            resolve_exec(&api, &target, &query(&[("bad", "1")]), &["sh".into()])
+                .await
+                .is_err()
+        );
+        assert!(
+            resolve_exec(&api, &target, &query(&[("stdin", "true")]), &["sh".into()])
+                .await
+                .is_err()
+        );
+        assert!(resolve_exec(&api, &target, &query(&[]), &[]).await.is_err());
+        assert!(resolve_exec(
+            &api,
+            &target,
+            &query(&[("timeoutSeconds", "0")]),
+            &["sh".into()]
+        )
+        .await
+        .is_err());
+        let missing =
+            crate::resources::Target::parse("/api/v1/namespaces/team-a/pods/missing/exec").unwrap();
+        assert!(resolve_exec(&api, &missing, &query(&[]), &["sh".into()])
+            .await
+            .is_err());
+        let (node, query) = resolve_exec(
+            &api,
+            &target,
+            &query(&[("timeoutSeconds", "5")]),
+            &["echo".into()],
+        )
+        .await
+        .unwrap();
+        assert_eq!(node, "node-a");
+        assert_eq!(query.len(), 3);
+    }
+    /// # Panics
+    /// Panics when a request without websocket upgrade headers is accepted.
+    #[tokio::test]
+    async fn websocket_exec_rejects_non_upgrade_request() {
+        let store: std::sync::Arc<dyn h3s_storage::Storage> =
+            std::sync::Arc::new(h3s_storage::SqliteStore::open(":memory:").await.unwrap());
+        let api = crate::Api::new(store).await.unwrap();
+        let request = Request::builder().body(Body::empty()).unwrap();
+        let error = websocket_exec(api, "node".into(), vec![], request)
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, 400);
+    }
+    /// # Panics
+    /// Panics when failure status payloads or exit-code frame selection are wrong.
+    #[test]
+    fn exec_success_frames_and_failure_status_cover_status_payloads() {
+        let failure = failure_status(axum::http::StatusCode::INTERNAL_SERVER_ERROR, b"boom");
+        assert_eq!(crate::json_at(&failure, &["code"]), &json!(500));
+        assert_eq!(
+            crate::json_at(&failure, &["message"]).as_str(),
+            Some("boom")
+        );
+        for (exit, expected) in [(0, "Success"), (7, "NonZeroExitCode")] {
+            let frames = exec_success_frames(&json!({"exitCode":exit}));
+            let text = frames
+                .first()
+                .and_then(|frame| match frame {
+                    Message::Binary(bytes) => Some(
+                        String::from_utf8_lossy(bytes.get(1..).unwrap_or_default()).into_owned(),
+                    ),
+                    _ => None,
+                })
+                .unwrap_or_default();
+            assert!(text.contains(expected), "{text}");
         }
     }
 }
