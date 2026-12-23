@@ -15,17 +15,19 @@ use std::{sync::Arc, time::Duration};
 pub struct Bootstrap {
     pki: Arc<h3s_certs::ClusterPki>,
     token_hash: [u8; 32],
-    slots: tokio::sync::Semaphore,
+    slots: Arc<tokio::sync::Semaphore>,
     pub kubelet_client: Arc<rustls::ClientConfig>,
 }
 impl Bootstrap {
+    /// # Errors
+    /// Returns an error when the operation or validation fails.
     pub fn new(pki: Arc<h3s_certs::ClusterPki>, token: &str) -> h3s_certs::Result<Self> {
         let identity = pki.issue_client(h3s_api::KUBELET_CLIENT_ID, None)?;
         let kubelet_client = Arc::new(pki.client_config(Some(&identity))?);
         Ok(Self {
             pki,
             token_hash: digest(token),
-            slots: tokio::sync::Semaphore::new(4),
+            slots: Arc::new(tokio::sync::Semaphore::new(4)),
             kubelet_client,
         })
     }
@@ -104,11 +106,24 @@ async fn create_registration(
     }
 }
 
-pub async fn join(api: &Api, request: Request<Body>) -> Result<Response> {
-    let state = api
-        .bootstrap
-        .as_ref()
-        .ok_or_else(|| Failure::new(404, "NotFound", "agent enrollment is not configured"))?;
+/// # Errors
+/// Returns an error when the operation or validation fails.
+fn join_token(request: &Request<Body>, state: &Bootstrap) -> Result<()> {
+    let mut headers = request.headers().get_all("authorization").iter();
+    let token = headers
+        .next()
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.strip_prefix("Bearer "))
+        .ok_or_else(invalid)?;
+    if headers.next().is_some() || !matches(&state.token_hash, token) {
+        return Err(invalid());
+    }
+    Ok(())
+}
+
+/// # Errors
+/// Returns an error when the operation or validation fails.
+fn join_http(request: &Request<Body>, state: &Bootstrap) -> Result<()> {
     if request.method() != "POST" {
         return Err(Failure::new(
             405,
@@ -123,19 +138,11 @@ pub async fn join(api: &Api, request: Request<Body>) -> Result<Response> {
             "enrollment does not accept query parameters",
         ));
     }
-    let mut headers = request.headers().get_all("authorization").iter();
-    let token = headers
-        .next()
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.strip_prefix("Bearer "))
-        .ok_or_else(invalid)?;
-    if headers.next().is_some() || !matches(&state.token_hash, token) {
-        return Err(invalid());
-    }
+    join_token(request, state)?;
     if request
         .headers()
         .get("content-type")
-        .and_then(|v| v.to_str().ok())
+        .and_then(|value| value.to_str().ok())
         != Some("application/json")
     {
         return Err(Failure::new(
@@ -144,10 +151,28 @@ pub async fn join(api: &Api, request: Request<Body>) -> Result<Response> {
             "enrollment requires application/json",
         ));
     }
-    let _permit = state
-        .slots
-        .try_acquire()
-        .map_err(|_| Failure::new(429, "TooManyRequests", "enrollment capacity reached"))?;
+    Ok(())
+}
+
+/// # Errors
+/// Returns an error when the operation or validation fails.
+fn validate_join(values: &JoinRequest) -> Result<()> {
+    if !h3s_api::valid_node_name(&values.node_name)
+        || !valid_password(&values.password)
+        || values.csr_pem.len() > 8192
+    {
+        return Err(Failure::new(
+            400,
+            "BadRequest",
+            "invalid node name, password format or CSR size",
+        ));
+    }
+    Ok(())
+}
+
+/// # Errors
+/// Returns an error when the operation or validation fails.
+async fn read_join(request: Request<Body>) -> Result<JoinRequest> {
     let bytes = tokio::time::timeout(
         Duration::from_secs(10),
         to_bytes(request.into_body(), 16 * 1024),
@@ -163,60 +188,78 @@ pub async fn join(api: &Api, request: Request<Body>) -> Result<Response> {
     })?;
     let joined: JoinRequest = serde_json::from_slice(&bytes)
         .map_err(|_| Failure::new(400, "BadRequest", "invalid enrollment request"))?;
-    if !h3s_api::valid_node_name(&joined.node_name)
-        || !valid_password(&joined.password)
-        || joined.csr_pem.len() > 8192
-    {
+    validate_join(&joined)?;
+    Ok(joined)
+}
+
+/// # Errors
+/// Returns an error when the operation or validation fails.
+fn verify_existing_password(previous: &h3s_storage::StoredObject, password: &str) -> Result<()> {
+    let record: Registration = serde_json::from_slice(&previous.value).map_err(|error| {
+        Failure::new(
+            500,
+            "InternalError",
+            format!("invalid enrollment record: {error}"),
+        )
+    })?;
+    if record.version != 1 {
         return Err(Failure::new(
-            400,
-            "BadRequest",
-            "invalid node name, password format or CSR size",
+            500,
+            "InternalError",
+            "unsupported enrollment record",
         ));
     }
-    let _guard = api.admission_writes.lock().await;
-    let registry_key = key(format!(
-        "/registry/h3s-node-identities/{}",
-        joined.node_name
-    ))?;
-    let previous = api.store.get(&registry_key).await?;
-    if let Some(previous) = &previous {
-        let record: Registration = serde_json::from_slice(&previous.value)
-            .map_err(|_| Failure::new(500, "InternalError", "invalid enrollment record"))?;
-        if record.version != 1 {
-            return Err(Failure::new(
-                500,
-                "InternalError",
-                "unsupported enrollment record",
-            ));
-        }
-        if !matches(&record.password_hash, &joined.password) {
-            return Err(invalid());
-        }
-    } else if api
+    if !matches(&record.password_hash, password) {
+        return Err(invalid());
+    }
+    Ok(())
+}
+
+/// # Errors
+/// Returns an error when the operation or validation fails.
+async fn ensure_unenrolled_node(api: &Api, node: &str) -> Result<()> {
+    let exists = api
         .store
-        .get(&key(format!("/registry/nodes/{}", joined.node_name))?)
+        .get(&key(format!("/registry/nodes/{node}"))?)
         .await?
-        .is_some()
-    {
+        .is_some();
+    if exists {
         return Err(Failure::new(
             409,
             "Conflict",
             "node exists without an enrollment record; administrator recovery is required",
         ));
     }
+    Ok(())
+}
+
+/// # Errors
+/// Returns an error when the operation or validation fails.
+async fn check_join_identity(
+    api: &Api,
+    registry_key: &h3s_storage::StoreKey,
+    joined: &JoinRequest,
+) -> Result<bool> {
+    let Some(previous) = api.store.get(registry_key).await? else {
+        ensure_unenrolled_node(api, &joined.node_name).await?;
+        return Ok(true);
+    };
+    verify_existing_password(&previous, &joined.password)?;
+    Ok(false)
+}
+
+/// # Errors
+/// Returns an error when the operation or validation fails.
+async fn sign_join(state: &Bootstrap, node: String, csr: String) -> Result<String> {
     let pki = state.pki.clone();
-    let node = joined.node_name;
-    let csr = joined.csr_pem;
-    let certificate_pem = tokio::task::spawn_blocking(move || pki.sign_node_csr(&node, &csr))
+    tokio::task::spawn_blocking(move || pki.sign_node_csr(&node, &csr))
         .await
         .map_err(|_| Failure::new(500, "InternalError", "enrollment signer unavailable"))?
-        .map_err(|_| Failure::new(400, "BadRequest", "invalid node CSR"))?;
-    let created = if previous.is_none() {
-        create_registration(&api.store, registry_key, &joined.password).await?
-    } else {
-        false
-    };
-    Ok((
+        .map_err(|error| Failure::new(400, "BadRequest", format!("invalid node CSR: {error}")))
+}
+
+fn join_response(created: bool, certificate_pem: String) -> Response {
+    (
         if created {
             axum::http::StatusCode::CREATED
         } else {
@@ -225,9 +268,71 @@ pub async fn join(api: &Api, request: Request<Body>) -> Result<Response> {
         [("cache-control", "no-store")],
         Json(JoinResponse { certificate_pem }),
     )
-        .into_response())
+        .into_response()
 }
 
+/// # Errors
+/// Returns an error when the operation or validation fails.
+async fn prepare_join(
+    request: Request<Body>,
+    state: &Bootstrap,
+) -> Result<(tokio::sync::OwnedSemaphorePermit, JoinRequest)> {
+    join_http(&request, state)?;
+    let permit = Arc::clone(&state.slots)
+        .try_acquire_owned()
+        .map_err(|error| {
+            Failure::new(
+                429,
+                "TooManyRequests",
+                format!("enrollment capacity reached: {error}"),
+            )
+        })?;
+    let joined = read_join(request).await?;
+    Ok((permit, joined))
+}
+
+/// # Errors
+/// Returns an error when the operation or validation fails.
+async fn finish_registration(
+    api: &Api,
+    registry_key: h3s_storage::StoreKey,
+    joined: &JoinRequest,
+    create: bool,
+) -> Result<bool> {
+    if !create {
+        return Ok(false);
+    }
+    create_registration(&api.store, registry_key, &joined.password).await
+}
+
+/// # Errors
+/// Returns an error when the operation or validation fails.
+async fn join_locked(api: &Api, state: &Bootstrap, joined: JoinRequest) -> Result<Response> {
+    let registry_key = key(format!(
+        "/registry/h3s-node-identities/{}",
+        joined.node_name
+    ))?;
+    let create = check_join_identity(api, &registry_key, &joined).await?;
+    let certificate_pem =
+        sign_join(state, joined.node_name.clone(), joined.csr_pem.clone()).await?;
+    let created = finish_registration(api, registry_key, &joined, create).await?;
+    Ok(join_response(created, certificate_pem))
+}
+
+/// # Errors
+/// Returns an error when the operation or validation fails.
+pub async fn join(api: &Api, request: Request<Body>) -> Result<Response> {
+    let state = api
+        .bootstrap
+        .as_ref()
+        .ok_or_else(|| Failure::new(404, "NotFound", "agent enrollment is not configured"))?;
+    let (_permit, joined) = prepare_join(request, state).await?;
+    let _guard = api.admission_writes.lock().await;
+    join_locked(api, state, joined).await
+}
+
+/// # Errors
+/// Returns an error when the operation or validation fails.
 /// The cluster CA an agent needs before it can verify any other call. This is
 /// public material: it is the trust anchor every client already holds, and
 /// fetching it is the first step of enrollment, so the request carries no
@@ -261,6 +366,8 @@ pub async fn cacerts(api: &Api, request: Request<Body>) -> Result<Response> {
         .into_response())
 }
 
+/// # Errors
+/// Returns an error when the operation or validation fails.
 /// Only an existing native node may request its own dedicated serving identity.
 pub async fn serving(api: &Api, user: &h3s_auth::User, request: Request<Body>) -> Result<Response> {
     let node = user
@@ -415,5 +522,156 @@ mod tests {
         assert!(existing_registration(&store, &mismatch, "password")
             .await
             .is_ok());
+    }
+    /// # Panics
+    /// Panics when a precondition or fixture check fails.
+    fn test_bootstrap() -> (tempfile::TempDir, Bootstrap) {
+        let dir = tempfile::tempdir().unwrap();
+        let pki = Arc::new(
+            h3s_certs::ClusterPki::open_or_create(&dir.path().join("tls"), &["localhost".into()])
+                .unwrap(),
+        );
+        let state = Bootstrap::new(pki, "join-token-for-tests").unwrap();
+        (dir, state)
+    }
+
+    /// # Panics
+    /// Panics when a precondition or fixture check fails.
+    fn join_request(
+        method: &str,
+        uri: &str,
+        token: Option<&str>,
+        content_type: Option<&str>,
+    ) -> Request<Body> {
+        let mut builder = Request::builder().method(method).uri(uri);
+        if let Some(token) = token {
+            builder = builder.header("authorization", format!("Bearer {token}"));
+        }
+        if let Some(content_type) = content_type {
+            builder = builder.header("content-type", content_type);
+        }
+        builder.body(Body::empty()).unwrap()
+    }
+
+    /// # Panics
+    /// Panics when enrollment HTTP validation accepts a malformed request.
+    #[test]
+    fn join_http_and_body_validation_cover_http_failures() {
+        let (_dir, state) = test_bootstrap();
+        assert!(join_http(
+            &join_request(
+                "POST",
+                "/v1-h3s/join",
+                Some("join-token-for-tests"),
+                Some("application/json")
+            ),
+            &state
+        )
+        .is_ok());
+        assert_eq!(
+            join_http(
+                &join_request(
+                    "GET",
+                    "/v1-h3s/join",
+                    Some("join-token-for-tests"),
+                    Some("application/json")
+                ),
+                &state
+            )
+            .unwrap_err()
+            .code,
+            405
+        );
+        assert_eq!(
+            join_http(
+                &join_request(
+                    "POST",
+                    "/v1-h3s/join?x=1",
+                    Some("join-token-for-tests"),
+                    Some("application/json")
+                ),
+                &state
+            )
+            .unwrap_err()
+            .code,
+            400
+        );
+        assert_eq!(
+            join_http(
+                &join_request("POST", "/v1-h3s/join", None, Some("application/json")),
+                &state
+            )
+            .unwrap_err()
+            .code,
+            401
+        );
+        assert_eq!(
+            join_http(
+                &join_request(
+                    "POST",
+                    "/v1-h3s/join",
+                    Some("wrong"),
+                    Some("application/json")
+                ),
+                &state
+            )
+            .unwrap_err()
+            .code,
+            401
+        );
+        assert_eq!(
+            join_http(
+                &join_request(
+                    "POST",
+                    "/v1-h3s/join",
+                    Some("join-token-for-tests"),
+                    Some("text/plain")
+                ),
+                &state
+            )
+            .unwrap_err()
+            .code,
+            415
+        );
+        assert_eq!(
+            validate_join(&JoinRequest {
+                node_name: "bad name".into(),
+                password: "x".into(),
+                csr_pem: String::new()
+            })
+            .unwrap_err()
+            .code,
+            400
+        );
+        assert!(validate_join(&JoinRequest {
+            node_name: "worker".into(),
+            password: "bad".into(),
+            csr_pem: String::new()
+        })
+        .is_err());
+        assert!(validate_join(&JoinRequest {
+            node_name: "worker".into(),
+            password: "a".repeat(64),
+            csr_pem: "x".repeat(8193)
+        })
+        .is_err());
+        assert!(validate_join(&JoinRequest {
+            node_name: "worker".into(),
+            password: "a".repeat(64),
+            csr_pem: "x".repeat(8192)
+        })
+        .is_ok());
+    }
+
+    /// # Panics
+    /// Panics when malformed enrollment bodies are not rejected with 400.
+    #[tokio::test]
+    async fn read_join_rejects_invalid_json() {
+        let request = Request::builder()
+            .method("POST")
+            .uri("/")
+            .body(Body::from("not-json"))
+            .unwrap();
+        assert_eq!(read_join(request).await.err().unwrap().code, 400);
     }
 }
