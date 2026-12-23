@@ -14,7 +14,10 @@ use axum::{
     Json,
 };
 use h3s_auth::User;
+use h3s_storage::{EventKind, Storage, StoreKey, WatchEvent};
 use serde_json::{json, Value};
+use std::collections::BTreeMap;
+use std::sync::{Arc, RwLock};
 
 /// The audience this API accepts when a request names none.
 pub const API_AUDIENCE: &str = "https://kubernetes.default.svc";
@@ -61,6 +64,131 @@ fn expiry(seconds: i64) -> Result<String> {
                 .ok()
         })
         .ok_or_else(|| invalid("invalid token lifetime"))
+}
+
+/// Watch-maintained ServiceAccount UID cache. Misses read the durable current
+/// row; deletes and UID changes are applied synchronously by local writers and
+/// asynchronously by the registry watch, revoking stale bound tokens.
+#[derive(Default)]
+pub(crate) struct ServiceAccountCache {
+    entries: RwLock<BTreeMap<String, String>>,
+}
+
+impl ServiceAccountCache {
+    pub(crate) fn apply_local(&self, key: &StoreKey, value: Option<&Value>) -> bool {
+        self.apply_change(key.as_str(), value)
+    }
+
+    pub(crate) fn apply_event(&self, event: &WatchEvent) -> bool {
+        let key = event
+            .object
+            .as_ref()
+            .map(|object| object.key.as_str())
+            .or_else(|| event.previous.as_ref().map(|object| object.key.as_str()));
+        let Some(key) = key else {
+            return false;
+        };
+        if event.kind == EventKind::Deleted {
+            return self.apply_change(key, None);
+        }
+        let Some(object) = event.object.as_ref() else {
+            return false;
+        };
+        let Ok(value) = serde_json::from_slice::<Value>(&object.value) else {
+            return false;
+        };
+        self.apply_change(key, Some(&value))
+    }
+
+    fn apply_change(&self, key: &str, value: Option<&Value>) -> bool {
+        let Some((namespace, account)) = sa_key_parts(key) else {
+            return true;
+        };
+        let Ok(mut entries) = self.entries.write() else {
+            return false;
+        };
+        let cache_key = format!("{namespace}/{account}");
+        let uid = value.and_then(|value| value.pointer("/metadata/uid"));
+        match uid.and_then(Value::as_str) {
+            Some(uid) if !uid.is_empty() => {
+                entries.insert(cache_key, uid.to_owned());
+            }
+            _ => {
+                entries.remove(&cache_key);
+            }
+        }
+        true
+    }
+
+    pub(crate) fn clear(&self) {
+        if let Ok(mut entries) = self.entries.write() {
+            entries.clear();
+        }
+    }
+
+    fn cached(&self, namespace: &str, account: &str) -> Option<String> {
+        let cache_key = format!("{namespace}/{account}");
+        self.entries
+            .read()
+            .ok()
+            .and_then(|entries| entries.get(&cache_key).cloned())
+    }
+
+    fn remember(&self, namespace: &str, account: &str, uid: &str) {
+        if let Ok(mut entries) = self.entries.write() {
+            entries.insert(format!("{namespace}/{account}"), uid.to_owned());
+        }
+    }
+
+    /// # Errors
+    /// Returns an error when the operation or validation fails.
+    async fn fetch_account(
+        &self,
+        store: &Arc<dyn Storage>,
+        namespace: &str,
+        account: &str,
+    ) -> Result<Option<String>> {
+        let stored = store
+            .get(&key(format!(
+                "/registry/serviceaccounts/{namespace}/{account}"
+            ))?)
+            .await?;
+        let Some(stored) = stored else {
+            return Ok(None);
+        };
+        let value = object(stored)?;
+        Ok(value
+            .pointer("/metadata/uid")
+            .and_then(Value::as_str)
+            .filter(|uid| !uid.is_empty())
+            .map(str::to_owned))
+    }
+
+    /// # Errors
+    /// Returns an error when the operation or validation fails.
+    pub(crate) async fn uid(
+        &self,
+        store: &Arc<dyn Storage>,
+        namespace: &str,
+        account: &str,
+    ) -> Result<Option<String>> {
+        if let Some(uid) = self.cached(namespace, account) {
+            return Ok(Some(uid));
+        }
+        let uid = self.fetch_account(store, namespace, account).await?;
+        if let Some(uid) = &uid {
+            self.remember(namespace, account, uid);
+        }
+        Ok(uid)
+    }
+}
+
+fn sa_key_parts(key: &str) -> Option<(&str, &str)> {
+    let parts: Vec<&str> = key.split('/').collect();
+    match parts.as_slice() {
+        ["", "registry", "serviceaccounts", namespace, name] => Some((*namespace, *name)),
+        _ => None,
+    }
 }
 
 /// How a token is bound to a running Pod.
@@ -279,15 +407,12 @@ pub async fn authenticate(api: &Api, token: &str) -> Result<User> {
         .ok_or_else(|| unauthorized("bound token is not valid"))?;
     // A deleted ServiceAccount revokes its outstanding tokens.
     let current = api
-        .store
-        .get(&key(format!(
-            "/registry/serviceaccounts/{namespace}/{account}"
-        ))?)
+        .caches
+        .sa_uids
+        .uid(&api.store, namespace, account)
         .await?
-        .map(object)
-        .transpose()?
         .ok_or_else(|| unauthorized("bound token is not valid"))?;
-    if current["metadata"]["uid"] != record["uid"] {
+    if Some(current.as_str()) != record.get("uid").and_then(Value::as_str) {
         return Err(unauthorized("bound token is not valid"));
     }
     Ok(User {
@@ -298,4 +423,37 @@ pub async fn authenticate(api: &Api, token: &str) -> Result<User> {
             "system:authenticated".into(),
         ],
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use h3s_storage::StoredObject;
+
+    /// # Panics
+    /// Panics when the ServiceAccount UID cache fails to filter, clear or store UID changes.
+    #[test]
+    fn service_account_cache_tracks_uid_changes_clear_and_remember() {
+        let cache = ServiceAccountCache::default();
+        let sa_key = key("/registry/serviceaccounts/team-a/default".into()).unwrap();
+        assert!(cache.apply_local(&sa_key, Some(&json!({"metadata":{"uid":""}}))));
+        assert_eq!(cache.cached("team-a", "default"), None);
+        assert!(cache.apply_local(&sa_key, Some(&json!({"metadata":{"uid":"uid-1"}}))));
+        assert_eq!(cache.cached("team-a", "default"), Some("uid-1".into()));
+        cache.clear();
+        assert_eq!(cache.cached("team-a", "default"), None);
+        cache.remember("team-a", "default", "uid-2");
+        assert_eq!(cache.cached("team-a", "default"), Some("uid-2".into()));
+        assert!(cache.apply_event(&WatchEvent {
+            previous: None,
+            kind: EventKind::Deleted,
+            revision: 2,
+            object: Some(StoredObject {
+                key: sa_key,
+                value: Vec::new(),
+                revision: 2,
+            }),
+        }));
+        assert_eq!(cache.cached("team-a", "default"), None);
+    }
 }

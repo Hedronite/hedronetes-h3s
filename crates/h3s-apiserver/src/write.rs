@@ -387,9 +387,11 @@ impl Write<'_> {
             let current = object(result.clone())?;
             if deletion_requested(&current) && !finalizers_pending(&current) {
                 self.api.store.delete(&k, result.revision).await?;
+                self.api.cache_write(&k, None);
                 return Ok(success(200));
             }
         }
+        self.api.cache_write(&k, Some(&value));
         let code = if expected.is_some() {
             StatusCode::OK
         } else {
@@ -439,6 +441,7 @@ impl Write<'_> {
         }
         check_delete_policy(&options)?;
         self.api.store.delete(&k, current.revision).await?;
+        self.api.cache_write(&k, None);
         services::release(&self.api.store, self.target.resource.kind, &uid).await?;
         Ok(success(200))
     }
@@ -628,7 +631,8 @@ async fn bind(api: &Api, target: &Target, value: Value) -> Result<Response> {
         .checked_add(1)
         .ok_or_else(|| Failure::new(422, "Invalid", "generation overflow"))?
         .into();
-    api.store.update(stored(k, &pod)?, revision).await?;
+    api.store.update(stored(k.clone(), &pod)?, revision).await?;
+    api.cache_write(&k, Some(&pod));
     Ok(success(201))
 }
 

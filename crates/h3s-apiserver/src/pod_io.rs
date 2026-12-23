@@ -290,7 +290,7 @@ fn flag(q: &BTreeMap<String, String>, name: &str) -> Result<bool> {
         None => Ok(false),
         Some("true") | Some("1") => Ok(true),
         Some("false") | Some("0") => Ok(false),
-        Some(_) => Err(bad(&format!("invalid {name} parameter"))),
+        Some(_) => Err(bad(format!("invalid {name} parameter"))),
     }
 }
 

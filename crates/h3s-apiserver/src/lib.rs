@@ -13,6 +13,7 @@ mod apply;
 mod authn;
 mod authz;
 mod bootstrap;
+mod cache;
 mod http;
 mod kubelet;
 mod node_cidrs;
@@ -72,6 +73,7 @@ impl Drop for WatchGuard {
 #[derive(Clone)]
 pub struct Api {
     store: Arc<dyn Storage>,
+    pub(crate) caches: Arc<cache::Caches>,
     bootstrap: Option<Arc<bootstrap::Bootstrap>>,
     node_cidrs: Option<h3s_api::network::NodeCidrAllocations>,
     supervisor: Arc<h3s_supervisor::Hub>,
@@ -130,9 +132,53 @@ impl From<serde_json::Error> for Failure {
         Self::new(422, "Invalid", "invalid Kubernetes JSON object")
     }
 }
-fn bad(message: &str) -> Failure {
+fn bad(message: impl Into<String>) -> Failure {
     Failure::new(400, "BadRequest", message)
 }
+/// # Errors
+/// Returns an error when the operation or validation fails.
+/// # Panics
+/// Panics when a precondition or fixture check fails.
+pub(crate) fn json_at<'a>(mut value: &'a Value, path: &[&str]) -> &'a Value {
+    for key in path {
+        value = value.get(*key).unwrap_or(&Value::Null);
+    }
+    value
+}
+
+pub(crate) fn json_at_mut<'a>(value: &'a mut Value, path: &[&str]) -> &'a mut Value {
+    let Some((first, rest)) = path.split_first() else {
+        return value;
+    };
+    match value {
+        Value::Object(map) => {
+            let child = map.entry((*first).to_owned()).or_insert(Value::Null);
+            if rest.is_empty() {
+                child
+            } else {
+                json_at_mut(child, rest)
+            }
+        }
+        _ => {
+            *value = Value::Object(serde_json::Map::new());
+            json_at_mut(value, path)
+        }
+    }
+}
+
+pub(crate) fn json_set(value: &mut Value, path: &[&str], new: Value) {
+    let Some((last, parents)) = path.split_last() else {
+        return;
+    };
+    let slot = json_at_mut(value, parents);
+    if !slot.is_object() {
+        *slot = Value::Object(serde_json::Map::new());
+    }
+    if let Some(map) = slot.as_object_mut() {
+        map.insert((*last).to_owned(), new);
+    }
+}
+
 fn object(stored: StoredObject) -> Result<Value> {
     let mut value: Value = serde_json::from_slice(&stored.value)
         .map_err(|_| Failure::new(500, "InternalError", "invalid stored object"))?;
@@ -155,9 +201,15 @@ fn object(stored: StoredObject) -> Result<Value> {
     value["metadata"]["resourceVersion"] = stored.revision.to_string().into();
     Ok(value)
 }
+/// # Errors
+/// Returns an error when the operation or validation fails.
 fn key(value: String) -> Result<StoreKey> {
     Ok(StoreKey::new(value)?)
 }
+/// # Errors
+/// Returns an error when the operation or validation fails.
+/// # Panics
+/// Panics when a precondition or fixture check fails.
 /// Registry key of the object a named request addresses.
 fn named(target: &Target) -> Result<StoreKey> {
     key(format!(
@@ -166,6 +218,8 @@ fn named(target: &Target) -> Result<StoreKey> {
         target.name.as_deref().expect("named target")
     ))
 }
+/// # Errors
+/// Returns an error when the operation or validation fails.
 fn stored(key: StoreKey, value: &Value) -> Result<StoredObject> {
     Ok(StoredObject {
         key,
@@ -173,6 +227,8 @@ fn stored(key: StoreKey, value: &Value) -> Result<StoredObject> {
         revision: 0,
     })
 }
+/// # Panics
+/// Panics when a precondition or fixture check fails.
 /// RFC 3339 at second precision, the shape Kubernetes stores and clients echo.
 fn now() -> String {
     time::OffsetDateTime::now_utc()
@@ -183,9 +239,12 @@ fn now() -> String {
 }
 
 impl Api {
+    /// # Errors
+    /// Returns an error when the operation or validation fails.
     pub async fn new(store: Arc<dyn Storage>) -> std::result::Result<Self, h3s_storage::Error> {
-        let api = Self {
+        let mut api = Self {
             store,
+            caches: Arc::new(cache::Caches::empty()),
             bootstrap: None,
             node_cidrs: None,
             supervisor: Arc::new(h3s_supervisor::Hub::default()),
@@ -194,8 +253,20 @@ impl Api {
             watches: Arc::new(AtomicU64::new(0)),
         };
         seed::cluster(&api).await?;
+        let caches = Arc::new(
+            cache::Caches::load(&api.store)
+                .await
+                .map_err(|failure| h3s_storage::Error::Worker(failure.message))?,
+        );
+        let head = caches.hub.current_revision().await;
+        cache::spawn_registry_watch(Arc::clone(&api.store), Arc::downgrade(&caches), head);
+        api.caches = caches;
         Ok(api)
     }
+    /// # Errors
+    /// Returns an error when the operation or validation fails.
+    /// # Panics
+    /// Panics when a precondition or fixture check fails.
     async fn bootstrap(
         &self,
         path: String,
@@ -203,16 +274,23 @@ impl Api {
     ) -> std::result::Result<(), h3s_storage::Error> {
         value["metadata"]["uid"] = uuid::Uuid::new_v4().to_string().into();
         value["metadata"]["creationTimestamp"] = now().into();
+        let key = StoreKey::new(path)?;
         let obj = StoredObject {
-            key: StoreKey::new(path)?,
+            key: key.clone(),
             value: serde_json::to_vec(&value).expect("known bootstrap JSON"),
             revision: 0,
         };
         match self.store.create(obj).await {
-            Ok(_) | Err(h3s_storage::Error::AlreadyExists(_)) => Ok(()),
+            Ok(_) => {
+                self.caches.sync_local(&key, Some(&value));
+                Ok(())
+            }
+            Err(h3s_storage::Error::AlreadyExists(_)) => Ok(()),
             Err(e) => Err(e),
         }
     }
+    /// # Errors
+    /// Returns an error when the operation or validation fails.
     /// Enable durable IPv4 node allocation before serving requests. Existing
     /// reservations and Node allocations are checked before the listener starts.
     pub async fn with_node_cidrs(
@@ -230,6 +308,8 @@ impl Api {
         drop(_write);
         Ok(self)
     }
+    /// # Errors
+    /// Returns an error when the operation or validation fails.
     pub fn with_bootstrap(
         mut self,
         pki: Arc<h3s_certs::ClusterPki>,
@@ -262,6 +342,8 @@ impl Api {
         self.watches.fetch_add(1, Ordering::Relaxed);
         WatchGuard(self.watches.clone())
     }
+    /// # Errors
+    /// Returns an error when the operation or validation fails.
     /// Read-only counters for `/metrics`, with the current store revision.
     pub async fn snapshot(&self) -> std::result::Result<Snapshot, h3s_storage::Error> {
         let mut selection = ListSelect::new("/registry/");
@@ -271,6 +353,9 @@ impl Api {
             watches: self.watches.load(Ordering::Relaxed),
             store_revision: self.store.list(selection).await?.revision,
         })
+    }
+    pub(crate) fn cache_write(&self, key: &StoreKey, value: Option<&Value>) {
+        self.caches.sync_local(key, value);
     }
     pub fn router(self) -> Router {
         Router::new().fallback(handle).with_state(Arc::new(self))
@@ -288,6 +373,8 @@ async fn handle(
         Err(e) => e.into_response(),
     }
 }
+/// # Errors
+/// Returns an error when the operation or validation fails.
 /// Health and join are open; everything else authenticates first and is then
 /// either a non-resource URL or a resource request.
 async fn dispatch(api: &Api, peer: Peer, request: Request<Body>) -> Result<Response> {
@@ -348,5 +435,25 @@ mod tests {
             ),
             "second node hits the configured cap"
         );
+    }
+    /// # Panics
+    /// Panics when JSON path helpers fail to read, create or overwrite nested values.
+    #[test]
+    fn json_helpers_cover_read_write_and_missing_paths() {
+        let value = json!({"a":{"b":1}});
+        assert_eq!(crate::json_at(&value, &["a", "b"]), &json!(1));
+        assert_eq!(crate::json_at(&value, &[]), &value);
+        assert!(crate::json_at(&value, &["missing", "b"]).is_null());
+        let mut changed = json!({});
+        crate::json_set(&mut changed, &[], json!(9));
+        assert_eq!(changed, json!({}));
+        crate::json_set(&mut changed, &["a", "b"], json!(2));
+        assert_eq!(crate::json_at(&changed, &["a", "b"]), &json!(2));
+        assert!(crate::json_at_mut(&mut changed, &["a", "c"]).is_null());
+        *crate::json_at_mut(&mut changed, &[]) = json!(3);
+        assert_eq!(changed, json!(3));
+        let mut scalar = json!(1);
+        *crate::json_at_mut(&mut scalar, &["a", "b"]) = json!(4);
+        assert_eq!(scalar, json!({"a":{"b":4}}));
     }
 }
