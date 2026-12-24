@@ -516,3 +516,32 @@ mod tests {
         assert!(!requests.iter().any(|(_, path, _)| path.contains("kept")));
     }
 }
+
+#[cfg(test)]
+mod mutation_tests {
+    use super::*;
+    use crate::test_support::MockApi;
+    use serde_json::json;
+
+    #[test]
+    /// # Panics
+    fn eligible_owner_requires_both_api_version_and_kind() {
+        let valid = json!({"apiVersion":"apps/v1","kind":"Deployment","metadata":{"name":"d","namespace":"default","uid":"d1","ownerReferences":[{"apiVersion":"apps/v1","kind":"Deployment","name":"top","uid":"u","controller":true}]}});
+        assert!(eligible_owner(&valid, "Deployment").is_some());
+        let wrong_api = json!({"apiVersion":"apps/v1","kind":"Deployment","metadata":{"name":"d","namespace":"default","uid":"d1","ownerReferences":[{"apiVersion":"v1","kind":"Deployment","name":"top","uid":"u","controller":true}]}});
+        assert!(eligible_owner(&wrong_api, "Deployment").is_none());
+        let wrong_kind = json!({"apiVersion":"apps/v1","kind":"Deployment","metadata":{"name":"d","namespace":"default","uid":"d1","ownerReferences":[{"apiVersion":"apps/v1","kind":"ReplicaSet","name":"top","uid":"u","controller":true}]}});
+        assert!(eligible_owner(&wrong_kind, "Deployment").is_none());
+    }
+
+    #[tokio::test]
+    /// # Panics
+    async fn workload_gc_controller_stays_pending_until_cancelled() {
+        let api = MockApi::start().await;
+        let mut task = tokio::spawn(run_workload_gc(api.client.clone()));
+        let outcome = tokio::time::timeout(Duration::from_millis(80), &mut task).await;
+        assert!(outcome.is_err(), "workload GC loop returned early");
+        task.abort();
+        drop(task.await);
+    }
+}

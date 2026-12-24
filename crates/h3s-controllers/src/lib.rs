@@ -559,3 +559,189 @@ mod tests {
             .any(|(method, path, _)| method == "PUT" && path == "/api/v1/namespaces/demo"));
     }
 }
+
+#[cfg(test)]
+mod mutation_tests {
+    use super::*;
+    use crate::test_support::{list, MockApi};
+    use serde_json::{json, Value};
+
+    const NAMESPACE_ROUTES: [(&str, &str, &str); 11] = [
+        (
+            "/apis/apps/v1/namespaces/demo/deployments",
+            "apps/v1",
+            "Deployment",
+        ),
+        (
+            "/apis/apps/v1/namespaces/demo/replicasets",
+            "apps/v1",
+            "ReplicaSet",
+        ),
+        ("/api/v1/namespaces/demo/pods", "v1", "Pod"),
+        ("/api/v1/namespaces/demo/services", "v1", "Service"),
+        (
+            "/apis/discovery.k8s.io/v1/namespaces/demo/endpointslices",
+            "discovery.k8s.io/v1",
+            "EndpointSlice",
+        ),
+        ("/api/v1/namespaces/demo/configmaps", "v1", "ConfigMap"),
+        ("/api/v1/namespaces/demo/secrets", "v1", "Secret"),
+        (
+            "/api/v1/namespaces/demo/serviceaccounts",
+            "v1",
+            "ServiceAccount",
+        ),
+        (
+            "/apis/rbac.authorization.k8s.io/v1/namespaces/demo/roles",
+            "rbac.authorization.k8s.io/v1",
+            "Role",
+        ),
+        (
+            "/apis/rbac.authorization.k8s.io/v1/namespaces/demo/rolebindings",
+            "rbac.authorization.k8s.io/v1",
+            "RoleBinding",
+        ),
+        (
+            "/apis/coordination.k8s.io/v1/namespaces/demo/leases",
+            "coordination.k8s.io/v1",
+            "Lease",
+        ),
+    ];
+
+    /// # Panics
+    fn route_namespace_lists(api: &MockApi, counts: [usize; 11]) {
+        for (index, (path, api_version, kind)) in NAMESPACE_ROUTES.iter().enumerate() {
+            let count = counts.get(index).copied().unwrap_or(0);
+            let items: Vec<Value> = (0..count)
+                .map(|item| {
+                    let name = format!("{}-{item}", kind.to_lowercase());
+                    json!({"apiVersion":api_version,"kind":kind,"metadata":{"name":name,"namespace":"demo","uid":format!("{name}-uid"),"resourceVersion":"1"}})
+                })
+                .collect();
+            api.route("GET", path, 200, list(items, "1"));
+            for item in 0..count {
+                let delete_path = format!("{path}/{}-{item}", kind.to_lowercase());
+                api.route(
+                    "DELETE",
+                    &delete_path,
+                    200,
+                    json!({"kind":"Status","status":"Success","code":200}),
+                );
+            }
+        }
+    }
+
+    #[test]
+    /// # Panics
+    fn helpers_preserve_root_ca_identity_and_respect_conflict_guards() {
+        let root = root_ca("pem");
+        assert_eq!(root.metadata.name.as_deref(), Some("kube-root-ca.crt"));
+        assert_eq!(
+            root.data
+                .as_ref()
+                .and_then(|data| data.get("ca.crt"))
+                .map(String::as_str),
+            Some("pem")
+        );
+    }
+
+    #[tokio::test]
+    /// # Panics
+    async fn conflict_guard_rejects_non_409_and_default_account_creation_is_observable() {
+        let api = MockApi::start().await;
+        api.route(
+            "POST",
+            "/api/v1/namespaces/demo/serviceaccounts",
+            500,
+            json!({"kind":"Status","status":"Failure","code":500,"reason":"InternalError","message":"boom"}),
+        );
+        let accounts = Api::<ServiceAccount>::namespaced(api.client.clone(), "demo");
+        assert!(create_ignoring_conflict(&accounts, &default_account())
+            .await
+            .is_err());
+
+        let api = MockApi::start().await;
+        api.route(
+            "GET",
+            "/api/v1/namespaces/demo/serviceaccounts/default",
+            404,
+            json!({"kind":"Status","status":"Failure","code":404,"reason":"NotFound","message":"missing"}),
+        );
+        api.route(
+            "POST",
+            "/api/v1/namespaces/demo/serviceaccounts",
+            201,
+            json!({"apiVersion":"v1","kind":"ServiceAccount","metadata":{"name":"default","namespace":"demo"}}),
+        );
+        let ctx = Context {
+            client: api.client.clone(),
+            ca_pem: "pem".into(),
+        };
+        ensure_default_account(&ctx, "demo").await.unwrap();
+        assert!(api.requests().iter().any(|(method, path, _)| {
+            method == "POST" && path == "/api/v1/namespaces/demo/serviceaccounts"
+        }));
+    }
+
+    #[tokio::test]
+    /// # Panics
+    async fn namespace_removal_helpers_sum_each_resource_group() {
+        let cases: [([usize; 11], u8); 3] = [
+            ([1, 2, 3, 4, 0, 0, 0, 0, 0, 0, 0], 0),
+            ([0, 0, 0, 0, 1, 2, 3, 4, 0, 0, 0], 1),
+            ([0, 0, 0, 0, 0, 0, 0, 0, 1, 2, 3], 2),
+        ];
+        for (counts, which) in cases {
+            let api = MockApi::start().await;
+            route_namespace_lists(&api, counts);
+            let removed = match which {
+                0 => remove_workload_objects(&api.client, "demo").await.unwrap(),
+                1 => remove_config_objects(&api.client, "demo").await.unwrap(),
+                _ => remove_access_objects(&api.client, "demo").await.unwrap(),
+            };
+            let expected = match which {
+                0 | 1 => 10,
+                _ => 6,
+            };
+            assert_eq!(removed, expected);
+        }
+    }
+
+    #[tokio::test]
+    /// # Panics
+    async fn terminating_namespace_requeues_for_each_nonzero_remainder_branch() {
+        let cases: [[usize; 11]; 5] = [
+            [1, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0],
+            [1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+            [1, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0],
+            [0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0],
+            [0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0],
+        ];
+        for counts in cases {
+            let api = MockApi::start().await;
+            route_namespace_lists(&api, counts);
+            api.route(
+                "GET",
+                "/api/v1/namespaces/demo",
+                200,
+                json!({"apiVersion":"v1","kind":"Namespace","metadata":{"name":"demo","finalizers":["kubernetes"]}}),
+            );
+            api.route(
+                "PUT",
+                "/api/v1/namespaces/demo",
+                200,
+                json!({"apiVersion":"v1","kind":"Namespace","metadata":{"name":"demo","finalizers":[]}}),
+            );
+            let ctx = Arc::new(Context {
+                client: api.client.clone(),
+                ca_pem: "pem".into(),
+            });
+            let action = collect_terminating_namespace("demo", ctx).await.unwrap();
+            assert_eq!(action, Action::requeue(Duration::from_secs(2)));
+            assert!(!api
+                .requests()
+                .iter()
+                .any(|(method, path, _)| method == "PUT" && path == "/api/v1/namespaces/demo"));
+        }
+    }
+}

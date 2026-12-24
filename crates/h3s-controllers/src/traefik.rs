@@ -61,6 +61,8 @@ fn resolve_port(ports: Option<&Vec<(String, u16)>>, port: &PortRef) -> Result<u1
     }
 }
 
+type BackendTarget = (String, u16);
+
 /// Route table shared by a polling reconciler and every HTTP connection.
 #[derive(Clone, Default)]
 pub struct Gateway(Arc<Mutex<Table>>);
@@ -120,7 +122,7 @@ impl Gateway {
     }
 
     /// # Errors
-    fn endpoint(&self, route: &Route) -> Result<(String, u16), String> {
+    fn endpoint(&self, route: &Route) -> Result<BackendTarget, String> {
         let table = self.table();
         let key = (route.namespace.clone(), route.service.clone());
         let port = resolve_port(table.ports.get(&key), &route.port)?;
@@ -613,5 +615,92 @@ mod tests {
         let client = TcpStream::connect(address);
         let (connected, _) = tokio::join!(client, accept_client(&listener, &gateway));
         assert!(connected.is_ok());
+    }
+}
+
+#[cfg(test)]
+mod mutation_tests {
+    use super::*;
+    use crate::test_support::{list, MockApi};
+    use serde_json::json;
+
+    #[test]
+    /// # Panics
+    fn port_resolution_rejects_unknown_named_ports() {
+        let ports = vec![("other".into(), 8080u16)];
+        assert_eq!(
+            resolve_port(Some(&ports), &PortRef::Name("http".into())),
+            Err(status_line(
+                503,
+                "Service Unavailable",
+                "backend port not published"
+            ))
+        );
+        assert_eq!(
+            resolve_port(Some(&ports), &PortRef::Name("other".into())),
+            Ok(8080)
+        );
+    }
+
+    #[tokio::test]
+    /// # Panics
+    async fn reconcile_report_rebuilds_routes_and_accept_client_serves_http() {
+        let api = MockApi::start().await;
+        api.route(
+            "GET",
+            "/apis/networking.k8s.io/v1/ingresses",
+            200,
+            list(
+                vec![json!({"metadata":{"name":"web","namespace":"default"},"spec":{"rules":[{"host":"app.example","http":{"paths":[{"path":"/","pathType":"Prefix","backend":{"service":{"name":"echo","port":{"number":80}}}}]}}]}})],
+                "1",
+            ),
+        );
+        api.route(
+            "GET",
+            "/api/v1/services",
+            200,
+            list(
+                vec![json!({"metadata":{"name":"echo","namespace":"default"},"spec":{"clusterIP":"10.43.0.20","ports":[{"port":80}]}})],
+                "1",
+            ),
+        );
+        let gateway = Gateway::new();
+        let ingresses = Api::<Ingress>::all(api.client.clone());
+        let services = Api::<Service>::all(api.client.clone());
+        reconcile_report(&gateway, &ingresses, &services).await;
+        assert_eq!(gateway.select("app.example", "/").unwrap().service, "echo");
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let accept_gateway = Gateway::new();
+        let accept = tokio::spawn(async move {
+            accept_client(&listener, &accept_gateway).await;
+        });
+        let mut client = TcpStream::connect(address).await.unwrap();
+        client
+            .write_all(b"GET / HTTP/1.1\r\nhost: missing\r\n\r\n")
+            .await
+            .unwrap();
+        let mut buffer = vec![0u8; 256];
+        let read = tokio::time::timeout(Duration::from_secs(1), client.read(&mut buffer))
+            .await
+            .unwrap()
+            .unwrap();
+        let response = String::from_utf8_lossy(buffer.get(..read).unwrap_or_default()).into_owned();
+        assert!(response.starts_with("HTTP/1.1 404"), "{response}");
+        accept.abort();
+        drop(accept.await);
+    }
+
+    #[tokio::test]
+    /// # Panics
+    async fn traefik_controller_stays_pending_until_cancelled() {
+        let api = MockApi::start().await;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut task = tokio::spawn(run_traefik(api.client.clone(), listener));
+        let outcome = tokio::time::timeout(Duration::from_millis(80), &mut task).await;
+        assert!(outcome.is_err(), "traefik loop returned early");
+        task.abort();
+        drop(task.await);
     }
 }

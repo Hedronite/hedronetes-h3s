@@ -234,3 +234,66 @@ mod tests {
         servicelb_once(empty.client, None).await.unwrap();
     }
 }
+
+#[cfg(test)]
+mod mutation_tests {
+    use super::*;
+    use crate::test_support::{list, MockApi};
+    use serde_json::{json, Value};
+
+    #[tokio::test]
+    /// # Panics
+    async fn service_patch_body_carries_resource_version_and_address() {
+        let api = MockApi::start().await;
+        let node = json!({
+            "apiVersion":"v1","kind":"Node","metadata":{"name":"worker"},
+            "status":{"addresses":[{"type":"InternalIP","address":"192.0.2.30"}]}
+        });
+        api.route("GET", "/api/v1/nodes", 200, list(vec![node], "1"));
+        api.route(
+            "GET",
+            "/api/v1/services",
+            200,
+            list(
+                vec![
+                    json!({"apiVersion":"v1","kind":"Service","metadata":{"name":"lb","namespace":"default","resourceVersion":"7"},"spec":{"type":"LoadBalancer"}}),
+                ],
+                "1",
+            ),
+        );
+        api.route(
+            "PATCH",
+            "/api/v1/namespaces/default/services/lb/status",
+            200,
+            json!({"apiVersion":"v1","kind":"Service","metadata":{"name":"lb","namespace":"default"}}),
+        );
+        servicelb_once(api.client.clone(), Some("worker".into()))
+            .await
+            .unwrap();
+        let body = api
+            .requests()
+            .into_iter()
+            .find_map(|(method, path, body)| {
+                (method == "PATCH" && path == "/api/v1/namespaces/default/services/lb/status")
+                    .then_some(body)
+            })
+            .unwrap_or(Value::Null);
+        assert_eq!(body.pointer("/spec/type"), Some(&json!("LoadBalancer")));
+        assert_eq!(body.pointer("/metadata/resourceVersion"), Some(&json!("7")));
+        assert_eq!(
+            body.pointer("/status/loadBalancer/ingress/0/ip"),
+            Some(&json!("192.0.2.30"))
+        );
+    }
+
+    #[tokio::test]
+    /// # Panics
+    async fn servicelb_controller_stays_pending_until_cancelled() {
+        let api = MockApi::start().await;
+        let mut task = tokio::spawn(run_servicelb(api.client.clone(), None));
+        let outcome = tokio::time::timeout(Duration::from_millis(80), &mut task).await;
+        assert!(outcome.is_err(), "servicelb loop returned early");
+        task.abort();
+        drop(task.await);
+    }
+}

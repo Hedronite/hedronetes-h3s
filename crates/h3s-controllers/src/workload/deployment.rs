@@ -5,6 +5,9 @@ use sha2::{Digest, Sha256};
 use std::sync::Arc;
 const HASH: &str = "pod-template-hash";
 const REVISION: &str = "deployment.kubernetes.io/revision";
+type RolloutStep = (usize, i64);
+type SyncSpec = (i64, i64);
+type ProgressPhase = (&'static str, &'static str);
 
 /// # Errors
 pub async fn run_deployment_controller(client: Client) -> Result<(), Error> {
@@ -74,7 +77,7 @@ fn fraction(v: &Value, desired: i64, ceil: bool) -> Result<i64, Error> {
     Ok(product / 100 + i64::from(ceil && product % 100 != 0))
 }
 /// # Errors
-fn bounds(d: &Value) -> Result<(i64, i64), Error> {
+fn bounds(d: &Value) -> Result<SyncSpec, Error> {
     let desired = replicas(d)?;
     let update = &d["spec"]["strategy"]["rollingUpdate"];
     let surge = fraction(&update["maxSurge"], desired, true)?;
@@ -107,7 +110,7 @@ fn old_with_counted_replicas(sets: &[Value], new: usize) -> bool {
         .any(|(index, set)| index != new && count(set, "replicas") > 0)
 }
 /// # Errors
-fn plan_recreate(desired: i64, sets: &[Value], new: usize) -> Result<Option<(usize, i64)>, Error> {
+fn plan_recreate(desired: i64, sets: &[Value], new: usize) -> Result<Option<RolloutStep>, Error> {
     if let Some(index) = old_with_replicas(sets, new)? {
         return Ok(Some((index, 0)));
     }
@@ -130,7 +133,7 @@ fn plan_scale_up(
     new_desired: i64,
     desired: i64,
     surge: i64,
-) -> Result<Option<(usize, i64)>, Error> {
+) -> Result<Option<RolloutStep>, Error> {
     if new_desired > desired {
         return Ok(Some((new, desired)));
     }
@@ -147,7 +150,7 @@ fn plan_scale_down(
     new: usize,
     desired: i64,
     unavailable: i64,
-) -> Result<Option<(usize, i64)>, Error> {
+) -> Result<Option<RolloutStep>, Error> {
     let available = sets
         .iter()
         .map(|set| count(set, "availableReplicas"))
@@ -172,7 +175,7 @@ fn plan_rolling(
     sets: &[Value],
     new: usize,
     desired: i64,
-) -> Result<Option<(usize, i64)>, Error> {
+) -> Result<Option<RolloutStep>, Error> {
     let (surge, unavailable) = bounds(d)?;
     let new_desired = replicas(&sets[new])?;
     if let Some(step) = plan_scale_up(sets, new, new_desired, desired, surge)? {
@@ -184,7 +187,7 @@ fn plan_rolling(
 /// Unavailable old replicas can be removed; available replicas are retained until
 /// the aggregate availability budget permits their removal.
 /// # Errors
-fn plan(d: &Value, sets: &[Value], new: usize) -> Result<Option<(usize, i64)>, Error> {
+fn plan(d: &Value, sets: &[Value], new: usize) -> Result<Option<RolloutStep>, Error> {
     let desired = replicas(d)?;
     if plan_waiting(d, sets) {
         return Ok(None);
@@ -231,7 +234,7 @@ fn hash_conflict(d: &Value) -> bool {
         || values(&d["spec"]["selector"]["matchExpressions"]).any(|rule| rule["key"] == HASH)
 }
 /// # Errors
-fn prepare_sync(d: &Value) -> Result<(i64, i64), Error> {
+fn prepare_sync(d: &Value) -> Result<SyncSpec, Error> {
     let desired = replicas(d)?;
     let minimum = minimum_ready(d)?;
     template_metadata(&d["spec"]["template"])?;
@@ -650,7 +653,7 @@ fn deployment_expired(d: &Value, old: &Value, progressed: bool, complete: bool) 
         d["spec"]["progressDeadlineSeconds"].as_i64().unwrap_or(600),
     )
 }
-fn progress_phase(d: &Value, complete: bool, expired: bool) -> (&'static str, &'static str) {
+fn progress_phase(d: &Value, complete: bool, expired: bool) -> ProgressPhase {
     if d["spec"]["paused"] == true {
         ("Unknown", "DeploymentPaused")
     } else if complete {
@@ -1115,5 +1118,677 @@ mod api_tests {
         assert!(requests
             .iter()
             .any(|(method, path, _)| method == "PUT" && path.ends_with("/orphan")));
+    }
+}
+
+#[cfg(test)]
+mod mutation_tests {
+    use super::*;
+    use crate::test_support::{list, set_path, MockApi};
+    use serde_json::json;
+
+    fn deployment_fixture() -> Value {
+        json!({
+            "apiVersion":"apps/v1","kind":"Deployment",
+            "metadata":{"name":"web","namespace":"default","uid":"dep-uid","resourceVersion":"1","generation":1},
+            "spec":{"replicas":2,"selector":{"matchLabels":{"app":"web"}},"strategy":{"type":"RollingUpdate","rollingUpdate":{"maxSurge":1,"maxUnavailable":0}},"template":{"metadata":{"labels":{"app":"web"}},"spec":{"containers":[]}}}
+        })
+    }
+    fn rs_fixture(name: &str, replicas: i64, observed: bool) -> Value {
+        json!({
+            "apiVersion":"apps/v1","kind":"ReplicaSet",
+            "metadata":{"name":name,"namespace":"default","uid":format!("{name}-uid"),"resourceVersion":"1","generation":1,"labels":{"app":"web"},"creationTimestamp":"2026-01-01T00:00:00Z"},
+            "spec":{"replicas":replicas,"selector":{"matchLabels":{"app":"web"}},"template":{"metadata":{"labels":{"app":"web"}},"spec":{"containers":[]}}},
+            "status":{"observedGeneration":if observed {1} else {0},"replicas":replicas,"availableReplicas":if observed {replicas} else {0}}
+        })
+    }
+    fn owned_pod(name: &str, set: &Value) -> Value {
+        json!({"apiVersion":"v1","kind":"Pod","metadata":{"name":name,"namespace":"default","uid":format!("{name}-uid"),"resourceVersion":"1","labels":{"app":"web"},"ownerReferences":[owner(set)]},"spec":{"containers":[]}})
+    }
+    fn condition_field(status: &Value, kind: &str, field: &str) -> Value {
+        values(status.get("conditions").unwrap_or(&Value::Null))
+            .find(|condition| condition.get("type") == Some(&json!(kind)))
+            .and_then(|condition| condition.get(field))
+            .cloned()
+            .unwrap_or(Value::Null)
+    }
+    fn live_deployment(api: &MockApi, d: &Value) {
+        api.route(
+            "GET",
+            "/apis/apps/v1/namespaces/default/deployments/web",
+            200,
+            d.clone(),
+        );
+    }
+    fn put_new_set(api: &MockApi, replicas: i64) {
+        api.route(
+            "PUT",
+            "/apis/apps/v1/namespaces/default/replicasets/new",
+            200,
+            rs_fixture("new", replicas, true),
+        );
+    }
+
+    #[test]
+    /// # Panics
+    fn rollout_plan_arithmetic_and_bounds_edges() {
+        let sets = vec![rs_fixture("old", 0, true), rs_fixture("new", 1, true)];
+        assert_eq!(plan_scale_up(&sets, 1, 1, 1, 1).unwrap(), None);
+        assert_eq!(plan_scale_up(&sets, 1, 1, 3, 2).unwrap(), Some((1, 3)));
+        let old = rs_fixture("old", 1, true);
+        let new = rs_fixture("new", 0, true);
+        assert_eq!(plan_scale_down(&[old, new], 1, 1, 1).unwrap(), Some((0, 0)));
+    }
+
+    #[test]
+    /// # Panics
+    fn hash_conflict_detects_each_source() {
+        let d = deployment_fixture();
+        assert!(!hash_conflict(&d));
+        let mut template_hash_value = d.clone();
+        set_path(
+            &mut template_hash_value,
+            "/spec/template/metadata/labels/pod-template-hash",
+            json!("x"),
+        );
+        assert!(hash_conflict(&template_hash_value));
+        let mut selector_hash = d.clone();
+        set_path(
+            &mut selector_hash,
+            "/spec/selector/matchLabels/pod-template-hash",
+            json!("x"),
+        );
+        assert!(hash_conflict(&selector_hash));
+        let mut expression_hash = d.clone();
+        set_path(
+            &mut expression_hash,
+            "/spec/selector/matchExpressions",
+            json!([{"key":HASH}]),
+        );
+        assert!(hash_conflict(&expression_hash));
+        let mut expression_other = d;
+        set_path(
+            &mut expression_other,
+            "/spec/selector/matchExpressions",
+            json!([{"key":"other"}]),
+        );
+        assert!(!hash_conflict(&expression_other));
+    }
+
+    #[test]
+    /// # Panics
+    fn prepare_sync_returns_expected_pair_and_rejects_hash_conflict() {
+        let d = deployment_fixture();
+        assert_eq!(prepare_sync(&d).unwrap(), (2, 0));
+        let mut conflicted = d;
+        set_path(
+            &mut conflicted,
+            "/spec/selector/matchLabels/pod-template-hash",
+            json!("x"),
+        );
+        assert!(prepare_sync(&conflicted).is_err());
+    }
+
+    #[test]
+    /// # Panics
+    fn orphan_and_owner_update_matrix_cover_edges() {
+        let d = deployment_fixture();
+        assert!(orphan_set(&json!({"metadata":{"ownerReferences":[]}})));
+        assert!(orphan_set(
+            &json!({"metadata":{"ownerReferences":[{"controller":false}]}})
+        ));
+        assert!(!orphan_set(
+            &json!({"metadata":{"ownerReferences":[{"controller":true}]}})
+        ));
+        let set = json!({"metadata":{"ownerReferences":[{"uid":"other"}]}});
+        let orphan_only = updated_set_owners(&d, &set, true, false);
+        assert_eq!(
+            orphan_only
+                .pointer("/metadata/ownerReferences")
+                .and_then(Value::as_array)
+                .map(Vec::len),
+            Some(1)
+        );
+        let matching_only = updated_set_owners(&d, &set, false, true);
+        assert_eq!(
+            matching_only
+                .pointer("/metadata/ownerReferences")
+                .and_then(Value::as_array)
+                .map(Vec::len),
+            Some(1)
+        );
+        let both = updated_set_owners(&d, &set, true, true);
+        assert_eq!(
+            both.pointer("/metadata/ownerReferences/1/uid"),
+            Some(&json!("dep-uid"))
+        );
+    }
+
+    #[test]
+    /// # Panics
+    fn sorted_owned_sets_keep_only_active_owned_sets() {
+        let d = deployment_fixture();
+        let mut good = rs_fixture("good", 1, true);
+        set_path(&mut good, "/metadata/ownerReferences", json!([owner(&d)]));
+        let mut dead = rs_fixture("dead", 1, true);
+        set_path(&mut dead, "/metadata/ownerReferences", json!([owner(&d)]));
+        set_path(
+            &mut dead,
+            "/metadata/deletionTimestamp",
+            json!("2026-01-01T00:00:00Z"),
+        );
+        let unowned = rs_fixture("unowned", 1, true);
+        let sorted = sorted_owned_sets(vec![dead, unowned, good], &d);
+        assert_eq!(sorted.len(), 1);
+        assert_eq!(
+            sorted.first().and_then(|set| set.pointer("/metadata/name")),
+            Some(&json!("good"))
+        );
+    }
+
+    #[test]
+    /// # Panics
+    fn new_replicaset_carries_hash_labels_selector_and_revision() {
+        let d = deployment_fixture();
+        let digest = template_hash(&d).unwrap();
+        assert_eq!(digest.len(), 16);
+        let created = new_replicaset(&d, &[], 3).unwrap();
+        let created = serde_json::to_value(created).unwrap();
+        assert_eq!(
+            created.pointer("/metadata/name"),
+            Some(&json!(format!("web-{digest}")))
+        );
+        assert_eq!(
+            created.pointer("/metadata/labels/pod-template-hash"),
+            Some(&json!(digest))
+        );
+        assert_eq!(
+            created.pointer("/spec/selector/matchLabels/pod-template-hash"),
+            Some(&json!(digest))
+        );
+        assert_eq!(
+            created.pointer("/spec/template/metadata/labels/pod-template-hash"),
+            Some(&json!(digest))
+        );
+        assert_eq!(
+            created.pointer("/metadata/annotations/deployment.kubernetes.io~1revision"),
+            Some(&json!("1"))
+        );
+        assert_eq!(created.pointer("/spec/replicas"), Some(&json!(0)));
+        assert_eq!(created.pointer("/spec/minReadySeconds"), Some(&json!(3)));
+    }
+
+    #[tokio::test]
+    /// # Panics
+    async fn recreate_delay_early_returns_without_listing_pods() {
+        let api = MockApi::start().await;
+        let pods_api = Api::<Pod>::namespaced(api.client.clone(), "default");
+        let d = deployment_fixture();
+        let old = rs_fixture("old", 1, true);
+        let new = rs_fixture("new", 1, true);
+        assert!(
+            !recreate_delay(&pods_api, &d, &[old.clone(), new.clone()], 1, 1)
+                .await
+                .unwrap()
+        );
+        let mut recreate = d;
+        set_path(&mut recreate, "/spec/strategy/type", json!("Recreate"));
+        assert!(!recreate_delay(&pods_api, &recreate, &[old, new], 1, 0)
+            .await
+            .unwrap());
+    }
+
+    #[tokio::test]
+    /// # Panics
+    async fn recreate_delay_waits_for_active_old_pods() {
+        let api = MockApi::start().await;
+        let pods_api = Api::<Pod>::namespaced(api.client.clone(), "default");
+        let mut recreate = deployment_fixture();
+        set_path(&mut recreate, "/spec/strategy/type", json!("Recreate"));
+        let old = rs_fixture("old", 1, true);
+        let new = rs_fixture("new", 1, true);
+        let old_pod = owned_pod("old-pod", &old);
+        api.route(
+            "GET",
+            "/api/v1/namespaces/default/pods",
+            200,
+            list(vec![old_pod.clone()], "1"),
+        );
+        assert!(
+            recreate_delay(&pods_api, &recreate, &[old.clone(), new.clone()], 1, 1)
+                .await
+                .unwrap()
+        );
+        api.route(
+            "GET",
+            "/api/v1/namespaces/default/pods",
+            200,
+            list(vec![owned_pod("new-pod", &new)], "2"),
+        );
+        assert!(
+            !recreate_delay(&pods_api, &recreate, &[old.clone(), new.clone()], 1, 1)
+                .await
+                .unwrap()
+        );
+        let mut inactive = old_pod;
+        set_path(
+            &mut inactive,
+            "/metadata/deletionTimestamp",
+            json!("2026-01-01T00:00:00Z"),
+        );
+        api.route(
+            "GET",
+            "/api/v1/namespaces/default/pods",
+            200,
+            list(vec![inactive], "3"),
+        );
+        assert!(!recreate_delay(&pods_api, &recreate, &[old, new], 1, 1)
+            .await
+            .unwrap());
+    }
+
+    #[tokio::test]
+    /// # Panics
+    async fn set_replicas_and_persist_plan_mutate_target() {
+        let mut target = rs_fixture("new", 0, true);
+        set_replicas(&mut target, 4);
+        assert_eq!(target.pointer("/spec/replicas"), Some(&json!(4)));
+        let api = MockApi::start().await;
+        let d = deployment_fixture();
+        live_deployment(&api, &d);
+        put_new_set(&api, 3);
+        let deployments = Api::<Deployment>::namespaced(api.client.clone(), "default");
+        let sets_api = Api::<ReplicaSet>::namespaced(api.client.clone(), "default");
+        let mut sets = vec![rs_fixture("new", 0, true)];
+        persist_plan(&deployments, &sets_api, &d, &mut sets, 0, 3)
+            .await
+            .unwrap();
+        assert_eq!(
+            sets.first().and_then(|set| set.pointer("/spec/replicas")),
+            Some(&json!(3))
+        );
+        assert!(api.requests().iter().any(|(method, path, _)| {
+            method == "PUT" && path == "/apis/apps/v1/namespaces/default/replicasets/new"
+        }));
+    }
+
+    #[tokio::test]
+    /// # Panics
+    async fn apply_plan_returns_false_when_paused() {
+        let api = MockApi::start().await;
+        let mut paused = deployment_fixture();
+        set_path(&mut paused, "/spec/paused", json!(true));
+        let deployments = Api::<Deployment>::namespaced(api.client.clone(), "default");
+        let sets_api = Api::<ReplicaSet>::namespaced(api.client.clone(), "default");
+        let pods_api = Api::<Pod>::namespaced(api.client.clone(), "default");
+        let mut sets = vec![rs_fixture("new", 0, true)];
+        assert!(
+            !apply_plan(&deployments, &sets_api, &pods_api, &paused, &mut sets, 0)
+                .await
+                .unwrap()
+        );
+    }
+
+    #[tokio::test]
+    /// # Panics
+    async fn apply_plan_returns_true_and_persists_step() {
+        let api = MockApi::start().await;
+        let d = deployment_fixture();
+        live_deployment(&api, &d);
+        put_new_set(&api, 1);
+        let deployments = Api::<Deployment>::namespaced(api.client.clone(), "default");
+        let sets_api = Api::<ReplicaSet>::namespaced(api.client.clone(), "default");
+        let pods_api = Api::<Pod>::namespaced(api.client.clone(), "default");
+        let mut sets = vec![rs_fixture("old", 2, true), rs_fixture("new", 0, true)];
+        assert!(
+            apply_plan(&deployments, &sets_api, &pods_api, &d, &mut sets, 1)
+                .await
+                .unwrap()
+        );
+        assert!(api.requests().iter().any(|(method, path, _)| {
+            method == "PUT" && path == "/apis/apps/v1/namespaces/default/replicasets/new"
+        }));
+    }
+
+    #[test]
+    /// # Panics
+    fn old_zero_sets_filter_matrix_requires_observed_zero_and_old_index() {
+        let old_unobserved = rs_fixture("old-unobs", 0, false);
+        let old_zero = rs_fixture("old-zero", 0, true);
+        let new_zero = rs_fixture("new-zero", 0, true);
+        let sets = [old_unobserved, old_zero, new_zero];
+        let zeros = old_zero_sets(&sets, 2);
+        assert_eq!(zeros.len(), 1);
+        assert_eq!(
+            zeros.first().and_then(|set| set.pointer("/metadata/name")),
+            Some(&json!("old-zero"))
+        );
+    }
+
+    #[tokio::test]
+    /// # Panics
+    async fn cleanup_history_deletes_exact_excess() {
+        let api = MockApi::start().await;
+        let mut d = deployment_fixture();
+        set_path(&mut d, "/spec/revisionHistoryLimit", json!(1));
+        let sets = vec![
+            rs_fixture("old1", 0, true),
+            rs_fixture("old2", 0, true),
+            rs_fixture("old3", 0, true),
+            rs_fixture("new", 2, true),
+        ];
+        live_deployment(&api, &d);
+        api.route(
+            "GET",
+            "/api/v1/namespaces/default/pods",
+            200,
+            list(vec![], "1"),
+        );
+        for name in ["old1", "old2"] {
+            api.route(
+                "DELETE",
+                &format!("/apis/apps/v1/namespaces/default/replicasets/{name}"),
+                200,
+                json!({"kind":"Status","status":"Success","code":200}),
+            );
+        }
+        let deployments = Api::<Deployment>::namespaced(api.client.clone(), "default");
+        let sets_api = Api::<ReplicaSet>::namespaced(api.client.clone(), "default");
+        let pods_api = Api::<Pod>::namespaced(api.client.clone(), "default");
+        cleanup_history(&deployments, &sets_api, &pods_api, &d, &sets, 3)
+            .await
+            .unwrap();
+        let deletions: Vec<_> = api
+            .requests()
+            .into_iter()
+            .filter(|(method, _, _)| method == "DELETE")
+            .map(|(_, path, _)| path)
+            .collect();
+        assert_eq!(deletions.len(), 2);
+        assert!(deletions.iter().any(|path| path.ends_with("/old1")));
+        assert!(deletions.iter().any(|path| path.ends_with("/old2")));
+    }
+
+    #[tokio::test]
+    /// # Panics
+    async fn delete_unused_set_skips_when_pod_owned_or_owner_stale() {
+        let api = MockApi::start().await;
+        let d = deployment_fixture();
+        let set = rs_fixture("old", 0, true);
+        let deployments = Api::<Deployment>::namespaced(api.client.clone(), "default");
+        let sets_api = Api::<ReplicaSet>::namespaced(api.client.clone(), "default");
+        live_deployment(&api, &d);
+        api.route(
+            "DELETE",
+            "/apis/apps/v1/namespaces/default/replicasets/old",
+            200,
+            json!({"kind":"Status","status":"Success","code":200}),
+        );
+        delete_unused_set(
+            &deployments,
+            &sets_api,
+            &[owned_pod("child", &set)],
+            &d,
+            &set,
+        )
+        .await
+        .unwrap();
+        assert!(!api
+            .requests()
+            .iter()
+            .any(|(method, _, _)| method == "DELETE"));
+        api.route(
+            "GET",
+            "/apis/apps/v1/namespaces/default/deployments/web",
+            404,
+            json!({"kind":"Status","status":"Failure","code":404,"reason":"NotFound","message":"missing"}),
+        );
+        delete_unused_set(&deployments, &sets_api, &[], &d, &set)
+            .await
+            .unwrap();
+        assert!(!api
+            .requests()
+            .iter()
+            .any(|(method, _, _)| method == "DELETE"));
+    }
+
+    #[tokio::test]
+    /// # Panics
+    async fn delete_unused_set_deletes_live_unused_set() {
+        let api = MockApi::start().await;
+        let d = deployment_fixture();
+        let set = rs_fixture("old", 0, true);
+        let deployments = Api::<Deployment>::namespaced(api.client.clone(), "default");
+        let sets_api = Api::<ReplicaSet>::namespaced(api.client.clone(), "default");
+        live_deployment(&api, &d);
+        api.route(
+            "DELETE",
+            "/apis/apps/v1/namespaces/default/replicasets/old",
+            200,
+            json!({"kind":"Status","status":"Success","code":200}),
+        );
+        delete_unused_set(&deployments, &sets_api, &[], &d, &set)
+            .await
+            .unwrap();
+        assert!(api.requests().iter().any(|(method, path, _)| {
+            method == "DELETE" && path == "/apis/apps/v1/namespaces/default/replicasets/old"
+        }));
+    }
+
+    #[tokio::test]
+    /// # Panics
+    async fn sync_existing_updates_min_ready_and_reports_action() {
+        let api = MockApi::start().await;
+        let mut d = deployment_fixture();
+        set_path(&mut d, "/spec/minReadySeconds", json!(1));
+        live_deployment(&api, &d);
+        put_new_set(&api, 2);
+        let deployments = Api::<Deployment>::namespaced(api.client.clone(), "default");
+        let sets_api = Api::<ReplicaSet>::namespaced(api.client.clone(), "default");
+        let pods_api = Api::<Pod>::namespaced(api.client.clone(), "default");
+        let mut sets = vec![rs_fixture("new", 2, true)];
+        sync_existing(&deployments, &sets_api, &pods_api, &d, &mut sets, 0)
+            .await
+            .unwrap();
+        assert!(api.requests().iter().any(|(method, path, _)| {
+            method == "PUT" && path == "/apis/apps/v1/namespaces/default/replicasets/new"
+        }));
+    }
+
+    #[tokio::test]
+    /// # Panics
+    async fn sync_after_min_ready_applies_plan() {
+        let api = MockApi::start().await;
+        let d = deployment_fixture();
+        live_deployment(&api, &d);
+        put_new_set(&api, 1);
+        let deployments = Api::<Deployment>::namespaced(api.client.clone(), "default");
+        let sets_api = Api::<ReplicaSet>::namespaced(api.client.clone(), "default");
+        let pods_api = Api::<Pod>::namespaced(api.client.clone(), "default");
+        let mut sets = vec![rs_fixture("old", 2, true), rs_fixture("new", 0, true)];
+        sync_after_min_ready(&deployments, &sets_api, &pods_api, &d, &mut sets, 1)
+            .await
+            .unwrap();
+        assert!(api.requests().iter().any(|(method, path, _)| {
+            method == "PUT" && path == "/apis/apps/v1/namespaces/default/replicasets/new"
+        }));
+    }
+
+    #[tokio::test]
+    /// # Panics
+    async fn deployment_controller_stays_pending_until_cancelled() {
+        let api = MockApi::start().await;
+        let mut task = tokio::spawn(run_deployment_controller(api.client.clone()));
+        let outcome = tokio::time::timeout(Duration::from_millis(80), &mut task).await;
+        assert!(outcome.is_err(), "deployment controller returned early");
+        task.abort();
+        drop(task.await);
+    }
+
+    #[test]
+    /// # Panics
+    fn deployment_progressed_generation_and_count_clauses() {
+        let d = deployment_fixture();
+        let base_old = json!({"observedGeneration":1,"replicas":1,"updatedReplicas":1,"availableReplicas":1,"readyReplicas":1});
+        let base = StatusCounts {
+            total: 1,
+            ready: 1,
+            available: 1,
+            updated: 1,
+        };
+        assert!(!deployment_progressed(&d, &base_old, &base));
+        let mut generation = base_old;
+        set_path(&mut generation, "/observedGeneration", json!(0));
+        assert!(deployment_progressed(&d, &generation, &base));
+        let old = json!({"observedGeneration":1,"replicas":0,"updatedReplicas":0,"availableReplicas":1,"readyReplicas":1});
+        assert!(deployment_progressed(&d, &old, &base));
+        let old = json!({"observedGeneration":1,"replicas":2,"updatedReplicas":2,"availableReplicas":1,"readyReplicas":1});
+        assert!(!deployment_progressed(&d, &old, &base));
+        let old = json!({"observedGeneration":1,"replicas":1,"updatedReplicas":1,"availableReplicas":0,"readyReplicas":1});
+        assert!(deployment_progressed(&d, &old, &base));
+        let old = json!({"observedGeneration":1,"replicas":1,"updatedReplicas":1,"availableReplicas":2,"readyReplicas":1});
+        assert!(!deployment_progressed(&d, &old, &base));
+        let old = json!({"observedGeneration":1,"replicas":1,"updatedReplicas":1,"availableReplicas":1,"readyReplicas":0});
+        assert!(deployment_progressed(&d, &old, &base));
+        let old = json!({"observedGeneration":1,"replicas":1,"updatedReplicas":1,"availableReplicas":1,"readyReplicas":2});
+        assert!(!deployment_progressed(&d, &old, &base));
+    }
+
+    #[test]
+    /// # Panics
+    fn deployment_progressed_replica_delta_and_ordering() {
+        let d = deployment_fixture();
+        let old = json!({"observedGeneration":1,"replicas":3,"updatedReplicas":0,"availableReplicas":1,"readyReplicas":1});
+        let counts = StatusCounts {
+            total: 2,
+            ready: 1,
+            available: 1,
+            updated: 0,
+        };
+        assert!(deployment_progressed(&d, &old, &counts));
+        let old = json!({"observedGeneration":1,"replicas":3,"updatedReplicas":1,"availableReplicas":1,"readyReplicas":1});
+        let counts = StatusCounts {
+            total: 1,
+            ready: 1,
+            available: 1,
+            updated: 1,
+        };
+        assert!(deployment_progressed(&d, &old, &counts));
+        let old = json!({"observedGeneration":1,"replicas":1,"updatedReplicas":-1,"availableReplicas":1,"readyReplicas":1});
+        let counts = StatusCounts {
+            total: 0,
+            ready: 1,
+            available: 1,
+            updated: -1,
+        };
+        assert!(deployment_progressed(&d, &old, &counts));
+        let old = json!({"observedGeneration":1,"replicas":1,"updatedReplicas":1,"availableReplicas":1,"readyReplicas":1});
+        let counts = StatusCounts {
+            total: 2,
+            ready: 1,
+            available: 1,
+            updated: 1,
+        };
+        let d = deployment_fixture();
+        assert!(!deployment_progressed(&d, &old, &counts));
+    }
+
+    #[test]
+    /// # Panics
+    fn deadline_shape_compares_timestamps() {
+        assert!(deadline_shape(
+            Some(&json!({"lastUpdateTime":"2020-01-01T00:00:00Z"})),
+            1
+        ));
+        let recent = timestamp();
+        assert!(!deadline_shape(
+            Some(&json!({"lastUpdateTime":recent})),
+            600
+        ));
+    }
+
+    #[test]
+    /// # Panics
+    fn available_condition_boundary_and_shape() {
+        let available = available_condition(&json!({}), 2, 1, 1);
+        assert_eq!(available.pointer("/status"), Some(&json!("True")));
+        assert_eq!(
+            available.pointer("/reason"),
+            Some(&json!("MinimumReplicasAvailable"))
+        );
+        assert_eq!(
+            available_condition(&json!({}), 2, 1, 0).pointer("/status"),
+            Some(&json!("False"))
+        );
+    }
+
+    #[test]
+    /// # Panics
+    fn failure_condition_requires_matching_type_and_status() {
+        let sets = vec![
+            json!({"status":{"conditions":[{"type":"ReplicaFailure","status":"False"},{"type":"Other","status":"True"}]}}),
+        ];
+        assert!(failure_condition(&json!({}), &sets, None).is_none());
+    }
+
+    #[test]
+    /// # Panics
+    fn deployment_status_complete_when_all_counts_match() {
+        let mut d = deployment_fixture();
+        set_path(&mut d, "/spec/replicas", json!(1));
+        let status = deployment_status(&d, &[rs_fixture("new", 1, true)], None);
+        assert_eq!(
+            condition_field(&status, "Progressing", "reason"),
+            json!("NewReplicaSetAvailable")
+        );
+    }
+
+    #[test]
+    /// # Panics
+    fn deployment_status_incomplete_when_total_mismatches() {
+        let d = deployment_fixture();
+        let status = deployment_status(
+            &d,
+            &[rs_fixture("old", 1, true), rs_fixture("new", 1, true)],
+            None,
+        );
+        assert_ne!(
+            condition_field(&status, "Progressing", "reason"),
+            json!("NewReplicaSetAvailable")
+        );
+    }
+
+    #[test]
+    /// # Panics
+    fn deployment_status_incomplete_when_available_lags() {
+        let mut d = deployment_fixture();
+        set_path(&mut d, "/spec/replicas", json!(2));
+        let mut new = rs_fixture("new", 2, true);
+        set_path(&mut new, "/status/availableReplicas", json!(0));
+        let status = deployment_status(&d, &[new], None);
+        assert_ne!(
+            condition_field(&status, "Progressing", "reason"),
+            json!("NewReplicaSetAvailable")
+        );
+    }
+
+    #[test]
+    /// # Panics
+    fn deployment_status_recreate_ignores_rolling_unavailable() {
+        let mut d = deployment_fixture();
+        set_path(&mut d, "/spec/strategy/type", json!("Recreate"));
+        set_path(
+            &mut d,
+            "/spec/strategy/rollingUpdate/maxUnavailable",
+            json!(1),
+        );
+        set_path(&mut d, "/spec/strategy/rollingUpdate/maxSurge", json!(0));
+        let mut new = rs_fixture("new", 2, true);
+        set_path(&mut new, "/status/availableReplicas", json!(1));
+        let status = deployment_status(&d, &[new], None);
+        assert_eq!(
+            condition_field(&status, "Available", "status"),
+            json!("False")
+        );
     }
 }

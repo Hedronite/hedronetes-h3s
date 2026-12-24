@@ -2,6 +2,8 @@ use super::*;
 use futures_util::StreamExt;
 use kube::runtime::{controller::Action, watcher, Controller};
 use std::sync::Arc;
+type DeletionKey = (bool, bool, std::cmp::Reverse<String>, String);
+type ReplicaSetSpec = (usize, Value);
 
 /// # Errors
 pub async fn run_replicaset_controller(client: Client) -> Result<(), Error> {
@@ -189,7 +191,7 @@ async fn create_missing_pods(
     }
     Ok(())
 }
-fn deletion_key(p: &Value) -> (bool, bool, std::cmp::Reverse<String>, String) {
+fn deletion_key(p: &Value) -> DeletionKey {
     (
         ready(p),
         p["spec"]["nodeName"]
@@ -245,7 +247,7 @@ async fn delete_excess_pods(
 }
 /// # Errors
 /// # Errors
-fn prepare_sync(rs: &Value) -> Result<(usize, Value), Error> {
+fn prepare_sync(rs: &Value) -> Result<ReplicaSetSpec, Error> {
     let desired = replicas(rs)? as usize;
     minimum_ready(rs)?;
     let meta = template_metadata(&rs["spec"]["template"])?;
@@ -261,10 +263,14 @@ async fn adjust_replicas(
     meta: &Value,
 ) -> Result<(), Error> {
     let selected = pods.iter().filter(|p| owned(p, rs) && active(p)).count();
-    if selected < desired {
-        create_missing_pods(api, pods_api, rs, pods, desired, meta).await?;
-    } else if selected > desired {
-        delete_excess_pods(api, pods_api, rs, pods, desired).await?;
+    match selected.cmp(&desired) {
+        std::cmp::Ordering::Less => {
+            create_missing_pods(api, pods_api, rs, pods, desired, meta).await?;
+        }
+        std::cmp::Ordering::Greater => {
+            delete_excess_pods(api, pods_api, rs, pods, desired).await?;
+        }
+        std::cmp::Ordering::Equal => {}
     }
     Ok(())
 }
@@ -515,5 +521,277 @@ mod api_tests {
             .requests()
             .iter()
             .any(|(method, path, _)| method == "PUT" && path.ends_with("/replicasets/web/status")));
+    }
+}
+
+#[cfg(test)]
+mod mutation_tests {
+    use super::*;
+    use crate::test_support::{list, set_path, MockApi};
+    use serde_json::{json, Value};
+
+    fn rs() -> Value {
+        json!({
+            "apiVersion":"apps/v1","kind":"ReplicaSet",
+            "metadata":{"name":"rs","namespace":"default","uid":"rs-uid","resourceVersion":"1","generation":1,"labels":{"app":"web"}},
+            "spec":{"replicas":1,"selector":{"matchLabels":{"app":"web"}},"template":{"metadata":{"labels":{"app":"web"}},"spec":{"containers":[]}}},
+            "status":{"observedGeneration":1,"replicas":1,"availableReplicas":1}
+        })
+    }
+    fn pod(name: &str, rs: &Value) -> Value {
+        json!({
+            "apiVersion":"v1","kind":"Pod",
+            "metadata":{"name":name,"namespace":"default","uid":format!("{name}-uid"),"resourceVersion":"1","labels":{"app":"web"},"ownerReferences":[owner(rs)]},
+            "spec":{"containers":[]}
+        })
+    }
+    fn unowned_pod(name: &str) -> Value {
+        json!({"apiVersion":"v1","kind":"Pod","metadata":{"name":name,"namespace":"default","uid":format!("{name}-uid"),"resourceVersion":"1","labels":{"app":"web"}},"spec":{"containers":[]}})
+    }
+    fn created_pod() -> Value {
+        json!({"apiVersion":"v1","kind":"Pod","metadata":{"name":"created","namespace":"default","uid":"created-uid","resourceVersion":"1"},"spec":{"containers":[]}})
+    }
+    fn live_routes(api: &MockApi, rs: &Value) {
+        api.route(
+            "GET",
+            "/apis/apps/v1/namespaces/default/replicasets/rs",
+            200,
+            rs.clone(),
+        );
+    }
+    /// # Panics
+    fn template_meta(rs: &Value) -> Value {
+        template_metadata(rs.pointer("/spec/template").unwrap_or(&Value::Null)).unwrap()
+    }
+    fn pod_delete_route(api: &MockApi, name: &str) {
+        api.route(
+            "DELETE",
+            &format!("/api/v1/namespaces/default/pods/{name}"),
+            200,
+            json!({"kind":"Status","status":"Success","code":200}),
+        );
+    }
+
+    #[test]
+    /// # Panics
+    fn labeling_and_owner_update_matrices_cover_conditions() {
+        let rs = rs();
+        let matching = json!({"metadata":{"labels":{"app":"web"}}});
+        assert!(fully_labeled(&rs, &matching));
+        let mismatch = json!({"metadata":{"labels":{"app":"other"}}});
+        assert!(!fully_labeled(&rs, &mismatch));
+        let mut no_labels = rs.clone();
+        set_path(
+            &mut no_labels,
+            "/spec/template/metadata/labels",
+            Value::Null,
+        );
+        assert!(fully_labeled(&no_labels, &mismatch));
+        let pod =
+            json!({"metadata":{"name":"p","ownerReferences":[{"uid":"other","controller":true}]}});
+        let orphan_only = updated_pod_owners(&rs, &pod, true, false);
+        assert_eq!(
+            orphan_only.pointer("/metadata/ownerReferences/0/uid"),
+            Some(&json!("other"))
+        );
+        assert!(orphan_only.pointer("/metadata/ownerReferences/1").is_none());
+        assert!(updated_pod_owners(&rs, &pod, false, true)
+            .pointer("/metadata/ownerReferences/1")
+            .is_none());
+        assert_eq!(
+            updated_pod_owners(&rs, &pod, true, true).pointer("/metadata/ownerReferences/1/uid"),
+            Some(&json!("rs-uid"))
+        );
+    }
+
+    #[tokio::test]
+    /// # Panics
+    async fn missing_pod_creation_counts_only_owned_active_pods() {
+        let api = MockApi::start().await;
+        let rs = rs();
+        live_routes(&api, &rs);
+        api.route(
+            "POST",
+            "/api/v1/namespaces/default/pods",
+            201,
+            created_pod(),
+        );
+        let rs_api = Api::<ReplicaSet>::namespaced(api.client.clone(), "default");
+        let pods_api = Api::<Pod>::namespaced(api.client.clone(), "default");
+        let meta = template_meta(&rs);
+        let mut inactive = pod("inactive", &rs);
+        set_path(
+            &mut inactive,
+            "/metadata/deletionTimestamp",
+            json!("2026-01-01T00:00:00Z"),
+        );
+        let mut pods = vec![pod("owned", &rs), unowned_pod("unowned"), inactive];
+        create_missing_pods(&rs_api, &pods_api, &rs, &mut pods, 2, &meta)
+            .await
+            .unwrap();
+        let posts = api
+            .requests()
+            .iter()
+            .filter(|(method, _, _)| method == "POST")
+            .count();
+        assert_eq!(posts, 1);
+        assert_eq!(pods.len(), 4);
+    }
+
+    #[tokio::test]
+    /// # Panics
+    async fn missing_pod_creation_completes_multiple_creates() {
+        let api = MockApi::start().await;
+        let rs = rs();
+        live_routes(&api, &rs);
+        api.route(
+            "POST",
+            "/api/v1/namespaces/default/pods",
+            201,
+            created_pod(),
+        );
+        let rs_api = Api::<ReplicaSet>::namespaced(api.client.clone(), "default");
+        let pods_api = Api::<Pod>::namespaced(api.client.clone(), "default");
+        let meta = template_meta(&rs);
+        let mut pods = Vec::new();
+        create_missing_pods(&rs_api, &pods_api, &rs, &mut pods, 2, &meta)
+            .await
+            .unwrap();
+        let posts = api
+            .requests()
+            .iter()
+            .filter(|(method, _, _)| method == "POST")
+            .count();
+        assert_eq!(posts, 2);
+    }
+
+    #[tokio::test]
+    /// # Panics
+    async fn delete_excess_one_requires_live_owner_and_preconditions() {
+        let api = MockApi::start().await;
+        let rs = rs();
+        live_routes(&api, &rs);
+        let p1 = pod("p1", &rs);
+        pod_delete_route(&api, "p1");
+        let rs_api = Api::<ReplicaSet>::namespaced(api.client.clone(), "default");
+        let pods_api = Api::<Pod>::namespaced(api.client.clone(), "default");
+        assert!(delete_excess_one(&rs_api, &pods_api, &rs, &p1)
+            .await
+            .unwrap());
+        assert!(api
+            .requests()
+            .iter()
+            .any(|(method, path, _)| { method == "DELETE" && path.ends_with("/pods/p1") }));
+
+        let api = MockApi::start().await;
+        let mut stale = rs.clone();
+        set_path(&mut stale, "/metadata/uid", json!("other-uid"));
+        api.route(
+            "GET",
+            "/apis/apps/v1/namespaces/default/replicasets/rs",
+            200,
+            stale,
+        );
+        let rs_api = Api::<ReplicaSet>::namespaced(api.client.clone(), "default");
+        let pods_api = Api::<Pod>::namespaced(api.client.clone(), "default");
+        assert!(!delete_excess_one(&rs_api, &pods_api, &rs, &p1)
+            .await
+            .unwrap());
+        assert!(!api
+            .requests()
+            .iter()
+            .any(|(method, _, _)| method == "DELETE"));
+    }
+
+    #[tokio::test]
+    /// # Panics
+    async fn delete_excess_pods_removes_burst_and_refreshes_list() {
+        let api = MockApi::start().await;
+        let rs = rs();
+        live_routes(&api, &rs);
+        let p1 = pod("p1", &rs);
+        let p2 = pod("p2", &rs);
+        let p3 = pod("p3", &rs);
+        pod_delete_route(&api, "p1");
+        pod_delete_route(&api, "p2");
+        api.route(
+            "GET",
+            "/api/v1/namespaces/default/pods",
+            200,
+            list(vec![p3.clone()], "2"),
+        );
+        let rs_api = Api::<ReplicaSet>::namespaced(api.client.clone(), "default");
+        let pods_api = Api::<Pod>::namespaced(api.client.clone(), "default");
+        let mut pods = vec![p1, p2, p3];
+        delete_excess_pods(&rs_api, &pods_api, &rs, &mut pods, 1)
+            .await
+            .unwrap();
+        let deletions = api
+            .requests()
+            .iter()
+            .filter(|(method, _, _)| method == "DELETE")
+            .count();
+        assert_eq!(deletions, 2);
+        assert_eq!(pods.len(), 1);
+    }
+
+    #[tokio::test]
+    /// # Panics
+    async fn adjust_replicas_converged_makes_no_requests() {
+        let api = MockApi::start().await;
+        let rs = rs();
+        let rs_api = Api::<ReplicaSet>::namespaced(api.client.clone(), "default");
+        let pods_api = Api::<Pod>::namespaced(api.client.clone(), "default");
+        let mut inactive = pod("inactive", &rs);
+        set_path(
+            &mut inactive,
+            "/metadata/deletionTimestamp",
+            json!("2026-01-01T00:00:00Z"),
+        );
+        let mut converged = vec![pod("owned", &rs), unowned_pod("unowned"), inactive];
+        let meta = template_meta(&rs);
+        adjust_replicas(&rs_api, &pods_api, &rs, &mut converged, 1, &meta)
+            .await
+            .unwrap();
+        assert!(api.requests().is_empty());
+    }
+
+    #[tokio::test]
+    /// # Panics
+    async fn adjust_replicas_deletes_excess_pods() {
+        let api = MockApi::start().await;
+        let rs = rs();
+        live_routes(&api, &rs);
+        let p1 = pod("p1", &rs);
+        let p2 = pod("p2", &rs);
+        pod_delete_route(&api, "p1");
+        api.route(
+            "GET",
+            "/api/v1/namespaces/default/pods",
+            200,
+            list(vec![p2.clone()], "2"),
+        );
+        let rs_api = Api::<ReplicaSet>::namespaced(api.client.clone(), "default");
+        let pods_api = Api::<Pod>::namespaced(api.client.clone(), "default");
+        let mut excess = vec![p1, p2];
+        let meta = template_meta(&rs);
+        adjust_replicas(&rs_api, &pods_api, &rs, &mut excess, 1, &meta)
+            .await
+            .unwrap();
+        assert!(api
+            .requests()
+            .iter()
+            .any(|(method, path, _)| { method == "DELETE" && path.ends_with("/pods/p1") }));
+    }
+
+    #[tokio::test]
+    /// # Panics
+    async fn replicaset_controller_stays_pending_until_cancelled() {
+        let api = MockApi::start().await;
+        let mut task = tokio::spawn(run_replicaset_controller(api.client.clone()));
+        let outcome = tokio::time::timeout(Duration::from_millis(80), &mut task).await;
+        assert!(outcome.is_err(), "replicaset controller returned early");
+        task.abort();
+        drop(task.await);
     }
 }

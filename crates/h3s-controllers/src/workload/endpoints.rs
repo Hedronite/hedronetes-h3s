@@ -5,6 +5,7 @@ use futures_util::StreamExt;
 use k8s_openapi::api::{core::v1::Service, discovery::v1::EndpointSlice};
 use kube::runtime::{watcher, WatchStreamExt};
 use sha2::{Digest, Sha256};
+type PodHealth = (bool, bool);
 use std::{
     collections::{BTreeMap, BTreeSet},
     net::IpAddr,
@@ -472,7 +473,7 @@ struct PodEndpoint {
     ports: Vec<Value>,
     endpoint: Value,
 }
-fn pod_health(p: &Value) -> (bool, bool) {
+fn pod_health(p: &Value) -> PodHealth {
     let serving =
         values(&p["status"]["conditions"]).any(|c| c["type"] == "Ready" && c["status"] == "True");
     (serving, !p["metadata"]["deletionTimestamp"].is_null())
@@ -1047,5 +1048,278 @@ mod api_tests {
             json!(false),
         );
         assert!(gc_reference(&non_controller).unwrap().is_none());
+    }
+}
+
+#[cfg(test)]
+mod mutation_tests {
+    use super::*;
+    use crate::test_support::{list, set_path, MockApi};
+    use serde_json::json;
+
+    /// # Panics
+    fn service() -> Value {
+        json!({
+            "apiVersion":"v1","kind":"Service",
+            "metadata":{"name":"web","namespace":"default","uid":"svc-uid","resourceVersion":"3"},
+            "spec":{"selector":{"app":"web"},"ports":[{"port":80}],"clusterIP":"10.43.0.10","ipFamilies":["IPv4"]}
+        })
+    }
+    /// # Panics
+    fn slice(name: &str, service: &Value) -> Value {
+        json!({
+            "apiVersion":"discovery.k8s.io/v1","kind":"EndpointSlice",
+            "metadata":{"name":name,"namespace":"default","uid":format!("{name}-uid"),"resourceVersion":"5","labels":{MANAGED_BY:MANAGER,SERVICE_NAME:"web"},"ownerReferences":[owner(service)]},
+            "addressType":"IPv4","ports":[{"port":80}],"endpoints":[]
+        })
+    }
+    fn context<'a>(service: &'a Value) -> SliceContext<'a> {
+        SliceContext {
+            namespace: "default",
+            name: "web",
+            uid: "svc-uid",
+            family: "IPv4",
+            service,
+        }
+    }
+
+    #[tokio::test]
+    /// # Panics
+    async fn reconcile_all_services_reports_gc_and_controller_stays_pending() {
+        let api = MockApi::start().await;
+        api.route("GET", "/api/v1/services", 200, list(vec![service()], "1"));
+        api.route(
+            "GET",
+            "/api/v1/namespaces/default/services/web",
+            404,
+            json!({"kind":"Status","status":"Failure","code":404,"reason":"NotFound","message":"missing"}),
+        );
+        reconcile_all_services(&api.client).await.unwrap();
+        assert!(api.requests().iter().any(|(method, path, _)| {
+            method == "GET" && path == "/api/v1/namespaces/default/services/web"
+        }));
+
+        let api = MockApi::start().await;
+        let svc = service();
+        let mut orphan = slice("orphan", &svc);
+        set_path(
+            &mut orphan,
+            "/metadata/ownerReferences",
+            json!([{"apiVersion":"v1","kind":"Service","name":"missing","uid":"gone","controller":true}]),
+        );
+        api.route(
+            "GET",
+            "/apis/discovery.k8s.io/v1/endpointslices",
+            200,
+            list(vec![orphan], "1"),
+        );
+        api.route(
+            "GET",
+            "/api/v1/namespaces/default/services/missing",
+            404,
+            json!({"kind":"Status","status":"Failure","code":404,"reason":"NotFound","message":"missing"}),
+        );
+        api.route(
+            "DELETE",
+            "/apis/discovery.k8s.io/v1/namespaces/default/endpointslices/orphan",
+            200,
+            json!({"kind":"Status","status":"Success","code":200}),
+        );
+        report_gc(&api.client).await;
+        assert!(api.requests().iter().any(|(method, path, _)| {
+            method == "DELETE"
+                && path == "/apis/discovery.k8s.io/v1/namespaces/default/endpointslices/orphan"
+        }));
+
+        let api = MockApi::start().await;
+        let mut task = tokio::spawn(run_endpoint_controller(api.client.clone()));
+        let outcome = tokio::time::timeout(Duration::from_millis(80), &mut task).await;
+        assert!(outcome.is_err(), "endpoint controller returned early");
+        task.abort();
+        drop(task.await);
+    }
+
+    #[tokio::test]
+    /// # Panics
+    async fn slice_replace_and_update_side_effects_and_equality_guard() {
+        let api = MockApi::start().await;
+        let svc = service();
+        let existing = slice("web", &svc);
+        let services_api = Api::<Service>::namespaced(api.client.clone(), "default");
+        let slices_api = Api::<EndpointSlice>::namespaced(api.client.clone(), "default");
+        assert!(replace_slice_if_changed(
+            &services_api,
+            &slices_api,
+            &svc,
+            existing.clone(),
+            &existing
+        )
+        .await
+        .unwrap());
+
+        let api = MockApi::start().await;
+        let svc = service();
+        let existing = slice("web", &svc);
+        let mut next = existing.clone();
+        set_path(
+            &mut next,
+            "/endpoints",
+            json!([{"addresses":["10.0.0.2"],"conditions":{"ready":true}}]),
+        );
+        api.route(
+            "GET",
+            "/api/v1/namespaces/default/services/web",
+            200,
+            svc.clone(),
+        );
+        api.route(
+            "PUT",
+            "/apis/discovery.k8s.io/v1/namespaces/default/endpointslices/web",
+            200,
+            next.clone(),
+        );
+        let services_api = Api::<Service>::namespaced(api.client.clone(), "default");
+        let slices_api = Api::<EndpointSlice>::namespaced(api.client.clone(), "default");
+        assert!(replace_slice_if_changed(
+            &services_api,
+            &slices_api,
+            &svc,
+            next.clone(),
+            &existing
+        )
+        .await
+        .unwrap());
+        assert!(api.requests().iter().any(|(method, path, _)| {
+            method == "PUT"
+                && path == "/apis/discovery.k8s.io/v1/namespaces/default/endpointslices/web"
+        }));
+
+        let api = MockApi::start().await;
+        let svc = service();
+        let existing = slice("web", &svc);
+        let desired = slice("web", &svc);
+        let mut changed = desired.clone();
+        set_path(
+            &mut changed,
+            "/endpoints",
+            json!([{"addresses":["10.0.0.2"]}]),
+        );
+        api.route(
+            "GET",
+            "/api/v1/namespaces/default/services/web",
+            200,
+            svc.clone(),
+        );
+        api.route(
+            "PUT",
+            "/apis/discovery.k8s.io/v1/namespaces/default/endpointslices/web",
+            200,
+            desired.clone(),
+        );
+        let services_api = Api::<Service>::namespaced(api.client.clone(), "default");
+        let slices_api = Api::<EndpointSlice>::namespaced(api.client.clone(), "default");
+        assert!(
+            update_slice(&services_api, &slices_api, &svc, &changed, &existing)
+                .await
+                .unwrap()
+        );
+        assert!(api.requests().iter().any(|(method, path, _)| {
+            method == "PUT"
+                && path == "/apis/discovery.k8s.io/v1/namespaces/default/endpointslices/web"
+        }));
+    }
+
+    #[test]
+    /// # Panics
+    fn obsolete_names_and_hostname_attachment_cover_boundaries() {
+        let svc = service();
+        let ours = slice("keep", &svc);
+        let names: BTreeSet<&str> = ["keep"].into_iter().collect();
+        assert!(!slice_obsolete(&ours, &svc, &names, "keep"));
+        assert!(slice_obsolete(&ours, &svc, &names, "drop"));
+        let mut foreign = slice("drop", &svc);
+        set_path(
+            &mut foreign,
+            "/metadata/ownerReferences",
+            json!([{"apiVersion":"v1","kind":"Service","name":"other","uid":"other-uid","controller":true}]),
+        );
+        assert!(!slice_obsolete(&foreign, &svc, &names, "drop"));
+
+        let named = vec![
+            json!({"metadata":{"name":"a"}}),
+            json!({"metadata":{"name":"b"}}),
+            json!({"metadata":{}}),
+        ];
+        let names = slice_names(&named);
+        assert_eq!(names.len(), 2);
+        assert!(names.contains("a") && names.contains("b"));
+
+        let ctx = context(&svc);
+        let mut endpoint = json!({});
+        attach_hostname(
+            &ctx,
+            &json!({"spec":{"subdomain":"web","hostname":"pod-0"}}),
+            &mut endpoint,
+        );
+        assert_eq!(endpoint.pointer("/hostname"), Some(&json!("pod-0")));
+        let mut mismatch = json!({});
+        attach_hostname(
+            &ctx,
+            &json!({"spec":{"subdomain":"other","hostname":"pod-1"}}),
+            &mut mismatch,
+        );
+        assert!(mismatch.pointer("/hostname").is_none());
+        let mut empty = json!({});
+        attach_hostname(
+            &ctx,
+            &json!({"spec":{"subdomain":"web","hostname":""}}),
+            &mut empty,
+        );
+        assert!(empty.pointer("/hostname").is_none());
+        let mut missing = json!({});
+        attach_hostname(&ctx, &json!({"spec":{"subdomain":"web"}}), &mut missing);
+        assert!(missing.pointer("/hostname").is_none());
+    }
+
+    #[tokio::test]
+    /// # Panics
+    async fn orphan_slice_gc_deletes_when_service_uid_differs() {
+        let api = MockApi::start().await;
+        let mut svc = service();
+        set_path(&mut svc, "/metadata/name", json!("missing"));
+        let orphan = slice("orphan", &svc);
+        let reference = json!({"apiVersion":"v1","kind":"Service","name":"missing","uid":"gone"});
+        api.route(
+            "GET",
+            "/api/v1/namespaces/default/services/missing",
+            200,
+            svc,
+        );
+        api.route(
+            "DELETE",
+            "/apis/discovery.k8s.io/v1/namespaces/default/endpointslices/orphan",
+            200,
+            json!({"kind":"Status","status":"Success","code":200}),
+        );
+        assert!(
+            delete_orphan_slice(&api.client, "default", &orphan, &reference)
+                .await
+                .unwrap()
+        );
+        assert!(api.requests().iter().any(|(method, path, _)| {
+            method == "DELETE"
+                && path == "/apis/discovery.k8s.io/v1/namespaces/default/endpointslices/orphan"
+        }));
+    }
+
+    #[test]
+    /// # Panics
+    fn empty_group_seeds_the_family_ports() {
+        let svc = service();
+        let ctx = context(&svc);
+        let seed = empty_group(&ctx).unwrap();
+        assert!(!seed.0.is_empty());
+        assert_eq!(seed.1 .0.len(), 1);
+        assert!(seed.1 .1.is_empty());
     }
 }

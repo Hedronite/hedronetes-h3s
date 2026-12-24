@@ -270,3 +270,20 @@ mod tests {
         assert!(reconcile_cycle(missing.client).await.is_err());
     }
 }
+
+#[cfg(test)]
+mod mutation_tests {
+    use super::*;
+    use crate::test_support::MockApi;
+
+    #[tokio::test]
+    /// # Panics
+    async fn node_cidr_controller_stays_pending_until_cancelled() {
+        let api = MockApi::start().await;
+        let mut task = tokio::spawn(run_node_cidr_controller(api.client.clone()));
+        let outcome = tokio::time::timeout(Duration::from_millis(80), &mut task).await;
+        assert!(outcome.is_err(), "controller loop returned early");
+        task.abort();
+        drop(task.await);
+    }
+}
