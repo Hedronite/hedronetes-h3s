@@ -1202,11 +1202,11 @@ mod mutation_tests {
     use super::*;
     use serde_json::json;
 
-    fn frontend_with_backends(count: usize) -> Frontend {
+    fn frontend_with_backends(present: bool) -> Frontend {
         let mut backends = BTreeSet::new();
-        for index in 0..count {
+        if present {
             backends.insert(Backend {
-                ip: Ipv4Addr::new(10, 42, 0, index as u8 + 1),
+                ip: Ipv4Addr::new(10, 42, 0, 1),
                 port: 8080,
             });
         }
@@ -1265,10 +1265,10 @@ mod mutation_tests {
     /// # Panics
     fn frontend_limit_allows_4096_and_rejects_4097() {
         let mut allowed = builder();
-        allowed.frontends = (0..4096).map(|_| frontend_with_backends(0)).collect();
+        allowed.frontends = (0..4096).map(|_| frontend_with_backends(false)).collect();
         assert!(allowed.check_frontend_limit().is_ok());
         let mut refused = builder();
-        refused.frontends = (0..4097).map(|_| frontend_with_backends(0)).collect();
+        refused.frontends = (0..4097).map(|_| frontend_with_backends(false)).collect();
         assert!(refused.check_frontend_limit().is_err());
     }
 
@@ -1308,6 +1308,14 @@ mod mutation_tests {
 
     #[test]
     /// # Panics
+    fn valid_owner_requires_length_and_hex_digits() {
+        assert!(valid_owner(&"a".repeat(64)));
+        assert!(!valid_owner(&"a".repeat(63)));
+        assert!(!valid_owner(&"z".repeat(64)));
+    }
+
+    #[test]
+    /// # Panics
     fn render_nat_hooks_emits_both_nat_chains() {
         let mut out = String::new();
         render_nat_hooks(&mut out);
@@ -1318,7 +1326,7 @@ mod mutation_tests {
     #[test]
     /// # Panics
     fn render_backends_enforces_exact_and_over_ruleset_limits() {
-        let services = vec![frontend_with_backends(1)];
+        let services = vec![frontend_with_backends(true)];
         let mut probe = String::new();
         render_backends(&mut probe, &services).unwrap();
         let mut exact = "x".repeat(MAX_RULESET - probe.len());
