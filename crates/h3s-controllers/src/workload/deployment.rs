@@ -93,7 +93,7 @@ fn bounds(d: &Value) -> Result<SyncSpec, Error> {
     Ok((surge, unavailable))
 }
 fn plan_waiting(d: &Value, sets: &[Value]) -> bool {
-    d["spec"]["paused"] == true || sets.iter().any(|r| !observed(r))
+    d.at("spec").at("paused") == true || sets.iter().any(|r| !observed(r))
 }
 /// # Errors
 fn old_with_replicas(sets: &[Value], new: usize) -> Result<Option<usize>, Error> {
@@ -117,7 +117,7 @@ fn plan_recreate(desired: i64, sets: &[Value], new: usize) -> Result<Option<Roll
     if old_with_counted_replicas(sets, new) {
         return Ok(None);
     }
-    Ok((replicas(&sets[new])? != desired).then_some((new, desired)))
+    Ok((replicas(&sets.get(new).unwrap_or(&Value::Null))? != desired).then_some((new, desired)))
 }
 /// # Errors
 fn total_replicas(sets: &[Value]) -> Result<i64, Error> {
@@ -177,7 +177,7 @@ fn plan_rolling(
     desired: i64,
 ) -> Result<Option<RolloutStep>, Error> {
     let (surge, unavailable) = bounds(d)?;
-    let new_desired = replicas(&sets[new])?;
+    let new_desired = replicas(&sets.get(new).unwrap_or(&Value::Null))?;
     if let Some(step) = plan_scale_up(sets, new, new_desired, desired, surge)? {
         return Ok(Some(step));
     }
@@ -192,7 +192,7 @@ fn plan(d: &Value, sets: &[Value], new: usize) -> Result<Option<RolloutStep>, Er
     if plan_waiting(d, sets) {
         return Ok(None);
     }
-    if d["spec"]["strategy"]["type"] == "Recreate" {
+    if d.at("spec").at("strategy").at("type") == "Recreate" {
         return plan_recreate(desired, sets, new);
     }
     plan_rolling(d, sets, new, desired)
@@ -227,17 +227,25 @@ pub async fn deployment_once(client: Client, namespace: &str, name: &str) -> Res
     result
 }
 fn hash_conflict(d: &Value) -> bool {
-    d["spec"]["template"]["metadata"]["labels"]
+    d.at("spec")
+        .at("template")
+        .at("metadata")
+        .at("labels")
         .get(HASH)
         .is_some()
-        || d["spec"]["selector"]["matchLabels"].get(HASH).is_some()
-        || values(&d["spec"]["selector"]["matchExpressions"]).any(|rule| rule["key"] == HASH)
+        || d.at("spec")
+            .at("selector")
+            .at("matchLabels")
+            .get(HASH)
+            .is_some()
+        || values(&d.at("spec").at("selector").at("matchExpressions"))
+            .any(|rule| rule.at("key") == HASH)
 }
 /// # Errors
 fn prepare_sync(d: &Value) -> Result<SyncSpec, Error> {
     let desired = replicas(d)?;
     let minimum = minimum_ready(d)?;
-    template_metadata(&d["spec"]["template"])?;
+    template_metadata(&d.at("spec").at("template"))?;
     if hash_conflict(d) {
         return Err(Error::Invalid(
             "Deployment cannot supply the controller-owned pod-template-hash label",
@@ -246,26 +254,33 @@ fn prepare_sync(d: &Value) -> Result<SyncSpec, Error> {
     Ok((desired, minimum))
 }
 fn orphan_set(set: &Value) -> bool {
-    !values(&set["metadata"]["ownerReferences"]).any(|owner| owner["controller"] == true)
+    !values(&set.at("metadata").at("ownerReferences")).any(|owner| owner.at("controller") == true)
 }
 fn ownership_needed(ours: bool, matching: bool, orphan: bool) -> bool {
     (ours && !matching) || (orphan && matching)
 }
 fn updated_set_owners(d: &Value, set: &Value, orphan: bool, matching: bool) -> Value {
-    let mut refs = set["metadata"]["ownerReferences"]
+    let mut refs = set
+        .at("metadata")
+        .at("ownerReferences")
         .as_array()
         .cloned()
         .unwrap_or_default();
-    refs.retain(|owner| owner["uid"] != d["metadata"]["uid"]);
+    refs.retain(|owner| owner.at("uid") != d.at("metadata").at("uid"));
     if orphan && matching {
         refs.push(owner(d));
     }
     let mut updated = set.clone();
-    updated["metadata"]["ownerReferences"] = refs.into();
+    if let Some(metadata) = updated.get_mut("metadata").and_then(Value::as_object_mut) {
+        metadata.insert("ownerReferences".into(), refs.into());
+    }
     updated
 }
 fn set_ownership_change(d: &Value, set: &Value) -> Option<Value> {
-    let matching = matches(&d["spec"]["selector"], &set["metadata"]["labels"]);
+    let matching = matches(
+        &d.at("spec").at("selector"),
+        &set.at("metadata").at("labels"),
+    );
     let ours = owned(set, d);
     let orphan = orphan_set(set);
     if !ownership_needed(ours, matching, orphan) {
@@ -299,11 +314,16 @@ fn sorted_owned_sets(all: Vec<Value>, d: &Value) -> Vec<Value> {
         .collect();
     sets.sort_by_key(|set| {
         (
-            set["metadata"]["creationTimestamp"]
+            set.at("metadata")
+                .at("creationTimestamp")
                 .as_str()
                 .unwrap_or("")
                 .to_owned(),
-            set["metadata"]["uid"].as_str().unwrap_or("").to_owned(),
+            set.at("metadata")
+                .at("uid")
+                .as_str()
+                .unwrap_or("")
+                .to_owned(),
         )
     });
     sets
@@ -311,7 +331,7 @@ fn sorted_owned_sets(all: Vec<Value>, d: &Value) -> Vec<Value> {
 /// # Errors
 fn template_hash(d: &Value) -> Result<String, Error> {
     let uid = text(&d["metadata"], "uid")?;
-    let template = &d["spec"]["template"];
+    let template = &d.at("spec").at("template");
     let hash = format!(
         "{:x}",
         Sha256::digest(serde_json::to_vec(&json!([uid, template]))?)
@@ -322,7 +342,9 @@ fn template_hash(d: &Value) -> Result<String, Error> {
 fn next_revision(sets: &[Value]) -> Result<i64, Error> {
     sets.iter()
         .filter_map(|set| {
-            set["metadata"]["annotations"][REVISION]
+            set.at("metadata")
+                .at("annotations")
+                .at(REVISION)
                 .as_str()
                 .and_then(|value| value.parse::<i64>().ok())
         })
@@ -333,7 +355,7 @@ fn next_revision(sets: &[Value]) -> Result<i64, Error> {
 }
 /// # Errors
 fn labelled_template(d: &Value, hash: &str) -> Value {
-    let mut template = d["spec"]["template"].clone();
+    let mut template = d.at("spec").at("template").clone();
     if let Some(labels) = template
         .pointer_mut("/metadata/labels")
         .and_then(Value::as_object_mut)
@@ -343,7 +365,7 @@ fn labelled_template(d: &Value, hash: &str) -> Value {
     template
 }
 fn labelled_selector(d: &Value, hash: &str) -> Value {
-    let mut selector = d["spec"]["selector"].clone();
+    let mut selector = d.at("spec").at("selector").clone();
     if let Some(labels) = selector
         .pointer_mut("/matchLabels")
         .and_then(Value::as_object_mut)
@@ -352,6 +374,7 @@ fn labelled_selector(d: &Value, hash: &str) -> Value {
     }
     selector
 }
+/// # Errors
 fn new_replicaset(d: &Value, sets: &[Value], minimum: i64) -> Result<ReplicaSet, Error> {
     let hash = template_hash(d)?;
     let base_name = text(&d["metadata"], "name")?;
@@ -360,7 +383,7 @@ fn new_replicaset(d: &Value, sets: &[Value], minimum: i64) -> Result<ReplicaSet,
     let selector = labelled_selector(d, &hash);
     let revision = next_revision(sets)?;
     Ok(serde_json::from_value(
-        json!({"metadata":{"name":name,"namespace":d["metadata"]["namespace"],"labels":template["metadata"]["labels"],"annotations":{REVISION:revision.to_string()},"ownerReferences":[owner(d)]},"spec":{"replicas":0,"minReadySeconds":minimum,"selector":selector,"template":template}}),
+        json!({"metadata":{"name":name,"namespace":d.at("metadata").at("namespace"),"labels":template.at("metadata").at("labels"),"annotations":{REVISION:revision.to_string()},"ownerReferences":[owner(d)]},"spec":{"replicas":0,"minReadySeconds":minimum,"selector":selector,"template":template}}),
     )?)
 }
 /// # Errors
@@ -390,6 +413,7 @@ fn set_min_ready(set: &mut Value, minimum: i64) {
         spec.insert("minReadySeconds".into(), minimum.into());
     }
 }
+/// # Errors
 async fn update_min_ready(
     api: &Api<Deployment>,
     sets_api: &Api<ReplicaSet>,
@@ -403,6 +427,7 @@ async fn update_min_ready(
     }
     Ok(())
 }
+/// # Errors
 async fn ensure_min_ready(
     api: &Api<Deployment>,
     sets_api: &Api<ReplicaSet>,
@@ -427,7 +452,7 @@ async fn recreate_delay(
     new: usize,
     replicas: i64,
 ) -> Result<bool, Error> {
-    if d["spec"]["strategy"]["type"] != "Recreate" || replicas <= 0 {
+    if d.at("spec").at("strategy").at("type") != "Recreate" || replicas <= 0 {
         return Ok(false);
     }
     let pods = list(pods_api).await?;
@@ -445,6 +470,7 @@ fn set_replicas(set: &mut Value, desired: i64) {
         spec.insert("replicas".into(), desired.into());
     }
 }
+/// # Errors
 async fn persist_plan(
     api: &Api<Deployment>,
     sets_api: &Api<ReplicaSet>,
@@ -482,8 +508,8 @@ async fn apply_plan(
 /// # Errors
 fn history_ready(d: &Value, sets: &[Value], new: usize) -> Result<bool, Error> {
     let desired = replicas(d)?;
-    let new_ready =
-        count(&sets[new], "availableReplicas") >= desired && replicas(&sets[new])? == desired;
+    let new_ready = count(&sets.get(new).unwrap_or(&Value::Null), "availableReplicas") >= desired
+        && replicas(&sets.get(new).unwrap_or(&Value::Null))? == desired;
     let old_zero = sets
         .iter()
         .enumerate()
@@ -510,6 +536,7 @@ async fn delete_unused_set(
     }
     Ok(())
 }
+/// # Errors
 async fn delete_old_sets(
     api: &Api<Deployment>,
     sets_api: &Api<ReplicaSet>,
@@ -535,7 +562,12 @@ async fn cleanup_history(
     if !history_ready(d, sets, new)? {
         return Ok(());
     }
-    let keep = d["spec"]["revisionHistoryLimit"].as_u64().unwrap_or(10) as usize;
+    let keep = d
+        .at("spec")
+        .at("revisionHistoryLimit")
+        .as_u64()
+        .and_then(|limit| usize::try_from(limit).ok())
+        .unwrap_or(10);
     let old = old_zero_sets(sets, new);
     if old.len() <= keep {
         return Ok(());
@@ -588,7 +620,7 @@ async fn sync_after_ownership(
     minimum: i64,
 ) -> Result<(), Error> {
     let mut sets = sorted_owned_sets(all, d);
-    if d["spec"]["paused"] == true {
+    if d.at("spec").at("paused") == true {
         return Ok(());
     }
     let Some(new) = current(&sets, d) else {
@@ -627,7 +659,7 @@ fn status_counts(sets: &[Value], new: Option<usize>) -> StatusCounts {
     }
 }
 fn deployment_progressed(d: &Value, old: &Value, counts: &StatusCounts) -> bool {
-    old["observedGeneration"] != d["metadata"]["generation"]
+    old.at("observedGeneration") != d.at("metadata").at("generation")
         || counts.updated > old["updatedReplicas"].as_i64().unwrap_or(0)
         || counts.available > old["availableReplicas"].as_i64().unwrap_or(0)
         || counts.ready > old["readyReplicas"].as_i64().unwrap_or(0)
@@ -650,11 +682,14 @@ fn deployment_expired(d: &Value, old: &Value, progressed: bool, complete: bool) 
     let previous = values(&old["conditions"]).find(|condition| condition["type"] == "Progressing");
     deadline_shape(
         previous,
-        d["spec"]["progressDeadlineSeconds"].as_i64().unwrap_or(600),
+        d.at("spec")
+            .at("progressDeadlineSeconds")
+            .as_i64()
+            .unwrap_or(600),
     )
 }
 fn progress_phase(d: &Value, complete: bool, expired: bool) -> ProgressPhase {
-    if d["spec"]["paused"] == true {
+    if d.at("spec").at("paused") == true {
         ("Unknown", "DeploymentPaused")
     } else if complete {
         ("True", "NewReplicaSetAvailable")
@@ -712,7 +747,7 @@ fn failure_condition(old: &Value, sets: &[Value], error: Option<&Error>) -> Opti
     }
     let failed = sets
         .iter()
-        .flat_map(|set| values(&set["status"]["conditions"]))
+        .flat_map(|set| values(&set.at("status").at("conditions")))
         .find(|condition| condition["type"] == "ReplicaFailure" && condition["status"] == "True")?;
     Some(condition(
         old,
@@ -735,7 +770,7 @@ fn deployment_status(d: &Value, sets: &[Value], error: Option<&Error>) -> Value 
     let counts = status_counts(sets, new);
     let complete =
         counts.updated == desired && counts.total == desired && counts.available >= desired;
-    let unavailable = if d["spec"]["strategy"]["type"] == "Recreate" {
+    let unavailable = if d.at("spec").at("strategy").at("type") == "Recreate" {
         0
     } else {
         bounds(d).map_or(0, |bounds| bounds.1)
@@ -750,7 +785,7 @@ fn deployment_status(d: &Value, sets: &[Value], error: Option<&Error>) -> Value 
     if let Some(failure) = failure_condition(old, sets, error) {
         conditions.push(failure);
     }
-    json!({"observedGeneration":d["metadata"]["generation"],"replicas":counts.total,"updatedReplicas":counts.updated,"readyReplicas":counts.ready,"availableReplicas":counts.available,"unavailableReplicas":(desired-counts.available).max(0),"conditions":conditions})
+    json!({"observedGeneration":d.at("metadata").at("generation"),"replicas":counts.total,"updatedReplicas":counts.updated,"readyReplicas":counts.ready,"availableReplicas":counts.available,"unavailableReplicas":(desired-counts.available).max(0),"conditions":conditions})
 }
 #[cfg(test)]
 mod tests {

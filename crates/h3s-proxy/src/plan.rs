@@ -7,6 +7,14 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     net::Ipv4Addr,
 };
+trait ValueAt {
+    fn at(&self, key: &str) -> &Value;
+}
+impl ValueAt for Value {
+    fn at(&self, key: &str) -> &Value {
+        self.get(key).unwrap_or(&Value::Null)
+    }
+}
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum Protocol {
     Tcp,
@@ -158,7 +166,7 @@ struct Topology {
 /// Returns a proxy error.
 fn node_addresses(node: &Value) -> Result<Vec<Ipv4Addr>> {
     let mut addresses = Vec::new();
-    for address in values(&node["status"]["addresses"]) {
+    for address in values(&node.at("status").at("addresses")) {
         if !matches!(address["type"].as_str(), Some("InternalIP" | "ExternalIP")) {
             continue;
         }
@@ -179,7 +187,12 @@ fn record_node_cidr(
     range: Ipv4Net,
     topology: &mut Topology,
 ) -> Result<()> {
-    let Some(cidr) = node["spec"]["podCIDR"].as_str().filter(|s| !s.is_empty()) else {
+    let Some(cidr) = node
+        .at("spec")
+        .at("podCIDR")
+        .as_str()
+        .filter(|s| !s.is_empty())
+    else {
         return Ok(());
     };
     let subnet = parse_node_cidr(cidr, range)?;
@@ -210,7 +223,7 @@ fn collect_node(
     range: Ipv4Net,
     topology: &mut Topology,
 ) -> Result<()> {
-    let named = node["metadata"]["name"] == node_name;
+    let named = node.at("metadata").at("name") == node_name;
     record_node_cidr(node, named, range, topology)?;
     record_node_addresses(node, named, topology)
 }
@@ -243,10 +256,16 @@ type SliceMap<'a> = BTreeMap<(&'a str, &'a str), Vec<&'a Value>>;
 /// # Errors
 /// Returns a proxy error.
 fn slice_key(slice: &Value) -> Result<Option<(&str, &str)>> {
-    if slice["addressType"] != "IPv4" || !slice["metadata"]["deletionTimestamp"].is_null() {
+    if slice.at("addressType") != "IPv4" || !slice.at("metadata").at("deletionTimestamp").is_null()
+    {
         return Ok(None);
     }
-    let Some(name) = slice["metadata"]["labels"]["kubernetes.io/service-name"].as_str() else {
+    let Some(name) = slice
+        .at("metadata")
+        .at("labels")
+        .at("kubernetes.io/service-name")
+        .as_str()
+    else {
         return Ok(None);
     };
     let namespace = text(&slice["metadata"], "namespace")?;
@@ -284,7 +303,7 @@ struct Builder<'a> {
     total_backends: usize,
 }
 fn skip_service(service: &Value, spec: &Value) -> bool {
-    !service["metadata"]["deletionTimestamp"].is_null()
+    !service.at("metadata").at("deletionTimestamp").is_null()
         || ServiceForwarding::classify(spec).skip_in_plan()
 }
 /// # Errors
@@ -318,12 +337,12 @@ fn slice_port_matches(
     ) && protocol_matches(sp, protocol)
 }
 fn slice_allowed(slice: &Value, uid: &str, name: &str) -> bool {
-    !values(&slice["metadata"]["ownerReferences"])
+    !values(&slice.at("metadata").at("ownerReferences"))
         .any(|o| o["kind"] == "Service" && (o["uid"] != uid || o["name"] != name))
 }
 fn skip_endpoint(endpoint: &Value, local: bool, node_name: &str) -> bool {
-    endpoint["conditions"]["ready"] == false
-        || endpoint["conditions"]["terminating"] == true
+    endpoint.at("conditions").at("ready") == false
+        || endpoint.at("conditions").at("terminating") == true
         || (local && endpoint["nodeName"] != node_name)
 }
 struct ServiceIdentity<'a> {
@@ -476,7 +495,7 @@ impl<'a> Builder<'a> {
         protocol: &Protocol,
         backends: &BTreeSet<Backend>,
     ) -> Result<()> {
-        if ctx.service["spec"]["type"] != "NodePort" {
+        if ctx.service.at("spec").at("type") != "NodePort" {
             return Ok(());
         }
         self.add_node_ports(ctx, p, protocol, backends)
@@ -566,7 +585,7 @@ impl<'a> Builder<'a> {
                     "{}/{}: slice {} port {:?}/{} does not match Service port {:?}/{}",
                     ctx.namespace,
                     ctx.name,
-                    slice["metadata"]["name"],
+                    slice.at("metadata").at("name"),
                     slice_name,
                     sp["protocol"].as_str().unwrap_or("TCP"),
                     port_name,
@@ -1219,6 +1238,7 @@ mod mutation_tests {
             backends,
         }
     }
+    /// # Panics
     fn builder() -> Builder<'static> {
         Builder::new(service_range().unwrap(), "server", Topology::default())
     }

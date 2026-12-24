@@ -943,6 +943,7 @@ mod mutation_tests {
     use super::*;
     use serde_json::json;
 
+    /// # Panics
     fn fixture_runtime(dir: &std::path::Path) -> Runtime {
         let owner = "a".repeat(64);
         let binary = nft_fixture(dir, &owner);

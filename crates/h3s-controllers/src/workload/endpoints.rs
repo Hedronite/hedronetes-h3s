@@ -117,10 +117,20 @@ async fn live_service(
 fn merge_slice(existing: &Value, desired: &Value) -> Value {
     let mut next = existing.clone();
     for field in ["addressType", "endpoints", "ports"] {
-        next[field] = desired[field].clone();
+        if let (Some(map), Some(value)) = (next.as_object_mut(), desired.get(field)) {
+            map.insert(field.to_owned(), value.clone());
+        }
     }
     for label in [MANAGED_BY, SERVICE_NAME] {
-        next["metadata"]["labels"][label] = desired["metadata"]["labels"][label].clone();
+        if let (Some(map), Some(value)) = (
+            next.pointer_mut("/metadata/labels")
+                .and_then(Value::as_object_mut),
+            desired
+                .pointer("/metadata/labels")
+                .and_then(|labels| labels.get(label)),
+        ) {
+            map.insert(label.to_owned(), value.clone());
+        }
     }
     next
 }
@@ -249,7 +259,7 @@ async fn publish_desired(
         let name = text(&value["metadata"], "name")?;
         let existing = slices
             .iter()
-            .find(|slice| slice["metadata"]["name"] == name);
+            .find(|slice| slice.at("metadata").at("name") == name);
         if !ensure_slice(services, slices_api, service, value, existing).await? {
             return Ok(false);
         }
@@ -316,6 +326,9 @@ async fn reconcile_snapshot(snapshot: EndpointSnapshot) -> Result<(), Error> {
     .await?;
     Ok(())
 }
+/// Reconciles EndpointSlices for one Service from a complete snapshot.
+/// # Errors
+/// Returns API, serialization, or ownership validation failures.
 pub async fn endpoints_once(client: Client, namespace: &str, name: &str) -> Result<(), Error> {
     let Some(snapshot) = load_snapshot(&client, namespace, name).await? else {
         return Ok(());
@@ -324,7 +337,7 @@ pub async fn endpoints_once(client: Client, namespace: &str, name: &str) -> Resu
 }
 /// # Errors
 fn gc_reference<'a>(slice: &'a Value) -> Result<Option<GcRef<'a>>, Error> {
-    if !managed(slice) || values(&slice["metadata"]["ownerReferences"]).count() != 1 {
+    if !managed(slice) || values(&slice.at("metadata").at("ownerReferences")).count() != 1 {
         return Ok(None);
     }
     let Some(reference) = controller(slice) else {
@@ -474,20 +487,23 @@ struct PodEndpoint {
     endpoint: Value,
 }
 fn pod_health(p: &Value) -> PodHealth {
-    let serving =
-        values(&p["status"]["conditions"]).any(|c| c["type"] == "Ready" && c["status"] == "True");
-    (serving, !p["metadata"]["deletionTimestamp"].is_null())
+    let serving = values(&p.at("status").at("conditions"))
+        .any(|c| c.at("type") == "Ready" && c.at("status") == "True");
+    (serving, !p.at("metadata").at("deletionTimestamp").is_null())
 }
 fn endpoint_ready(service: &Value, serving: bool, terminating: bool) -> bool {
-    service["spec"]["publishNotReadyAddresses"] == true || (serving && !terminating)
+    service.at("spec").at("publishNotReadyAddresses") == true || (serving && !terminating)
 }
 fn attach_hostname(ctx: &SliceContext<'_>, p: &Value, endpoint: &mut Value) {
-    if p["spec"]["subdomain"] == ctx.name
-        && p["spec"]["hostname"]
+    if p.at("spec").at("subdomain") == ctx.name
+        && p.at("spec")
+            .at("hostname")
             .as_str()
             .is_some_and(|name| !name.is_empty())
     {
-        endpoint["hostname"] = p["spec"]["hostname"].clone();
+        if let Some(map) = endpoint.as_object_mut() {
+            map.insert("hostname".into(), p.at("spec").at("hostname").clone());
+        }
     }
 }
 /// # Errors
@@ -503,7 +519,7 @@ fn pod_endpoint(ctx: &SliceContext<'_>, p: &Value) -> Result<Option<PodEndpoint>
     let (_, pod_name, pod_uid) = identity(p)?;
     let (serving, terminating) = pod_health(p);
     let ready = endpoint_ready(ctx.service, serving, terminating);
-    let mut endpoint = json!({"addresses":[ip.to_string()],"conditions":{"ready":ready,"serving":serving,"terminating":terminating},"nodeName":p["spec"]["nodeName"],"targetRef":{"apiVersion":"v1","kind":"Pod","namespace":ctx.namespace,"name":pod_name,"uid":pod_uid}});
+    let mut endpoint = json!({"addresses":[ip.to_string()],"conditions":{"ready":ready,"serving":serving,"terminating":terminating},"nodeName":p.at("spec").at("nodeName"),"targetRef":{"apiVersion":"v1","kind":"Pod","namespace":ctx.namespace,"name":pod_name,"uid":pod_uid}});
     attach_hostname(ctx, p, &mut endpoint);
     Ok(Some(PodEndpoint {
         key,
@@ -567,7 +583,7 @@ impl SliceContext<'_> {
         let mut endpoints = endpoints;
         endpoints.sort_by_key(|e| {
             (
-                e["targetRef"]["uid"].to_string(),
+                e.at("targetRef").at("uid").to_string(),
                 e["addresses"].to_string(),
             )
         });
@@ -602,8 +618,10 @@ fn plan_family(ctx: &SliceContext<'_>, pods: &[Value]) -> Result<Vec<Value>, Err
     groups_to_slices(ctx, groups)
 }
 fn skip_plan(service: &Value) -> bool {
-    service["spec"]["type"] == "ExternalName"
-        || service["spec"]["selector"]
+    service.at("spec").at("type") == "ExternalName"
+        || service
+            .at("spec")
+            .at("selector")
             .as_object()
             .is_none_or(|selector| selector.is_empty())
 }

@@ -168,7 +168,7 @@ impl Backend {
     }
     /// # Errors
     /// Returns a proxy error.
-    pub async fn reconcile(&mut self, rules: &str, drift: bool) -> Result<bool> {
+    pub(crate) async fn reconcile(&mut self, rules: &str, drift: bool) -> Result<bool> {
         if rules.len() > MAX_RULESET {
             return Err(Error::Invalid("ruleset exceeds byte limit"));
         }

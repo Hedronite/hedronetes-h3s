@@ -22,6 +22,14 @@ pub const CRATE_NAME: &str = env!("CARGO_PKG_NAME");
 pub const SCHEDULER_ID: &str = "system:h3s:scheduler";
 static BINDS: AtomicU64 = AtomicU64::new(0);
 const SAFETY_RESYNC: Duration = Duration::from_secs(30);
+trait ValueAt {
+    fn at(&self, key: &str) -> &Value;
+}
+impl ValueAt for Value {
+    fn at(&self, key: &str) -> &Value {
+        self.get(key).unwrap_or(&Value::Null)
+    }
+}
 
 /// Pod bindings successfully created by this scheduler process.
 pub fn binds() -> u64 {
@@ -65,7 +73,7 @@ impl Pending {
     }
     fn enqueue_pending(&mut self, pods: &[Value]) {
         for pod in pods.iter().filter(|pod| placement::pending(pod)) {
-            if let Some(uid) = pod["metadata"]["uid"].as_str() {
+            if let Some(uid) = pod.at("metadata").at("uid").as_str() {
                 self.enqueue(uid);
             }
         }

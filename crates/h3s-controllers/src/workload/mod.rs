@@ -27,6 +27,14 @@ pub const REPLICASET_CONTROLLER_ID: &str = "system:h3s:replicaset-controller";
 pub const WORKLOAD_GC_ID: &str = "system:h3s:workload-gc";
 const LIMIT: u32 = 4096;
 const BURST: usize = 8;
+trait ValueAt {
+    fn at(&self, key: &str) -> &Value;
+}
+impl ValueAt for Value {
+    fn at(&self, key: &str) -> &Value {
+        self.get(key).unwrap_or(&Value::Null)
+    }
+}
 fn now() -> DateTime<Utc> {
     std::time::SystemTime::now().into()
 }
@@ -312,7 +320,7 @@ async fn delete_orphan(
 }
 fn eligible_owner<'a>(object: &'a Value, kind: &str) -> Option<&'a Value> {
     // Additional owner references require a general GC graph; preserve them.
-    if values(&object["metadata"]["ownerReferences"]).count() != 1 {
+    if values(&object.at("metadata").at("ownerReferences")).count() != 1 {
         return None;
     }
     controller(object).filter(|owner| owner["apiVersion"] == "apps/v1" && owner["kind"] == kind)

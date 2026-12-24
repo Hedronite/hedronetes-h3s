@@ -3,6 +3,7 @@ use common::Server;
 use k8s_openapi::api::core::v1::Pod as KubePod;
 use kube::{api::PostParams, Api};
 use serde_json::{json, Value};
+/// # Panics
 async fn client(s: &Server) -> kube::Client {
     let id = s
         .pki
@@ -12,6 +13,7 @@ async fn client(s: &Server) -> kube::Client {
         .await
         .unwrap()
 }
+/// # Panics
 async fn node(s: &Server) -> Value {
     let (code,mut node)=s.json(s.admin(),"POST","/api/v1/nodes",json!({"apiVersion":"v1","kind":"Node","metadata":{"name":"worker","labels":{"zone":"a"}}})).await;
     assert_eq!(code, 201, "{node}");
@@ -31,6 +33,7 @@ async fn node(s: &Server) -> Value {
     assert_eq!(code, 201, "{lease}");
     node
 }
+/// # Panics
 async fn pod(s: &Server, name: &str, extra: Value) -> Value {
     let mut p = json!({"apiVersion":"v1","kind":"Pod","metadata":{"name":name},"spec":{"automountServiceAccountToken":false,"securityContext":{"runAsNonRoot":true,"runAsUser":65534,"seccompProfile":{"type":"RuntimeDefault"}},"containers":[{"name":"web","image":"example.invalid/web:v1","resources":{"limits":{"cpu":"700m","memory":"64Mi"}},"securityContext":{"allowPrivilegeEscalation":false,"capabilities":{"drop":["ALL"]}}}]}});
     for (k, v) in extra.as_object().unwrap() {
@@ -42,6 +45,7 @@ async fn pod(s: &Server, name: &str, extra: Value) -> Value {
     assert_eq!(code, 201, "{p}");
     p
 }
+/// # Panics
 async fn wait_bound(s: &Server, name: &str) {
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
     loop {
@@ -168,6 +172,7 @@ async fn scoped_scheduler_binds_reserves_recovers_and_preserves_foreign_work() {
     }
 }
 
+/// # Panics
 async fn admin_client(s: &Server) -> kube::Client {
     let config = s.pki.kubeconfig(&s.endpoint(), s.pki.admin()).unwrap();
     h3s_controllers::client_from_kubeconfig(&config)
@@ -177,10 +182,12 @@ async fn admin_client(s: &Server) -> kube::Client {
 fn latency_pod_value(name: &str) -> Value {
     json!({"apiVersion":"v1","kind":"Pod","metadata":{"name":name},"spec":{"automountServiceAccountToken":false,"securityContext":{"runAsNonRoot":true,"runAsUser":65534,"seccompProfile":{"type":"RuntimeDefault"}},"containers":[{"name":"web","image":"example.invalid/web:v1","resources":{"limits":{"cpu":"700m","memory":"64Mi"}},"securityContext":{"allowPrivilegeEscalation":false,"capabilities":{"drop":["ALL"]}}}]}})
 }
+/// # Panics
 async fn create_latency_pod(pods_api: &Api<KubePod>, name: &str) {
     let pod: KubePod = serde_json::from_value(latency_pod_value(name)).unwrap();
     pods_api.create(&PostParams::default(), &pod).await.unwrap();
 }
+/// # Panics
 async fn wait_bound_api(pods_api: &Api<KubePod>, name: &str) {
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
     loop {
@@ -203,6 +210,7 @@ async fn wait_bound_api(pods_api: &Api<KubePod>, name: &str) {
         tokio::time::sleep(std::time::Duration::from_millis(5)).await;
     }
 }
+/// # Panics
 async fn schedule_latency(s: &Server) -> Vec<std::time::Duration> {
     let config = s.pki.kubeconfig(&s.endpoint(), s.pki.admin()).unwrap();
     let admin = h3s_controllers::client_from_kubeconfig(&config)

@@ -35,13 +35,20 @@ pub async fn run_replicaset_controller(client: Client) -> Result<(), Error> {
     Err(Error::Stopped)
 }
 fn fully_labeled(rs: &Value, p: &Value) -> bool {
-    rs["spec"]["template"]["metadata"]["labels"]
+    rs.at("spec")
+        .at("template")
+        .at("metadata")
+        .at("labels")
         .as_object()
-        .is_none_or(|labels| labels.iter().all(|(k, v)| p["metadata"]["labels"][k] == *v))
+        .is_none_or(|labels| {
+            labels
+                .iter()
+                .all(|(k, v)| p.at("metadata").at("labels").at(k) == v)
+        })
 }
 fn replicaset_status(rs: &Value, selected: &[&Value], minimum: i64) -> Value {
     json!({
-        "observedGeneration": rs["metadata"]["generation"],
+        "observedGeneration": rs.at("metadata").at("generation"),
         "replicas": selected.len(),
         "fullyLabeledReplicas": selected.iter().filter(|p| fully_labeled(rs, p)).count(),
         "readyReplicas": selected.iter().filter(|p| ready(p)).count(),
@@ -82,32 +89,41 @@ pub async fn replicaset_once(client: Client, namespace: &str, name: &str) -> Res
     let minimum = minimum_ready(&rs).unwrap_or(0);
     let mut desired = replicaset_status(&rs, &selected, minimum);
     if let Err(error) = &result {
-        desired["conditions"] = failure_status(&rs, error);
+        if let Value::Object(map) = &mut desired {
+            map.insert("conditions".into(), failure_status(&rs, error));
+        }
     }
     status(&api, &rs, desired).await?;
     result
 }
 fn orphan_pod(p: &Value) -> bool {
-    !values(&p["metadata"]["ownerReferences"]).any(|o| o["controller"] == true)
+    !values(&p.at("metadata").at("ownerReferences")).any(|o| o.at("controller") == true)
 }
 fn ownership_needed(ours: bool, matching: bool, orphan: bool) -> bool {
     (ours && !matching) || (orphan && matching)
 }
 fn updated_pod_owners(rs: &Value, p: &Value, orphan: bool, matching: bool) -> Value {
-    let mut refs = p["metadata"]["ownerReferences"]
+    let mut refs = p
+        .at("metadata")
+        .at("ownerReferences")
         .as_array()
         .cloned()
         .unwrap_or_default();
-    refs.retain(|o| o["uid"] != rs["metadata"]["uid"]);
+    refs.retain(|o| o.at("uid") != rs.at("metadata").at("uid"));
     if orphan && matching {
         refs.push(owner(rs));
     }
     let mut updated = p.clone();
-    updated["metadata"]["ownerReferences"] = refs.into();
+    if let Some(metadata) = updated.get_mut("metadata").and_then(Value::as_object_mut) {
+        metadata.insert("ownerReferences".into(), refs.into());
+    }
     updated
 }
 fn ownership_change(rs: &Value, p: &Value) -> Option<Value> {
-    let matching = matches(&rs["spec"]["selector"], &p["metadata"]["labels"]);
+    let matching = matches(
+        &rs.at("spec").at("selector"),
+        &p.at("metadata").at("labels"),
+    );
     let ours = owned(p, rs);
     let orphan = orphan_pod(p);
     if !ownership_needed(ours, matching, orphan) {
@@ -140,9 +156,17 @@ async fn reconcile_pod_ownership(
 fn new_pod(rs: &Value, meta: &Value, template: &Value) -> Result<Pod, Error> {
     let name = text(&rs["metadata"], "name")?;
     let mut metadata = meta.clone();
-    metadata["generateName"] = format!("{}-", &name[..name.len().min(54)]).into();
-    metadata["namespace"] = rs["metadata"]["namespace"].clone();
-    metadata["ownerReferences"] = json!([owner(rs)]);
+    if let Value::Object(map) = &mut metadata {
+        map.insert(
+            "generateName".into(),
+            format!("{}-", name.get(..name.len().min(54)).unwrap_or(name)).into(),
+        );
+        map.insert(
+            "namespace".into(),
+            rs.at("metadata").at("namespace").clone(),
+        );
+        map.insert("ownerReferences".into(), json!([owner(rs)]));
+    }
     Ok(serde_json::from_value(
         json!({"metadata":metadata,"spec":template["spec"]}),
     )?)
@@ -168,7 +192,7 @@ async fn create_pod_now(
     pods: &mut Vec<Value>,
     meta: &Value,
 ) -> Result<(), Error> {
-    let pod = new_pod(rs, meta, &rs["spec"]["template"])?;
+    let pod = new_pod(rs, meta, &rs.at("spec").at("template"))?;
     let created = pods_api.create(&PostParams::default(), &pod).await?;
     pods.push(serde_json::to_value(created)?);
     Ok(())
@@ -194,16 +218,18 @@ async fn create_missing_pods(
 fn deletion_key(p: &Value) -> DeletionKey {
     (
         ready(p),
-        p["spec"]["nodeName"]
+        p.at("spec")
+            .at("nodeName")
             .as_str()
             .is_some_and(|s| !s.is_empty()),
         std::cmp::Reverse(
-            p["metadata"]["creationTimestamp"]
+            p.at("metadata")
+                .at("creationTimestamp")
                 .as_str()
                 .unwrap_or("")
                 .to_owned(),
         ),
-        p["metadata"]["uid"].as_str().unwrap_or("").to_owned(),
+        p.at("metadata").at("uid").as_str().unwrap_or("").to_owned(),
     )
 }
 fn excess_pods(rs: &Value, pods: &[Value], desired: usize) -> Vec<Value> {
@@ -248,9 +274,11 @@ async fn delete_excess_pods(
 /// # Errors
 /// # Errors
 fn prepare_sync(rs: &Value) -> Result<ReplicaSetSpec, Error> {
-    let desired = replicas(rs)? as usize;
+    let desired = usize::try_from(replicas(rs)?).map_err(|_| {
+        Error::Invalid("replica count exceeds the current bounded controller range")
+    })?;
     minimum_ready(rs)?;
-    let meta = template_metadata(&rs["spec"]["template"])?;
+    let meta = template_metadata(&rs.at("spec").at("template"))?;
     Ok((desired, meta))
 }
 /// # Errors
@@ -274,6 +302,7 @@ async fn adjust_replicas(
     }
     Ok(())
 }
+/// # Errors
 async fn sync(
     api: &Api<ReplicaSet>,
     pods_api: &Api<Pod>,

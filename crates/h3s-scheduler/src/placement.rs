@@ -1,3 +1,4 @@
+use super::ValueAt;
 use chrono::{DateTime, Utc};
 use h3s_api::quantity::Quantity;
 use serde_json::Value;
@@ -50,8 +51,8 @@ fn optional_quantity(v: &Value, cpu: bool) -> Option<Option<i64>> {
     value.map(Some)
 }
 fn resource_request(resources: &Value, key: &str, cpu: bool) -> Option<i64> {
-    let limit = optional_quantity(&resources["limits"][key], cpu)?;
-    let request = optional_quantity(&resources["requests"][key], cpu)?
+    let limit = optional_quantity(&resources.at("limits").at(key), cpu)?;
+    let request = optional_quantity(&resources.at("requests").at(key), cpu)?
         .or(limit)
         .unwrap_or(0);
     if limit.is_some_and(|limit| request > limit) {
@@ -249,9 +250,10 @@ fn term(t: &Value, n: &Value) -> bool {
             .all(|r| r["key"] == "metadata.name" && requirement(r, n["metadata"]["name"].as_str()))
 }
 fn node_selector_matches(p: &Value, n: &Value) -> bool {
-    p["spec"]["nodeSelector"]
-        .as_object()
-        .is_none_or(|m| m.iter().all(|(k, v)| n["metadata"]["labels"][k] == *v))
+    p.at("spec").at("nodeSelector").as_object().is_none_or(|m| {
+        m.iter()
+            .all(|(k, v)| n.at("metadata").at("labels").at(k) == v)
+    })
 }
 fn required_affinity_ok(a: &Value, n: &Value) -> bool {
     let required = &a["requiredDuringSchedulingIgnoredDuringExecution"];
@@ -273,7 +275,7 @@ fn preferred_score(a: &Value, n: &Value) -> Option<i64> {
     Some(score)
 }
 fn affinity(p: &Value, n: &Value) -> Option<i64> {
-    let a = &p["spec"]["affinity"]["nodeAffinity"];
+    let a = &p.at("spec").at("affinity").at("nodeAffinity");
     if !node_selector_matches(p, n) || !required_affinity_ok(a, n) {
         return None;
     }
@@ -298,8 +300,8 @@ fn has_host_port(s: &Value) -> bool {
         .any(|c| array(&c["ports"]).any(|p| p["hostPort"].as_i64().unwrap_or(0) != 0))
 }
 fn unsupported_constraints(s: &Value) -> bool {
-    populated(&s["affinity"]["podAffinity"])
-        || populated(&s["affinity"]["podAntiAffinity"])
+    populated(&s.at("affinity").at("podAffinity"))
+        || populated(&s.at("affinity").at("podAntiAffinity"))
         || populated(&s["topologySpreadConstraints"])
         || has_unsupported_volume(s)
         || has_host_port(s)
@@ -311,7 +313,7 @@ fn select_error(s: &Value) -> Option<&'static str> {
     unsupported_constraints(s).then_some("UnsupportedScheduling")
 }
 fn taint_penalty(p: &Value, node: &Value) -> Option<usize> {
-    let taints = &node["spec"]["taints"];
+    let taints = &node.at("spec").at("taints");
     if array(taints).any(|t| {
         matches!(t["effect"].as_str(), Some("NoSchedule" | "NoExecute")) && !tolerates(p, t)
     }) {
@@ -325,7 +327,7 @@ fn taint_penalty(p: &Value, node: &Value) -> Option<usize> {
 }
 fn used_resources(pods: &[Value], name: &str) -> Option<Resources> {
     pods.iter()
-        .filter(|other| other["spec"]["nodeName"] == name && !terminal(other))
+        .filter(|other| other.at("spec").at("nodeName") == name && !terminal(other))
         .try_fold(Resources::default(), |sum, p| sum.add(requests(p)?))
 }
 fn node_shape(
