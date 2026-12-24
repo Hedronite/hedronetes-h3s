@@ -936,3 +936,91 @@ mod tests {
         sender.await.unwrap();
     }
 }
+
+#[cfg(test)]
+mod mutation_tests {
+    use super::support::nft_fixture;
+    use super::*;
+    use serde_json::json;
+
+    fn fixture_runtime(dir: &std::path::Path) -> Runtime {
+        let owner = "a".repeat(64);
+        let binary = nft_fixture(dir, &owner);
+        let backend = nft::Backend::new(&binary, &owner).unwrap();
+        Runtime::new(
+            Config {
+                nft_binary: binary,
+                state_dir: dir.join("state"),
+                node_name: "server".into(),
+                owner,
+            },
+            backend,
+        )
+    }
+    fn fixture_snapshot() -> Snapshot {
+        Snapshot {
+            services: api::List {
+                items: vec![
+                    json!({"metadata":{"name":"web","namespace":"default","uid":"web-uid"},"spec":{"clusterIP":"10.43.0.10","ports":[{"name":"http","port":80,"protocol":"TCP"}]}}),
+                ],
+                revision: "1".into(),
+            },
+            slices: api::List {
+                items: vec![],
+                revision: "1".into(),
+            },
+            nodes: api::List {
+                items: vec![
+                    json!({"metadata":{"name":"server"},"spec":{"podCIDR":"10.42.0.0/24"}}),
+                ],
+                revision: "1".into(),
+            },
+        }
+    }
+
+    #[test]
+    /// # Panics
+    fn status_bytes_records_snapshot_counts_resolved_services_and_warnings() {
+        let snapshot = fixture_snapshot();
+        let plan = plan(
+            &snapshot.services.items,
+            &snapshot.slices.items,
+            &snapshot.nodes.items,
+            "server",
+        )
+        .unwrap();
+        let bytes = status_bytes(&snapshot, &plan).unwrap();
+        let value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(value.pointer("/services_seen"), Some(&json!(1)));
+        assert_eq!(value.pointer("/slices_seen"), Some(&json!(0)));
+        assert_eq!(value.pointer("/nodes_seen"), Some(&json!(1)));
+        assert_eq!(value.pointer("/service_revision"), Some(&json!("1")));
+        assert_eq!(value.pointer("/resolved_ports"), Some(&json!(1)));
+        assert_eq!(value.pointer("/resolved/0/name"), Some(&json!("web")));
+        assert!(value.pointer("/warnings").is_some());
+    }
+
+    #[tokio::test]
+    /// # Panics
+    async fn drift_publishes_invalid_state_and_abort_watches_cancels_tasks() {
+        let dir = tempfile::tempdir().unwrap();
+        h3s_certs::private::directory(&dir.path().join("state")).unwrap();
+        let mut runtime = fixture_runtime(dir.path());
+        let snapshot = fixture_snapshot();
+        let ready = AtomicBool::new(false);
+        runtime.apply_snapshot(&snapshot, &ready).await.unwrap();
+        runtime.invalidate(&ready);
+        ready.store(true, Ordering::Relaxed);
+        runtime.drift(&ready).await;
+        assert!(!ready.load(Ordering::Relaxed));
+
+        let handle = tokio::spawn(async {
+            tokio::time::sleep(Duration::from_secs(60)).await;
+        });
+        let aborter = handle.abort_handle();
+        abort_watches(vec![handle]);
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        assert!(aborter.is_finished());
+        aborter.abort();
+    }
+}

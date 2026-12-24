@@ -208,7 +208,9 @@ fn watch_url(endpoint: &Url, path: &str, revision: &str) -> Result<Url> {
 async fn send_watch(client: &Client, url: Url) -> Result<Response> {
     Ok(client
         .get(url)
-        .timeout(Duration::from_secs(WATCH_TIMEOUT_SECONDS + 10))
+        .timeout(Duration::from_secs(
+            WATCH_TIMEOUT_SECONDS.saturating_add(10),
+        ))
         .send()
         .await?)
 }
@@ -581,5 +583,24 @@ mod tests {
         assert!(watch(&mock.client, &mock.endpoint, path, "1".into(), tx)
             .await
             .is_err());
+    }
+}
+
+#[cfg(test)]
+mod mutation_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    /// # Panics
+    fn pages_allows_exact_item_limit_and_rejects_one_more() {
+        let mut pages = Pages::default();
+        let exact =
+            json!({"metadata":{"resourceVersion":"7"},"items":vec![Value::Null; MAX_ITEMS]});
+        assert!(pages.push(&exact).unwrap());
+        let mut over = Pages::default();
+        let too_many =
+            json!({"metadata":{"resourceVersion":"7"},"items":vec![Value::Null; MAX_ITEMS + 1]});
+        assert!(over.push(&too_many).is_err());
     }
 }

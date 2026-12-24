@@ -405,4 +405,19 @@ mod tests {
         .unwrap();
         assert!(backend.json(&["--json", "list", "tables"]).await.is_ok());
     }
+    #[tokio::test]
+    /// # Panics
+    async fn reconcile_allows_exact_ruleset_limit_and_rejects_one_byte_more() {
+        let fx = fixture();
+        let owner = "a".repeat(64);
+        let mut backend = Backend::new(&fx.binary, &owner).unwrap();
+        assert!(backend
+            .reconcile(&"x".repeat(MAX_RULESET), false)
+            .await
+            .unwrap());
+        assert!(backend
+            .reconcile(&"x".repeat(MAX_RULESET + 1), false)
+            .await
+            .is_err());
+    }
 }

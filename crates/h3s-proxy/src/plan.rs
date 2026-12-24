@@ -1196,3 +1196,134 @@ mod tests {
             .is_empty());
     }
 }
+
+#[cfg(test)]
+mod mutation_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn frontend_with_backends(count: usize) -> Frontend {
+        let mut backends = BTreeSet::new();
+        for index in 0..count {
+            backends.insert(Backend {
+                ip: Ipv4Addr::new(10, 42, 0, index as u8 + 1),
+                port: 8080,
+            });
+        }
+        Frontend {
+            id: "svc_x".into(),
+            ip: Ipv4Addr::new(10, 43, 0, 10),
+            port: 80,
+            protocol: Protocol::Tcp,
+            local: false,
+            backends,
+        }
+    }
+    fn builder() -> Builder<'static> {
+        Builder::new(service_range().unwrap(), "server", Topology::default())
+    }
+
+    #[test]
+    /// # Panics
+    fn forbidden_ipv4_and_valid_subnet_cover_short_circuits() {
+        assert!(forbidden_ipv4(Ipv4Addr::new(0, 1, 2, 3)));
+        let range = service_range().unwrap();
+        let subnet: Ipv4Net = "10.43.1.0/24".parse().unwrap();
+        assert!(!valid_subnet(subnet, "10.43.1.0/24", range));
+        let valid: Ipv4Net = "10.42.0.0/24".parse().unwrap();
+        assert!(valid_subnet(valid, "10.42.0.0/24", range));
+    }
+
+    #[test]
+    /// # Panics
+    fn slice_key_rejects_non_ipv4_and_terminating_slices() {
+        let valid = json!({"addressType":"IPv4","metadata":{"namespace":"default","labels":{"kubernetes.io/service-name":"web"}}});
+        assert_eq!(slice_key(&valid).unwrap(), Some(("default", "web")));
+        let terminating = json!({"addressType":"IPv4","metadata":{"namespace":"default","deletionTimestamp":"2026-01-01T00:00:00Z","labels":{"kubernetes.io/service-name":"web"}}});
+        assert_eq!(slice_key(&terminating).unwrap(), None);
+        let ipv6 = json!({"addressType":"IPv6","metadata":{"namespace":"default","labels":{"kubernetes.io/service-name":"web"}}});
+        assert_eq!(slice_key(&ipv6).unwrap(), None);
+    }
+
+    #[test]
+    /// # Panics
+    fn protocol_matches_requires_protocol_and_present_port() {
+        let tcp = Protocol::Tcp;
+        assert!(protocol_matches(
+            &json!({"protocol":"TCP","port":8080}),
+            &tcp
+        ));
+        assert!(!protocol_matches(
+            &json!({"protocol":"UDP","port":8080}),
+            &tcp
+        ));
+        assert!(!protocol_matches(&json!({"protocol":"TCP"}), &tcp));
+        assert!(!protocol_matches(&json!({"port":8080}), &Protocol::Udp));
+    }
+
+    #[test]
+    /// # Panics
+    fn frontend_limit_allows_4096_and_rejects_4097() {
+        let mut allowed = builder();
+        allowed.frontends = (0..4096).map(|_| frontend_with_backends(0)).collect();
+        assert!(allowed.check_frontend_limit().is_ok());
+        let mut refused = builder();
+        refused.frontends = (0..4097).map(|_| frontend_with_backends(0)).collect();
+        assert!(refused.check_frontend_limit().is_err());
+    }
+
+    #[test]
+    /// # Panics
+    fn record_backend_counts_unique_backends_and_enforces_limit_boundary() {
+        let mut builder = builder();
+        let mut backends = BTreeSet::new();
+        builder
+            .record_backend(Ipv4Addr::new(10, 42, 0, 2), 8080, &mut backends)
+            .unwrap();
+        assert_eq!(builder.total_backends, 1);
+        builder.total_backends = 16383;
+        builder
+            .record_backend(Ipv4Addr::new(10, 42, 0, 3), 8080, &mut backends)
+            .unwrap();
+        assert_eq!(builder.total_backends, 16384);
+        builder.total_backends = 16384;
+        assert!(builder
+            .record_backend(Ipv4Addr::new(10, 42, 0, 4), 8080, &mut backends)
+            .is_err());
+    }
+
+    #[test]
+    /// # Panics
+    fn valid_snapshot_enforces_each_boundary_and_name() {
+        let ok = vec![Value::Null; 8192];
+        assert!(valid_snapshot(&ok, &[], &[], "server").is_ok());
+        assert!(valid_snapshot(&[], &[], &[], "").is_err());
+        assert!(valid_snapshot(&[], &ok, &[], "server").is_ok());
+        assert!(valid_snapshot(&[], &[], &ok, "server").is_ok());
+        let over = vec![Value::Null; 8193];
+        assert!(valid_snapshot(&over, &[], &[], "server").is_err());
+        assert!(valid_snapshot(&[], &over, &[], "server").is_err());
+        assert!(valid_snapshot(&[], &[], &over, "server").is_err());
+    }
+
+    #[test]
+    /// # Panics
+    fn render_nat_hooks_emits_both_nat_chains() {
+        let mut out = String::new();
+        render_nat_hooks(&mut out);
+        assert!(out.contains("chain nat_prerouting"));
+        assert!(out.contains("chain nat_output"));
+    }
+
+    #[test]
+    /// # Panics
+    fn render_backends_enforces_exact_and_over_ruleset_limits() {
+        let services = vec![frontend_with_backends(1)];
+        let mut probe = String::new();
+        render_backends(&mut probe, &services).unwrap();
+        let mut exact = "x".repeat(MAX_RULESET - probe.len());
+        assert!(render_backends(&mut exact, &services).is_ok());
+        let mut over = "x".repeat(MAX_RULESET - probe.len() + 1);
+        assert!(render_backends(&mut over, &services).is_err());
+    }
+}
