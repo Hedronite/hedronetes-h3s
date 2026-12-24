@@ -13,7 +13,10 @@ agent:
 crate:
   class: "library-util"
   edition: "2021"
-  hot_paths: []
+  hot_paths:
+    - "api::watch"
+    - "plan::plan"
+    - "plan::render_backends"
   msrv: "1.88"
   name: "h3s-proxy"
   unsafe_policy: "forbid"
