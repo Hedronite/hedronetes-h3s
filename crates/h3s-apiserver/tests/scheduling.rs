@@ -45,28 +45,6 @@ async fn pod(s: &Server, name: &str, extra: Value) -> Value {
     assert_eq!(code, 201, "{p}");
     p
 }
-/// # Panics
-async fn wait_bound(s: &Server, name: &str) {
-    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
-    loop {
-        let (_, p) = s
-            .json(
-                s.admin(),
-                "GET",
-                &format!("/api/v1/namespaces/default/pods/{name}"),
-                json!({}),
-            )
-            .await;
-        if p.pointer("/spec/nodeName") == Some(&json!("worker")) {
-            break;
-        }
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "pod {name} was not bound within deadline"
-        );
-        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
-    }
-}
 async fn pods(s: &Server) -> Vec<Value> {
     s.json(
         s.admin(),
@@ -233,12 +211,10 @@ async fn schedule_latency(
     }
     Ok(latencies)
 }
-#[tokio::test]
+
 /// # Panics
-/// Panics when the fixture server or latency assertion fails.
-async fn event_driven_scheduler_binds_created_pods_under_100ms_p50() {
-    let dir = tempfile::tempdir().unwrap();
-    let s = Server::start(dir.path()).await;
+/// Panics when API fixture setup fails.
+async fn schedule_capacity(s: &Server) {
     let (code, mut n) = s
         .json(
             s.admin(),
@@ -255,17 +231,26 @@ async fn event_driven_scheduler_binds_created_pods_under_100ms_p50() {
         s.json(s.admin(), "PUT", "/api/v1/nodes/worker/status", n.clone())
             .await
             .0,
-        200
+        200,
+        "node status update must succeed"
     );
     let (code, lease) = s
         .json(
             s.admin(),
             "POST",
             "/apis/coordination.k8s.io/v1/namespaces/kube-node-lease/leases",
-            json!({"apiVersion":"coordination.k8s.io/v1","kind":"Lease","metadata":{"name":"worker","ownerReferences":[{"apiVersion":"v1","kind":"Node","name":"worker","uid":n.pointer("/metadata/uid").cloned().unwrap_or(Value::Null)}]},"spec":{"holderIdentity":"worker","leaseDurationSeconds":40,"renewTime":time::OffsetDateTime::now_utc().format(&time::format_description::well_known::Rfc3339).unwrap()}}),
+            json!({"apiVersion":"coordination.k8s.io/v1","kind":"Lease","metadata":{"name":"worker","ownerReferences":[{"apiVersion":"v1","kind":"Node","name":"worker","uid":n.pointer("/metadata/uid").cloned().unwrap_or(Value::Null)}]},"spec":{"holderIdentity":"worker","leaseDurationSeconds":40,"renewTime":time::OffsetDateTime::now_utc().format(&time::format_description::well_known::Rfc3339).unwrap_or_default()}}),
         )
         .await;
     assert_eq!(code, 201, "{lease}");
+}
+#[tokio::test]
+/// # Panics
+/// Panics when the fixture server or latency assertion fails.
+async fn event_driven_scheduler_binds_created_pods_under_100ms_p50() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = Server::start(dir.path()).await;
+    schedule_capacity(&s).await;
     let c = client(&s).await;
     let run = tokio::spawn(h3s_scheduler::run(c));
     let admin = admin_client(&s).await.unwrap();

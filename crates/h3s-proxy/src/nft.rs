@@ -258,7 +258,7 @@ mod tests {
     }
     fn script_for(fx: &Fixture) -> String {
         format!(
-            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{pu}'\ncase \"$*\" in\n'--json list tables') cat '{pv}' ;;\n'--json --stateless list table ip {TABLE}') cat '{pw}' ;;\n'--file -') cat > '{px}'; if grep -q MISSING '{px}' ; then printf '%s' '{{\"nftables\":[]}}' > '{pv}' ; else printf '%s' '{{\"nftables\":[{{\"table\":{{\"family\":\"ip\",\"name\":\"{TABLE}\"}}}}]}}' > '{pv}'; cat '{po}' > '{pw}' ; fi ;;\n'fail') echo boom >&2; exit 1 ;;\n'json-invalid') echo not-json ;;\n'sleep') sleep 2 ;;\n*) echo '{{}}' ;;\nesac\n",
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{pu}'\ncase \"$*\" in\n'--json list tables') cat '{pv}' ;;\n'--json --stateless list table ip {TABLE}') cat '{pw}' ;;\n'--file -') cat > '{px}'; if grep -q MISSING '{px}' ; then printf '%s' '{{\"nftables\":[]}}' > '{pv}' ; else printf '%s' '{{\"nftables\":[{{\"table\":{{\"family\":\"ip\",\"name\":\"{TABLE}\"}}}}]}}' > '{pv}'; cat '{po}' > '{pw}' ; fi ;;\n'fail') echo boom >&2; exit 1 ;;\n'json-invalid') echo not-json ;;\n'sleep') sleep 2 ;;\n*) cat >/dev/null; echo '{{}}' ;;\nesac\n",
             pu = fx.log.display(),
             pv = fx.tables.display(),
             pw = fx.state.display(),
