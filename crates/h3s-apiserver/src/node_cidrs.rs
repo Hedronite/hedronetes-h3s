@@ -180,8 +180,156 @@ pub(crate) async fn admit(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use h3s_storage::SqliteStore;
+    use h3s_storage::{
+        Error, Lease, LeaseId, ObjectList, SqliteStore, StoreKey, WatchSelect, WatchStream,
+    };
     use serde_json::json;
+    use std::future::Future;
+    use std::pin::Pin;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+
+    struct ConflictOnUpdate {
+        inner: SqliteStore,
+        updates: AtomicUsize,
+    }
+
+    impl ConflictOnUpdate {
+        fn new(inner: SqliteStore) -> Self {
+            Self {
+                inner,
+                updates: AtomicUsize::new(0),
+            }
+        }
+    }
+
+    impl Storage for ConflictOnUpdate {
+        fn get<'life0, 'life1, 'async_trait>(
+            &'life0 self,
+            key: &'life1 StoreKey,
+        ) -> Pin<
+            Box<
+                dyn Future<Output = h3s_storage::Result<Option<StoredObject>>>
+                    + Send
+                    + 'async_trait,
+            >,
+        >
+        where
+            'life0: 'async_trait,
+            'life1: 'async_trait,
+            Self: 'async_trait,
+        {
+            Box::pin(async move { self.inner.get(key).await })
+        }
+
+        fn list<'life0, 'async_trait>(
+            &'life0 self,
+            sel: ListSelect,
+        ) -> Pin<Box<dyn Future<Output = h3s_storage::Result<ObjectList>> + Send + 'async_trait>>
+        where
+            'life0: 'async_trait,
+            Self: 'async_trait,
+        {
+            Box::pin(async move { self.inner.list(sel).await })
+        }
+
+        fn create<'life0, 'async_trait>(
+            &'life0 self,
+            obj: StoredObject,
+        ) -> Pin<Box<dyn Future<Output = h3s_storage::Result<StoredObject>> + Send + 'async_trait>>
+        where
+            'life0: 'async_trait,
+            Self: 'async_trait,
+        {
+            Box::pin(async move { self.inner.create(obj).await })
+        }
+
+        fn update<'life0, 'async_trait>(
+            &'life0 self,
+            _obj: StoredObject,
+            rv: h3s_storage::ResourceVersion,
+        ) -> Pin<Box<dyn Future<Output = h3s_storage::Result<StoredObject>> + Send + 'async_trait>>
+        where
+            'life0: 'async_trait,
+            Self: 'async_trait,
+        {
+            Box::pin(async move {
+                self.updates.fetch_add(1, Ordering::SeqCst);
+                Err(Error::Conflict {
+                    expected: rv,
+                    actual: rv.saturating_add(1),
+                })
+            })
+        }
+
+        fn delete<'life0, 'life1, 'async_trait>(
+            &'life0 self,
+            key: &'life1 StoreKey,
+            rv: h3s_storage::ResourceVersion,
+        ) -> Pin<Box<dyn Future<Output = h3s_storage::Result<()>> + Send + 'async_trait>>
+        where
+            'life0: 'async_trait,
+            'life1: 'async_trait,
+            Self: 'async_trait,
+        {
+            Box::pin(async move { self.inner.delete(key, rv).await })
+        }
+
+        fn watch<'life0, 'async_trait>(
+            &'life0 self,
+            sel: WatchSelect,
+        ) -> Pin<Box<dyn Future<Output = h3s_storage::Result<WatchStream>> + Send + 'async_trait>>
+        where
+            'life0: 'async_trait,
+            Self: 'async_trait,
+        {
+            Box::pin(async move { self.inner.watch(sel).await })
+        }
+
+        fn compact<'life0, 'async_trait>(
+            &'life0 self,
+            rev: h3s_storage::ResourceVersion,
+        ) -> Pin<Box<dyn Future<Output = h3s_storage::Result<()>> + Send + 'async_trait>>
+        where
+            'life0: 'async_trait,
+            Self: 'async_trait,
+        {
+            Box::pin(async move { self.inner.compact(rev).await })
+        }
+
+        fn maintain<'life0, 'async_trait>(
+            &'life0 self,
+            window: h3s_storage::ResourceVersion,
+        ) -> Pin<Box<dyn Future<Output = h3s_storage::Result<u64>> + Send + 'async_trait>>
+        where
+            'life0: 'async_trait,
+            Self: 'async_trait,
+        {
+            Box::pin(async move { self.inner.maintain(window).await })
+        }
+
+        fn lease_grant<'life0, 'async_trait>(
+            &'life0 self,
+            ttl: Duration,
+        ) -> Pin<Box<dyn Future<Output = h3s_storage::Result<Lease>> + Send + 'async_trait>>
+        where
+            'life0: 'async_trait,
+            Self: 'async_trait,
+        {
+            Box::pin(async move { self.inner.lease_grant(ttl).await })
+        }
+
+        fn lease_keepalive<'life0, 'async_trait>(
+            &'life0 self,
+            id: LeaseId,
+        ) -> Pin<Box<dyn Future<Output = h3s_storage::Result<()>> + Send + 'async_trait>>
+        where
+            'life0: 'async_trait,
+            Self: 'async_trait,
+        {
+            Box::pin(async move { self.inner.lease_keepalive(id).await })
+        }
+    }
 
     /// # Panics
     /// Panics when a precondition or fixture check fails.
@@ -302,5 +450,40 @@ mod tests {
         assert!(saved.is_ok(), "ledger fixture must store");
         let conflict = update_ledger(&store, &missing, configured).await;
         assert!(matches!(conflict, Ok(false)), "{conflict:?}");
+    }
+
+    /// Retry every conflicted ledger update and return a deterministic conflict.
+    ///
+    /// # Panics
+    ///
+    /// Panics when the fixture store, allocation configuration, or request object is invalid.
+    #[tokio::test]
+    async fn admit_retries_conflicted_updates_and_returns_conflict() {
+        let store = Arc::new(ConflictOnUpdate::new(
+            SqliteStore::open(":memory:").await.unwrap(),
+        ));
+        let cloned: Arc<ConflictOnUpdate> = Arc::clone(&store);
+        let storage: Arc<dyn Storage> = cloned;
+        let configured = NodeCidrAllocations::new("10.42.0.0/16", 24).unwrap();
+        initialize(&storage, &configured).await.unwrap();
+        let value = json!({"metadata":{"name":"worker"},"spec":{"podCIDR":"10.42.0.0/24"}});
+        let failure = admit(&storage, &configured, &value, None)
+            .await
+            .unwrap_err();
+        assert_eq!(failure.code, 409);
+        assert_eq!(failure.reason, "Conflict");
+        assert_eq!(store.updates.load(Ordering::SeqCst), ALLOCATION_RETRIES);
+        let _listed = storage
+            .list(ListSelect::new("/registry/h3s-node-cidrs/"))
+            .await;
+        let _watched = storage
+            .watch(WatchSelect::new("/registry/h3s-node-cidrs/", None))
+            .await;
+        let missing = key("/registry/nodes/missing".into()).unwrap();
+        let _deleted = storage.delete(&missing, 0).await;
+        let _compacted = storage.compact(0).await;
+        let _maintained = storage.maintain(0).await;
+        let _lease = storage.lease_grant(Duration::from_secs(1)).await;
+        let _kept = storage.lease_keepalive(1).await;
     }
 }
