@@ -32,6 +32,7 @@ pub use workload::{
 
 pub const CRATE_NAME: &str = env!("CARGO_PKG_NAME");
 pub const NAMESPACE_CONTROLLER_ID: &str = "system:h3s:namespace-controller";
+pub(crate) type ResourceCount = usize;
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -196,7 +197,7 @@ async fn reconcile_namespace(
 }
 
 /// # Errors
-async fn remove_workload_objects(client: &Client, name: &str) -> Result<usize, Error> {
+async fn remove_workload_objects(client: &Client, name: &str) -> Result<ResourceCount, Error> {
     let deployments = gc_namespaced::<Deployment>(client, name).await?;
     let sets = gc_namespaced::<ReplicaSet>(client, name).await?;
     let pods = gc_namespaced::<Pod>(client, name).await?;
@@ -204,7 +205,7 @@ async fn remove_workload_objects(client: &Client, name: &str) -> Result<usize, E
     Ok(deployments + sets + pods + services)
 }
 /// # Errors
-async fn remove_config_objects(client: &Client, name: &str) -> Result<usize, Error> {
+async fn remove_config_objects(client: &Client, name: &str) -> Result<ResourceCount, Error> {
     let slices = gc_namespaced::<EndpointSlice>(client, name).await?;
     let maps = gc_namespaced::<ConfigMap>(client, name).await?;
     let secrets = gc_namespaced::<Secret>(client, name).await?;
@@ -212,7 +213,7 @@ async fn remove_config_objects(client: &Client, name: &str) -> Result<usize, Err
     Ok(slices + maps + secrets + accounts)
 }
 /// # Errors
-async fn remove_access_objects(client: &Client, name: &str) -> Result<usize, Error> {
+async fn remove_access_objects(client: &Client, name: &str) -> Result<ResourceCount, Error> {
     let roles = gc_namespaced::<Role>(client, name).await?;
     let bindings = gc_namespaced::<RoleBinding>(client, name).await?;
     let leases = gc_namespaced::<Lease>(client, name).await?;
@@ -251,7 +252,7 @@ async fn collect_terminating_namespace(name: &str, ctx: Arc<Context>) -> Result<
 }
 
 /// # Errors
-async fn gc_namespaced<K>(client: &Client, ns: &str) -> Result<usize, Error>
+async fn gc_namespaced<K>(client: &Client, ns: &str) -> Result<ResourceCount, Error>
 where
     K: Clone + std::fmt::Debug + DeserializeOwned + Resource<Scope = NamespaceResourceScope>,
     <K as Resource>::DynamicType: Default,

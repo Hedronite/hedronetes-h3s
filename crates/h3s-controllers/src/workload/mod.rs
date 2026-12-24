@@ -2,7 +2,7 @@
 mod deployment;
 mod endpoints;
 mod replicaset;
-use crate::Error;
+use crate::{Error, ResourceCount};
 use chrono::{DateTime, Utc};
 pub use deployment::{deployment_once, run_deployment_controller};
 pub use endpoints::{
@@ -27,6 +27,8 @@ pub const REPLICASET_CONTROLLER_ID: &str = "system:h3s:replicaset-controller";
 pub const WORKLOAD_GC_ID: &str = "system:h3s:workload-gc";
 const LIMIT: u32 = 4096;
 const BURST: usize = 8;
+type ValueList = Vec<Value>;
+type MaybeValue = Option<Value>;
 trait ValueAt {
     fn at(&self, key: &str) -> &Value;
 }
@@ -350,7 +352,7 @@ async fn collect_orphan(client: &Client, object: &Value, kind: &str) -> Result<b
 /// Only Pod -> ReplicaSet and ReplicaSet -> Deployment single-controller ownership.
 /// Re-read the actual owner; errors never authorize collection.
 /// # Errors
-pub async fn gc_once(client: Client) -> Result<usize, Error> {
+pub async fn gc_once(client: Client) -> Result<ResourceCount, Error> {
     let sets = list(&Api::<ReplicaSet>::all(client.clone())).await?;
     let pods = list(&Api::<Pod>::all(client.clone())).await?;
     let mut deleted = 0;

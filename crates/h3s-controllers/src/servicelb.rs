@@ -12,6 +12,7 @@ use serde_json::json;
 use std::time::Duration;
 
 pub const SERVICELB_CONTROLLER_ID: &str = "system:h3s:servicelb";
+type Address = String;
 
 /// True when the Service awaits an address: type LoadBalancer, no external
 /// load-balancer class delegated elsewhere, and no published ingress yet.
@@ -37,7 +38,7 @@ fn node_address(node: &Node) -> Option<String> {
         .iter()
         .find_map(|address| (address.type_ == "InternalIP").then(|| address.address.clone()))
 }
-fn selected_address(nodes: &[Node], node_name: Option<&str>) -> Option<String> {
+fn selected_address(nodes: &[Node], node_name: Option<&str>) -> Option<Address> {
     nodes
         .iter()
         .filter(|node| node_name.is_none_or(|name| node.name_any() == name))

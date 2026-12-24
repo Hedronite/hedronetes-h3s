@@ -69,7 +69,7 @@ fn failure_status(rs: &Value, error: &Error) -> Value {
     )])
 }
 /// # Errors
-async fn live_set(api: &Api<ReplicaSet>, name: &str) -> Result<Option<Value>, Error> {
+async fn live_set(api: &Api<ReplicaSet>, name: &str) -> Result<MaybeValue, Error> {
     let Some(rs) = api.get_opt(name).await? else {
         return Ok(None);
     };
@@ -119,7 +119,7 @@ fn updated_pod_owners(rs: &Value, p: &Value, orphan: bool, matching: bool) -> Va
     }
     updated
 }
-fn ownership_change(rs: &Value, p: &Value) -> Option<Value> {
+fn ownership_change(rs: &Value, p: &Value) -> MaybeValue {
     let matching = matches(
         &rs.at("spec").at("selector"),
         &p.at("metadata").at("labels"),
@@ -232,7 +232,7 @@ fn deletion_key(p: &Value) -> DeletionKey {
         p.at("metadata").at("uid").as_str().unwrap_or("").to_owned(),
     )
 }
-fn excess_pods(rs: &Value, pods: &[Value], desired: usize) -> Vec<Value> {
+fn excess_pods(rs: &Value, pods: &[Value], desired: usize) -> ValueList {
     let mut selected: Vec<_> = pods
         .iter()
         .filter(|p| owned(p, rs) && active(p))

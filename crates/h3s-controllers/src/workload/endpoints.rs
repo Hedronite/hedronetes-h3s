@@ -20,6 +20,8 @@ type SliceGroup = (Vec<Value>, Vec<Value>);
 type EndpointGroups = BTreeMap<String, SliceGroup>;
 type SliceSeed = (String, SliceGroup);
 type GcRef<'a> = (&'a str, &'a Value);
+type SliceNames<'a> = BTreeSet<&'a str>;
+type FamilyNames = Vec<&'static str>;
 
 /// # Errors
 async fn reconcile_all_services(client: &Client) -> Result<(), Error> {
@@ -99,11 +101,7 @@ async fn unchanged(api: &Api<Service>, old: &Value) -> Result<bool, Error> {
     }))
 }
 /// # Errors
-async fn live_service(
-    client: &Client,
-    namespace: &str,
-    name: &str,
-) -> Result<Option<Value>, Error> {
+async fn live_service(client: &Client, namespace: &str, name: &str) -> Result<MaybeValue, Error> {
     let services = Api::<Service>::namespaced(client.clone(), namespace);
     let Some(service) = services.get_opt(name).await? else {
         return Ok(None);
@@ -295,7 +293,7 @@ async fn load_snapshot(
         slices,
     }))
 }
-fn slice_names(desired: &[Value]) -> BTreeSet<&str> {
+fn slice_names(desired: &[Value]) -> SliceNames<'_> {
     desired
         .iter()
         .filter_map(|slice| slice.pointer("/metadata/name").and_then(Value::as_str))
@@ -369,7 +367,7 @@ async fn delete_orphan_slice(
     .await
 }
 /// # Errors
-pub async fn endpoint_gc_once(client: Client) -> Result<usize, Error> {
+pub async fn endpoint_gc_once(client: Client) -> Result<ResourceCount, Error> {
     let slices = list(&Api::<EndpointSlice>::all(client.clone())).await?;
     let mut removed = 0;
     for slice in slices {
@@ -403,7 +401,7 @@ fn inferred_family(spec: &Value) -> Result<&'static str, Error> {
     }
 }
 /// # Errors
-fn families(service: &Value) -> Result<Vec<&'static str>, Error> {
+fn families(service: &Value) -> Result<FamilyNames, Error> {
     let mut out = BTreeSet::new();
     for family in values(&service["spec"]["ipFamilies"]) {
         out.insert(family_token(family)?);
@@ -596,7 +594,7 @@ impl SliceContext<'_> {
     }
 }
 /// # Errors
-fn groups_to_slices(ctx: &SliceContext<'_>, groups: EndpointGroups) -> Result<Vec<Value>, Error> {
+fn groups_to_slices(ctx: &SliceContext<'_>, groups: EndpointGroups) -> Result<ValueList, Error> {
     let mut slices = Vec::new();
     for (key, (ports, endpoints)) in groups {
         slices.extend(ctx.group_slices(&key, &ports, endpoints)?);
@@ -610,7 +608,7 @@ fn empty_group(ctx: &SliceContext<'_>) -> Result<SliceSeed, Error> {
     Ok((key, (ports, vec![])))
 }
 /// # Errors
-fn plan_family(ctx: &SliceContext<'_>, pods: &[Value]) -> Result<Vec<Value>, Error> {
+fn plan_family(ctx: &SliceContext<'_>, pods: &[Value]) -> Result<ValueList, Error> {
     let mut groups = group_pods(ctx, pods)?;
     if groups.is_empty() {
         let (key, group) = empty_group(ctx)?;
@@ -633,7 +631,7 @@ fn collect_slices(
     namespace: &str,
     name: &str,
     uid: &str,
-) -> Result<Vec<Value>, Error> {
+) -> Result<ValueList, Error> {
     let mut desired = Vec::new();
     for family in families(service)? {
         let ctx = SliceContext {
@@ -648,7 +646,7 @@ fn collect_slices(
     Ok(desired)
 }
 /// # Errors
-fn plan(service: &Value, pods: &[Value]) -> Result<Vec<Value>, Error> {
+fn plan(service: &Value, pods: &[Value]) -> Result<ValueList, Error> {
     let (namespace, name, uid) = identity(service)?;
     if skip_plan(service) {
         return Ok(vec![]);

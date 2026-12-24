@@ -8,6 +8,8 @@ const REVISION: &str = "deployment.kubernetes.io/revision";
 type RolloutStep = (usize, i64);
 type SyncSpec = (i64, i64);
 type ProgressPhase = (&'static str, &'static str);
+type ReplicaCount = i64;
+type SetIndex = usize;
 
 /// # Errors
 pub async fn run_deployment_controller(client: Client) -> Result<(), Error> {
@@ -96,7 +98,7 @@ fn plan_waiting(d: &Value, sets: &[Value]) -> bool {
     d.at("spec").at("paused") == true || sets.iter().any(|r| !observed(r))
 }
 /// # Errors
-fn old_with_replicas(sets: &[Value], new: usize) -> Result<Option<usize>, Error> {
+fn old_with_replicas(sets: &[Value], new: usize) -> Result<Option<SetIndex>, Error> {
     for (index, set) in sets.iter().enumerate() {
         if index != new && replicas(set)? > 0 {
             return Ok(Some(index));
@@ -120,7 +122,7 @@ fn plan_recreate(desired: i64, sets: &[Value], new: usize) -> Result<Option<Roll
     Ok((replicas(&sets.get(new).unwrap_or(&Value::Null))? != desired).then_some((new, desired)))
 }
 /// # Errors
-fn total_replicas(sets: &[Value]) -> Result<i64, Error> {
+fn total_replicas(sets: &[Value]) -> Result<ReplicaCount, Error> {
     sets.iter().try_fold(0i64, |sum, set| {
         sum.checked_add(replicas(set)?)
             .ok_or(Error::Invalid("replica sum overflow"))
@@ -276,7 +278,7 @@ fn updated_set_owners(d: &Value, set: &Value, orphan: bool, matching: bool) -> V
     }
     updated
 }
-fn set_ownership_change(d: &Value, set: &Value) -> Option<Value> {
+fn set_ownership_change(d: &Value, set: &Value) -> MaybeValue {
     let matching = matches(
         &d.at("spec").at("selector"),
         &set.at("metadata").at("labels"),
@@ -307,7 +309,7 @@ async fn reconcile_set_ownership(
     }
     Ok(false)
 }
-fn sorted_owned_sets(all: Vec<Value>, d: &Value) -> Vec<Value> {
+fn sorted_owned_sets(all: Vec<Value>, d: &Value) -> ValueList {
     let mut sets: Vec<_> = all
         .into_iter()
         .filter(|set| owned(set, d) && active(set))
@@ -339,7 +341,7 @@ fn template_hash(d: &Value) -> Result<String, Error> {
     Ok(hash.chars().take(16).collect())
 }
 /// # Errors
-fn next_revision(sets: &[Value]) -> Result<i64, Error> {
+fn next_revision(sets: &[Value]) -> Result<ReplicaCount, Error> {
     sets.iter()
         .filter_map(|set| {
             set.at("metadata")
@@ -402,7 +404,7 @@ async fn create_new_set(
     Ok(())
 }
 /// # Errors
-fn min_ready_current(sets: &[Value], new: usize) -> i64 {
+fn min_ready_current(sets: &[Value], new: usize) -> ReplicaCount {
     sets.get(new)
         .and_then(|set| set.pointer("/spec/minReadySeconds"))
         .and_then(Value::as_i64)
@@ -731,7 +733,7 @@ fn progressing_condition(old: &Value, state: &str, reason: &str, progressed: boo
         },
     )
 }
-fn failure_condition(old: &Value, sets: &[Value], error: Option<&Error>) -> Option<Value> {
+fn failure_condition(old: &Value, sets: &[Value], error: Option<&Error>) -> MaybeValue {
     if let Some(error) = error {
         return Some(condition(
             old,
