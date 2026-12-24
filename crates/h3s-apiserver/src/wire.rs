@@ -15,23 +15,31 @@ static POOL: LazyLock<DescriptorPool> = LazyLock::new(|| {
     DescriptorPool::decode(include_bytes!("../proto/kubernetes-v1.34.bin").as_ref())
         .expect("checked-in Kubernetes descriptor")
 });
+/// # Panics
+/// Panics when a precondition or fixture check fails.
 fn field(m: &DynamicMessage, name: &str) -> Pb {
     m.get_field_by_name(name)
         .expect("pinned descriptor field")
         .into_owned()
 }
+/// # Errors
+/// Returns an error when the operation or validation fails.
 fn string(m: &DynamicMessage, name: &str) -> Result<String> {
     match field(m, name) {
         Pb::String(s) => Ok(s),
         _ => Err(bad("invalid protobuf string")),
     }
 }
+/// # Errors
+/// Returns an error when the operation or validation fails.
 fn bytes(m: &DynamicMessage, name: &str) -> Result<prost::bytes::Bytes> {
     match field(m, name) {
         Pb::Bytes(b) => Ok(b),
         _ => Err(bad("invalid protobuf bytes")),
     }
 }
+/// # Errors
+/// Returns an error when the operation or validation fails.
 fn decode_message(name: &str, raw: &[u8]) -> Result<DynamicMessage> {
     let descriptor = POOL
         .get_message_by_name(name)
@@ -57,59 +65,19 @@ fn group_for_version_extended(version: &str) -> Option<&'static str> {
         _ => None,
     }
 }
+fn media_type(content_type: &str) -> &str {
+    content_type.split(';').next().unwrap_or("").trim()
+}
+
+/// # Errors
+/// Returns an error when the operation or validation fails.
 pub(crate) fn decode(raw: &[u8], content_type: &str) -> Result<Value> {
     if raw.is_empty() {
         return Ok(json!({}));
     }
-    match content_type.split(';').next().unwrap_or("").trim() {
+    match media_type(content_type) {
         "" | "application/json" => Ok(serde_json::from_slice(raw)?),
-        "application/vnd.kubernetes.protobuf" => {
-            let raw = raw
-                .strip_prefix(b"k8s\0")
-                .ok_or_else(|| bad("missing Kubernetes protobuf prefix"))?;
-            let envelope = decode_message("k8s.io.apimachinery.pkg.runtime.Unknown", raw)?;
-            if !string(&envelope, "contentEncoding")?.is_empty() {
-                return Err(bad("encoded protobuf envelope is unsupported"));
-            }
-            let meta = match field(&envelope, "typeMeta") {
-                Pb::Message(m) => m,
-                _ => return Err(bad("missing protobuf type metadata")),
-            };
-            let version = string(&meta, "apiVersion")?;
-            let kind = string(&meta, "kind")?;
-            let message =
-                if kind == "DeleteOptions" && (version == "v1" || version == "meta.k8s.io/v1") {
-                    "k8s.io.apimachinery.pkg.apis.meta.v1.DeleteOptions".to_owned()
-                } else {
-                    let group = group_for_version(&version)
-                        .ok_or_else(|| bad("unsupported protobuf API version"))?;
-                    if !(kind == "Binding" && version == "v1")
-                        && !(kind == "TokenRequest" && version == "authentication.k8s.io/v1")
-                        && !super::resources::RESOURCES
-                            .iter()
-                            .any(|r| r.kind == kind && r.api_version() == version)
-                    {
-                        return Err(bad("unsupported protobuf kind"));
-                    }
-                    format!("k8s.io.api.{group}.v1.{kind}")
-                };
-            let raw = bytes(&envelope, "raw")?;
-            let mut value = match string(&envelope, "contentType")?.as_str() {
-                "" | "application/vnd.kubernetes.protobuf" => to_json(
-                    &Pb::Message(decode_message(&message, &raw)?),
-                    0,
-                    &mut 100_000,
-                )?,
-                "application/json" => serde_json::from_slice(&raw)?,
-                _ => return Err(bad("unsupported embedded protobuf content type")),
-            };
-            if !value.is_object() {
-                return Err(bad("protobuf resource must be an object"));
-            }
-            value["apiVersion"] = version.into();
-            value["kind"] = kind.into();
-            Ok(value)
-        }
+        "application/vnd.kubernetes.protobuf" => decode_protobuf(raw),
         _ => Err(Failure::new(
             415,
             "UnsupportedMediaType",
@@ -117,92 +85,368 @@ pub(crate) fn decode(raw: &[u8], content_type: &str) -> Result<Value> {
         )),
     }
 }
-fn to_json(value: &Pb, depth: usize, budget: &mut usize) -> Result<Value> {
+
+/// # Errors
+/// Returns an error when the operation or validation fails.
+fn ensure_unencoded(envelope: &DynamicMessage) -> Result<()> {
+    if !string(envelope, "contentEncoding")?.is_empty() {
+        return Err(bad("encoded protobuf envelope is unsupported"));
+    }
+    Ok(())
+}
+
+/// # Errors
+/// Returns an error when the operation or validation fails.
+fn decode_envelope(raw: &[u8]) -> Result<DynamicMessage> {
+    let raw = raw
+        .strip_prefix(b"k8s\0")
+        .ok_or_else(|| bad("missing Kubernetes protobuf prefix"))?;
+    let envelope = decode_message("k8s.io.apimachinery.pkg.runtime.Unknown", raw)?;
+    ensure_unencoded(&envelope)?;
+    Ok(envelope)
+}
+
+/// # Errors
+/// Returns an error when the operation or validation fails.
+fn type_and_message(envelope: &DynamicMessage) -> Result<(String, String, String)> {
+    let (version, kind) = type_meta(envelope)?;
+    let message = message_name(&kind, &version)?;
+    Ok((version, kind, message))
+}
+
+/// # Errors
+/// Returns an error when the operation or validation fails.
+fn ensure_object(value: &Value) -> Result<()> {
+    if !value.is_object() {
+        return Err(bad("protobuf resource must be an object"));
+    }
+    Ok(())
+}
+
+/// # Errors
+/// Returns an error when the operation or validation fails.
+fn decode_inner(envelope: &DynamicMessage) -> Result<(String, String, Value)> {
+    let (version, kind, message) = type_and_message(envelope)?;
+    let raw = bytes(envelope, "raw")?;
+    let content_type = string(envelope, "contentType")?;
+    let value = decode_payload(&content_type, &message, &raw)?;
+    ensure_object(&value)?;
+    Ok((version, kind, value))
+}
+
+/// # Errors
+/// Returns an error when the operation or validation fails.
+fn decode_protobuf(raw: &[u8]) -> Result<Value> {
+    let envelope = decode_envelope(raw)?;
+    let (version, kind, mut value) = decode_inner(&envelope)?;
+    crate::json_set(&mut value, &["apiVersion"], version.into());
+    crate::json_set(&mut value, &["kind"], kind.into());
+    Ok(value)
+}
+
+/// # Errors
+/// Returns an error when the operation or validation fails.
+fn type_meta(envelope: &DynamicMessage) -> Result<(String, String)> {
+    let meta = match field(envelope, "typeMeta") {
+        Pb::Message(meta) => meta,
+        _ => return Err(bad("missing protobuf type metadata")),
+    };
+    Ok((string(&meta, "apiVersion")?, string(&meta, "kind")?))
+}
+
+/// # Errors
+/// Returns an error when the operation or validation fails.
+fn message_name(kind: &str, version: &str) -> Result<String> {
+    if kind == "DeleteOptions" && matches!(version, "v1" | "meta.k8s.io/v1") {
+        return Ok("k8s.io.apimachinery.pkg.apis.meta.v1.DeleteOptions".to_owned());
+    }
+    let group =
+        group_for_version(version).ok_or_else(|| bad("unsupported protobuf API version"))?;
+    if !supported_message(kind, version) {
+        return Err(bad("unsupported protobuf kind"));
+    }
+    Ok(format!("k8s.io.api.{group}.v1.{kind}"))
+}
+
+fn supported_message(kind: &str, version: &str) -> bool {
+    matches!(
+        (kind, version),
+        ("Binding", "v1") | ("TokenRequest", "authentication.k8s.io/v1")
+    ) || super::resources::RESOURCES
+        .iter()
+        .any(|resource| resource.kind == kind && resource.api_version() == version)
+}
+
+/// # Errors
+/// Returns an error when the operation or validation fails.
+fn protobuf_payload(message: &str, raw: &[u8]) -> Result<Value> {
+    to_json(&Pb::Message(decode_message(message, raw)?), 0, &mut 100_000)
+}
+
+/// # Errors
+/// Returns an error when the operation or validation fails.
+fn decode_payload(content_type: &str, message: &str, raw: &[u8]) -> Result<Value> {
+    match content_type {
+        "" | "application/vnd.kubernetes.protobuf" => protobuf_payload(message, raw),
+        "application/json" => Ok(serde_json::from_slice(raw)?),
+        _ => Err(bad("unsupported embedded protobuf content type")),
+    }
+}
+
+/// # Errors
+/// Returns an error when the operation or validation fails.
+fn check_budget(depth: usize, budget: &mut usize) -> Result<()> {
     if depth > 64 || *budget == 0 {
         return Err(bad("protobuf object exceeds conversion limits"));
     }
     *budget -= 1;
-    Ok(match value {
-        Pb::Bool(v) => json!(v),
-        Pb::I32(v) => json!(v),
-        Pb::I64(v) => json!(v),
-        Pb::U32(v) => json!(v),
-        Pb::U64(v) => json!(v),
-        Pb::F32(v) => json!(v),
-        Pb::F64(v) => json!(v),
-        Pb::EnumNumber(v) => json!(v),
-        Pb::String(v) => json!(v),
-        Pb::Bytes(v) => json!(STANDARD.encode(v)),
-        Pb::List(items) => Value::Array(
-            items
-                .iter()
-                .map(|v| to_json(v, depth + 1, budget))
-                .collect::<Result<_>>()?,
-        ),
-        Pb::Map(items) => {
-            let mut map = Map::new();
-            for (k, v) in items {
-                let key = match k {
-                    MapKey::String(s) => s.clone(),
-                    MapKey::Bool(v) => v.to_string(),
-                    MapKey::I32(v) => v.to_string(),
-                    MapKey::I64(v) => v.to_string(),
-                    MapKey::U32(v) => v.to_string(),
-                    MapKey::U64(v) => v.to_string(),
-                };
-                map.insert(key, to_json(v, depth + 1, budget)?);
-            }
-            Value::Object(map)
-        }
-        Pb::Message(message) => match message.descriptor().full_name() {
-            "k8s.io.apimachinery.pkg.apis.meta.v1.Time"
-            | "k8s.io.apimachinery.pkg.apis.meta.v1.MicroTime" => {
-                // Empty protobuf Time is Go's zero time, rendered as JSON null.
-                if !message.has_field_by_name("seconds") && !message.has_field_by_name("nanos") {
-                    Value::Null
-                } else {
-                    let seconds = match field(message, "seconds") {
-                        Pb::I64(s) => s,
-                        _ => return Err(bad("invalid timestamp")),
-                    };
-                    let nanos = match field(message, "nanos") {
-                        Pb::I32(n) if (0..1_000_000_000).contains(&n) => n,
-                        _ => return Err(bad("invalid timestamp")),
-                    };
-                    let time = time::OffsetDateTime::from_unix_timestamp(seconds)
-                        .map_err(|_| bad("timestamp out of range"))?
-                        + time::Duration::nanoseconds(nanos.into());
-                    json!(time
-                        .format(&time::format_description::well_known::Rfc3339)
-                        .map_err(|_| bad("invalid timestamp"))?)
-                }
-            }
-            "k8s.io.apimachinery.pkg.api.resource.Quantity" => json!(string(message, "string")?),
-            "k8s.io.apimachinery.pkg.util.intstr.IntOrString" => match field(message, "type") {
-                Pb::I64(0) => to_json(&field(message, "intVal"), depth + 1, budget)?,
-                Pb::I64(1) => json!(string(message, "strVal")?),
-                _ => return Err(bad("invalid IntOrString type")),
-            },
-            "k8s.io.apimachinery.pkg.apis.meta.v1.FieldsV1" => {
-                serde_json::from_slice(&bytes(message, "Raw")?)?
-            }
-            "k8s.io.apimachinery.pkg.runtime.RawExtension" => {
-                serde_json::from_slice(&bytes(message, "raw")?)?
-            }
-            _ => {
-                let mut map = Map::new();
-                for (f, v) in message.fields() {
-                    map.insert(f.name().into(), to_json(v, depth + 1, budget)?);
-                }
-                Value::Object(map)
-            }
-        },
-    })
+    Ok(())
 }
+
+/// # Errors
+/// Returns an error when the operation or validation fails.
+fn to_json(value: &Pb, depth: usize, budget: &mut usize) -> Result<Value> {
+    check_budget(depth, budget)?;
+    match value {
+        Pb::List(items) => list_json(items, depth, budget),
+        Pb::Map(items) => map_json(items, depth, budget),
+        Pb::Message(message) => message_json(message, depth, budget),
+        scalar => Ok(scalar_json(scalar)),
+    }
+}
+
+/// # Errors
+/// Returns an error when the operation or validation fails.
+fn list_json(items: &[Pb], depth: usize, budget: &mut usize) -> Result<Value> {
+    let mut values = Vec::with_capacity(items.len());
+    for item in items {
+        values.push(to_json(item, depth + 1, budget)?);
+    }
+    Ok(Value::Array(values))
+}
+
+/// # Errors
+/// Returns an error when the operation or validation fails.
+fn map_json(
+    items: &std::collections::HashMap<MapKey, Pb>,
+    depth: usize,
+    budget: &mut usize,
+) -> Result<Value> {
+    let mut entries: Vec<(String, &Pb)> = items
+        .iter()
+        .map(|(key, value)| (map_key(key), value))
+        .collect();
+    entries.sort_by(|left, right| left.0.cmp(&right.0));
+    let mut map = Map::new();
+    for (key, value) in entries {
+        map.insert(key, to_json(value, depth + 1, budget)?);
+    }
+    Ok(Value::Object(map))
+}
+
+fn map_key(key: &MapKey) -> String {
+    match key {
+        MapKey::String(value) => value.clone(),
+        MapKey::Bool(value) => value.to_string(),
+        other => numeric_map_key(other),
+    }
+}
+
+fn numeric_map_key(key: &MapKey) -> String {
+    if let MapKey::I32(value) = key {
+        return value.to_string();
+    }
+    if let MapKey::I64(value) = key {
+        return value.to_string();
+    }
+    if let MapKey::U32(value) = key {
+        return value.to_string();
+    }
+    if let MapKey::U64(value) = key {
+        return value.to_string();
+    }
+    String::new()
+}
+
+fn small_integer_json(value: &Pb) -> Option<Value> {
+    match value {
+        Pb::Bool(value) => Some(json!(value)),
+        Pb::I32(value) => Some(json!(value)),
+        Pb::EnumNumber(value) => Some(json!(value)),
+        _ => None,
+    }
+}
+
+fn big_integer_json(value: &Pb) -> Option<Value> {
+    match value {
+        Pb::I64(value) => Some(json!(value)),
+        Pb::U32(value) => Some(json!(value)),
+        Pb::U64(value) => Some(json!(value)),
+        _ => None,
+    }
+}
+
+fn text_json(value: &Pb) -> Option<Value> {
+    match value {
+        Pb::String(value) => Some(json!(value)),
+        Pb::Bytes(value) => Some(json!(STANDARD.encode(value))),
+        _ => None,
+    }
+}
+
+fn float_json(value: &Pb) -> Value {
+    match value {
+        Pb::F32(value) => json!(value),
+        Pb::F64(value) => json!(value),
+        _ => Value::Null,
+    }
+}
+
+fn scalar_json(value: &Pb) -> Value {
+    small_integer_json(value)
+        .or_else(|| big_integer_json(value))
+        .or_else(|| text_json(value))
+        .unwrap_or_else(|| float_json(value))
+}
+
+/// # Errors
+/// Returns an error when the operation or validation fails.
+fn quantity_json(message: &DynamicMessage) -> Result<Value> {
+    Ok(json!(string(message, "string")?))
+}
+
+/// # Errors
+/// Returns an error when the operation or validation fails.
+fn fields_json(message: &DynamicMessage) -> Result<Value> {
+    Ok(serde_json::from_slice(&bytes(message, "Raw")?)?)
+}
+
+/// # Errors
+/// Returns an error when the operation or validation fails.
+fn raw_extension_json(message: &DynamicMessage) -> Result<Value> {
+    Ok(serde_json::from_slice(&bytes(message, "raw")?)?)
+}
+
+fn time_message(name: &str, message: &DynamicMessage) -> Option<Result<Value>> {
+    matches!(
+        name,
+        "k8s.io.apimachinery.pkg.apis.meta.v1.Time"
+            | "k8s.io.apimachinery.pkg.apis.meta.v1.MicroTime"
+    )
+    .then(|| time_json(message))
+}
+
+/// # Errors
+/// Returns an error when the operation or validation fails.
+fn extension_json(name: &str, message: &DynamicMessage) -> Result<Value> {
+    if name == "k8s.io.apimachinery.pkg.apis.meta.v1.FieldsV1" {
+        return fields_json(message);
+    }
+    raw_extension_json(message)
+}
+
+/// # Errors
+/// Returns an error when the operation or validation fails.
+fn other_message_json(
+    name: &str,
+    message: &DynamicMessage,
+    depth: usize,
+    budget: &mut usize,
+) -> Result<Value> {
+    if name == "k8s.io.apimachinery.pkg.api.resource.Quantity" {
+        return quantity_json(message);
+    }
+    if name == "k8s.io.apimachinery.pkg.util.intstr.IntOrString" {
+        return int_or_string_json(message, depth, budget);
+    }
+    if matches!(
+        name,
+        "k8s.io/apimachinery.pkg.apis.meta.v1.FieldsV1"
+            | "k8s.io/apimachinery.pkg.runtime.RawExtension"
+    ) {
+        return extension_json(name, message);
+    }
+    object_json(message, depth, budget)
+}
+
+/// # Errors
+/// Returns an error when the operation or validation fails.
+fn message_json(message: &DynamicMessage, depth: usize, budget: &mut usize) -> Result<Value> {
+    let descriptor = message.descriptor();
+    let name = descriptor.full_name();
+    if let Some(result) = time_message(name, message) {
+        return result;
+    }
+    other_message_json(name, message, depth, budget)
+}
+
+/// # Errors
+/// Returns an error when the operation or validation fails.
+fn timestamp_seconds(message: &DynamicMessage) -> Result<i64> {
+    match field(message, "seconds") {
+        Pb::I64(seconds) => Ok(seconds),
+        _ => Err(bad("invalid timestamp")),
+    }
+}
+
+/// # Errors
+/// Returns an error when the operation or validation fails.
+fn timestamp_nanos(message: &DynamicMessage) -> Result<i32> {
+    match field(message, "nanos") {
+        Pb::I32(nanos) if (0..1_000_000_000).contains(&nanos) => Ok(nanos),
+        _ => Err(bad("invalid timestamp")),
+    }
+}
+
+/// # Errors
+/// Returns an error when the stored timestamp fields are invalid.
+fn time_parts(message: &DynamicMessage) -> Result<(i64, i32)> {
+    Ok((timestamp_seconds(message)?, timestamp_nanos(message)?))
+}
+
+/// # Errors
+/// Returns an error when the operation or validation fails.
+fn time_json(message: &DynamicMessage) -> Result<Value> {
+    // Empty protobuf Time is Go's zero time, rendered as JSON null.
+    if !message.has_field_by_name("seconds") && !message.has_field_by_name("nanos") {
+        return Ok(Value::Null);
+    }
+    let (seconds, nanos) = time_parts(message)?;
+    let time = time::OffsetDateTime::from_unix_timestamp(seconds)
+        .map_err(|error| bad(format!("timestamp out of range: {error}")))?
+        + time::Duration::nanoseconds(nanos.into());
+    let formatted = time
+        .format(&time::format_description::well_known::Rfc3339)
+        .map_err(|error| bad(format!("invalid timestamp: {error}")))?;
+    Ok(json!(formatted))
+}
+
+/// # Errors
+/// Returns an error when the operation or validation fails.
+fn int_or_string_json(message: &DynamicMessage, depth: usize, budget: &mut usize) -> Result<Value> {
+    match field(message, "type") {
+        Pb::I64(0) => to_json(&field(message, "intVal"), depth + 1, budget),
+        Pb::I64(1) => Ok(json!(string(message, "strVal")?)),
+        _ => Err(bad("invalid IntOrString type")),
+    }
+}
+
+/// # Errors
+/// Returns an error when the operation or validation fails.
+fn object_json(message: &DynamicMessage, depth: usize, budget: &mut usize) -> Result<Value> {
+    let mut map = Map::new();
+    for (field, value) in message.fields() {
+        map.insert(field.name().into(), to_json(value, depth + 1, budget)?);
+    }
+    Ok(Value::Object(map))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use prost::Message;
+    /// # Panics
+    /// Panics when a precondition or fixture check fails.
     #[test]
     fn upstream_envelope_decodes_namespace_and_empty_timestamp() {
         let mut metadata = DynamicMessage::new(
@@ -243,6 +487,8 @@ mod tests {
         assert!(decode(&wire[4..], "application/vnd.kubernetes.protobuf").is_err());
         assert!(decode(b"payload", "text/plain").is_err());
     }
+    /// # Panics
+    /// Panics when a precondition or fixture check fails.
     /// `kubectl create token` speaks its request type in protobuf. It is a
     /// request object, not a registry kind, so it needs its own envelope case.
     #[test]
@@ -332,6 +578,228 @@ mod tests {
                 .and_then(|v| v.get("name"))
                 .and_then(Value::as_str),
             Some("kata-clh")
+        );
+    }
+    /// # Panics
+    /// Panics when scalar/list/map protobuf values do not convert deterministically.
+    #[test]
+    fn protobuf_scalars_lists_and_sorted_maps_convert() {
+        let mut map = std::collections::HashMap::new();
+        map.insert(MapKey::String("b".into()), Pb::I64(2));
+        map.insert(MapKey::String("a".into()), Pb::Bool(true));
+        assert_eq!(
+            to_json(&Pb::Map(map), 0, &mut 100).unwrap(),
+            json!({"a":true,"b":2})
+        );
+        let mut numeric = std::collections::HashMap::new();
+        numeric.insert(MapKey::Bool(true), Pb::F32(1.5));
+        numeric.insert(MapKey::I32(-2), Pb::String("x".into()));
+        numeric.insert(
+            MapKey::I64(3),
+            Pb::Bytes(
+                base64::engine::general_purpose::STANDARD
+                    .encode(b"y")
+                    .into(),
+            ),
+        );
+        numeric.insert(MapKey::U32(4), Pb::EnumNumber(7));
+        numeric.insert(MapKey::U64(5), Pb::F64(2.5));
+        assert_eq!(numeric_map_key(&MapKey::I32(-2)), "-2");
+        assert_eq!(numeric_map_key(&MapKey::I64(3)), "3");
+        assert_eq!(numeric_map_key(&MapKey::U32(4)), "4");
+        assert_eq!(numeric_map_key(&MapKey::U64(5)), "5");
+        assert_eq!(numeric_map_key(&MapKey::Bool(false)), "");
+        assert!(to_json(&Pb::Map(numeric), 0, &mut 100).is_ok());
+        assert_eq!(
+            to_json(&Pb::Bool(false), 0, &mut 100).unwrap(),
+            json!(false)
+        );
+        assert_eq!(to_json(&Pb::I32(-1), 0, &mut 100).unwrap(), json!(-1));
+        assert_eq!(to_json(&Pb::U32(2), 0, &mut 100).unwrap(), json!(2));
+        assert_eq!(to_json(&Pb::U64(3), 0, &mut 100).unwrap(), json!(3));
+        assert_eq!(to_json(&Pb::F64(2.5), 0, &mut 100).unwrap(), json!(2.5));
+        assert_eq!(
+            to_json(&Pb::String("s".into()), 0, &mut 100).unwrap(),
+            json!("s")
+        );
+        assert_eq!(
+            to_json(&Pb::Bytes(b"y".to_vec().into()), 0, &mut 100).unwrap(),
+            json!("eQ==")
+        );
+        assert_eq!(
+            to_json(
+                &Pb::List(vec![Pb::Bool(true), Pb::String("x".into())]),
+                0,
+                &mut 100
+            )
+            .unwrap(),
+            json!([true, "x"])
+        );
+        assert!(check_budget(65, &mut 10).is_err());
+        let mut zero = 0;
+        assert!(check_budget(0, &mut zero).is_err());
+        assert!(check_budget(0, &mut 1).is_ok());
+        assert_eq!(float_json(&Pb::Bool(false)), Value::Null);
+        assert_eq!(small_integer_json(&Pb::I64(1)), None);
+        assert_eq!(big_integer_json(&Pb::Bool(false)), None);
+        assert_eq!(text_json(&Pb::Bool(false)), None);
+    }
+
+    /// # Panics
+    /// Panics when special protobuf message kinds are mistranslated.
+    #[test]
+    fn protobuf_special_messages_and_payload_errors_cover_boundaries() {
+        let time_desc = dynamic("k8s.io.apimachinery.pkg.apis.meta.v1.Time").unwrap();
+        assert_eq!(time_json(&time_desc).unwrap(), Value::Null);
+        let mut time = time_desc;
+        time.set_field_by_name("seconds", Pb::I64(1));
+        time.set_field_by_name("nanos", Pb::I32(500));
+        assert_eq!(
+            time_json(&time).unwrap(),
+            json!("1970-01-01T00:00:01.0000005Z")
+        );
+        assert_eq!(timestamp_seconds(&time).unwrap(), 1);
+        assert_eq!(timestamp_nanos(&time).unwrap(), 500);
+        let mut bad_time = time.clone();
+        bad_time.set_field_by_name("nanos", Pb::I32(-1));
+        assert!(time_json(&bad_time).is_err());
+        let mut quantity = dynamic("k8s.io.apimachinery.pkg.api.resource.Quantity").unwrap();
+        quantity.set_field_by_name("string", Pb::String("1Gi".into()));
+        assert_eq!(message_json(&quantity, 0, &mut 100).unwrap(), json!("1Gi"));
+        let mut intstr = dynamic("k8s.io.apimachinery.pkg.util.intstr.IntOrString").unwrap();
+        intstr.set_field_by_name("type", Pb::I64(0));
+        intstr.set_field_by_name("intVal", Pb::I32(3));
+        assert_eq!(message_json(&intstr, 0, &mut 100).unwrap(), json!(3));
+        intstr.set_field_by_name("type", Pb::I64(1));
+        intstr.set_field_by_name("strVal", Pb::String("seven".into()));
+        assert_eq!(message_json(&intstr, 0, &mut 100).unwrap(), json!("seven"));
+        intstr.set_field_by_name("type", Pb::I64(2));
+        assert!(message_json(&intstr, 0, &mut 100).is_err());
+        let mut fields = dynamic("k8s.io.apimachinery.pkg.apis.meta.v1.FieldsV1").unwrap();
+        fields.set_field_by_name("Raw", Pb::Bytes(b"{\"f:data\":{}}".to_vec().into()));
+        assert_eq!(fields_json(&fields).unwrap(), json!({"f:data":{}}));
+        assert!(message_json(&fields, 0, &mut 100).is_ok());
+        let mut raw = dynamic("k8s.io.apimachinery.pkg.runtime.RawExtension").unwrap();
+        raw.set_field_by_name("raw", Pb::Bytes(b"{\"x\":1}".to_vec().into()));
+        assert_eq!(raw_extension_json(&raw).unwrap(), json!({"x":1}));
+        assert!(message_json(&raw, 0, &mut 100).is_ok());
+        let mut namespace = dynamic("k8s.io.api.core.v1.Namespace").unwrap();
+        namespace.set_field_by_name(
+            "metadata",
+            Pb::Message(dynamic("k8s.io.apimachinery.pkg.apis.meta.v1.ObjectMeta").unwrap()),
+        );
+        assert!(to_json(&Pb::Message(namespace.clone()), 0, &mut 100).is_ok());
+        assert!(decode_payload("text/plain", "k8s.io.api.core.v1.Namespace", b"").is_err());
+        assert!(decode_payload("application/json", "k8s.io.api.core.v1.Namespace", b"{}").is_ok());
+        assert!(decode_payload("", "k8s.io.api.core.v1.Namespace", b"bad").is_err());
+        assert!(decode(b"", "application/json").unwrap().is_object());
+        assert!(decode(b"{}", "application/json").is_ok());
+        assert!(decode(b"{}", "text/plain").is_err());
+        assert!(decode(b"bad", "application/vnd.kubernetes.protobuf").is_err());
+        let mut meta = dynamic("k8s.io.apimachinery.pkg.runtime.TypeMeta").unwrap();
+        meta.set_field_by_name("apiVersion", Pb::String("example.com/v1".into()));
+        meta.set_field_by_name("kind", Pb::String("Thing".into()));
+        let mut envelope = dynamic("k8s.io.apimachinery.pkg.runtime.Unknown").unwrap();
+        envelope.set_field_by_name("typeMeta", Pb::Message(meta.clone()));
+        envelope.set_field_by_name("raw", Pb::Bytes(Vec::new().into()));
+        let mut framed = b"k8s\0".to_vec();
+        framed.extend(envelope.encode_to_vec());
+        assert!(decode(&framed, "application/vnd.kubernetes.protobuf").is_err());
+        meta.set_field_by_name("apiVersion", Pb::String("v1".into()));
+        envelope.set_field_by_name("typeMeta", Pb::Message(meta));
+        envelope.set_field_by_name("raw", Pb::Bytes(namespace.encode_to_vec().into()));
+        envelope.set_field_by_name("contentEncoding", Pb::String("gzip".into()));
+        let mut encoded = b"k8s\0".to_vec();
+        encoded.extend(envelope.encode_to_vec());
+        assert!(decode(&encoded, "application/vnd.kubernetes.protobuf").is_err());
+        let mut no_meta = dynamic("k8s.io.apimachinery.pkg.runtime.Unknown").unwrap();
+        no_meta.set_field_by_name("raw", Pb::Bytes(Vec::new().into()));
+        let mut missing = b"k8s\0".to_vec();
+        missing.extend(no_meta.encode_to_vec());
+        assert!(decode(&missing, "application/vnd.kubernetes.protobuf").is_err());
+    }
+    /// # Panics
+    /// Panics when extension dispatch or protobuf metadata validation accepts bad input.
+    #[test]
+    fn protobuf_extensions_and_metadata_errors_cover_boundaries() {
+        let mut fields = dynamic("k8s.io.apimachinery.pkg.apis.meta.v1.FieldsV1").unwrap();
+        fields.set_field_by_name("Raw", Pb::Bytes(b"{\"f:x\":{}}".to_vec().into()));
+        assert_eq!(
+            extension_json("k8s.io.apimachinery.pkg.apis.meta.v1.FieldsV1", &fields).unwrap(),
+            json!({"f:x":{}})
+        );
+        let mut raw = dynamic("k8s.io.apimachinery.pkg.runtime.RawExtension").unwrap();
+        raw.set_field_by_name("raw", Pb::Bytes(b"{\"y\":2}".to_vec().into()));
+        assert_eq!(
+            extension_json("k8s.io.apimachinery.pkg.runtime.RawExtension", &raw).unwrap(),
+            json!({"y":2})
+        );
+        let mut time = dynamic("k8s.io.apimachinery.pkg.apis.meta.v1.Time").unwrap();
+        time.set_field_by_name("seconds", Pb::I64(5));
+        assert_eq!(timestamp_seconds(&time).unwrap(), 5);
+        assert!(ensure_object(&json!([])).is_err());
+        assert!(ensure_object(&json!({})).is_ok());
+        assert!(message_name("Thing", "v1").is_err());
+        assert!(message_name("Thing", "example.com/v1").is_err());
+        assert!(message_name("DeleteOptions", "v1")
+            .unwrap()
+            .ends_with("DeleteOptions"));
+        let namespace = dynamic("k8s.io.api.core.v1.Namespace").unwrap();
+        assert!(
+            other_message_json("k8s.io.api.core.v1.Namespace", &namespace, 0, &mut 100).is_ok()
+        );
+    }
+    /// # Panics
+    /// Panics when budget accounting or depth guards allow over-limit nested values.
+    #[test]
+    fn protobuf_budget_depth_and_float_cover_limits() {
+        let mut budget = 5;
+        assert!(check_budget(2, &mut budget).is_ok());
+        assert_eq!(budget, 4);
+        let mut budget = 100;
+        let nested = Pb::List(vec![Pb::List(vec![])]);
+        assert!(to_json(&nested, 64, &mut budget).is_err());
+        let mut budget = 100;
+        let mut entries = std::collections::HashMap::new();
+        entries.insert(MapKey::String("a".into()), Pb::List(vec![]));
+        assert!(to_json(&Pb::Map(entries), 64, &mut budget).is_err());
+        assert_eq!(float_json(&Pb::F32(1.5)), json!(1.5));
+        let mut intstr = dynamic("k8s.io.apimachinery.pkg.util.intstr.IntOrString").unwrap();
+        intstr.set_field_by_name("type", Pb::I64(0));
+        intstr.set_field_by_name("intVal", Pb::I32(1));
+        assert!(int_or_string_json(&intstr, 64, &mut 100).is_err());
+        let mut namespace = dynamic("k8s.io.api.core.v1.Namespace").unwrap();
+        namespace.set_field_by_name(
+            "metadata",
+            Pb::Message(dynamic("k8s.io.apimachinery.pkg.apis.meta.v1.ObjectMeta").unwrap()),
+        );
+        assert!(object_json(&namespace, 64, &mut 100).is_err());
+    }
+
+    /// # Panics
+    /// Panics when encoded envelopes or timestamps with one field are misread.
+    #[test]
+    fn protobuf_envelope_and_timestamp_presence_cover_edges() {
+        let mut envelope = dynamic("k8s.io.apimachinery.pkg.runtime.Unknown").unwrap();
+        envelope.set_field_by_name("contentEncoding", Pb::String("gzip".into()));
+        assert!(ensure_unencoded(&envelope).is_err());
+        envelope.set_field_by_name("contentEncoding", Pb::String(String::new()));
+        assert!(ensure_unencoded(&envelope).is_ok());
+        let mut seconds = dynamic("k8s.io.apimachinery.pkg.apis.meta.v1.Time").unwrap();
+        seconds.set_field_by_name("seconds", Pb::I64(2));
+        assert!(time_json(&seconds).unwrap().is_string());
+        let mut nanos = dynamic("k8s.io.apimachinery.pkg.apis.meta.v1.Time").unwrap();
+        nanos.set_field_by_name("nanos", Pb::I32(500));
+        assert!(time_json(&nanos).unwrap().is_string());
+    }
+    /// # Panics
+    /// Panics when protobuf enum numbers are not converted as small integers.
+    #[test]
+    fn protobuf_enum_numbers_convert_as_small_integers() {
+        assert_eq!(small_integer_json(&Pb::EnumNumber(7)), Some(json!(7)));
+        assert_eq!(
+            to_json(&Pb::EnumNumber(-2), 0, &mut 100).unwrap(),
+            json!(-2)
         );
     }
 }

@@ -15,6 +15,8 @@ use h3s_supervisor::{
 };
 use std::io;
 
+/// # Errors
+/// Returns an error when the operation or validation fails.
 pub async fn connect(api: &Api, user: &User, request: Request<Body>) -> Result<Response> {
     let node = user.node_name().ok_or_else(|| {
         Failure::new(

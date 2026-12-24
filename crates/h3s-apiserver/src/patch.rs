@@ -5,6 +5,8 @@ mod strategic;
 
 const MAX_OBJECT_BYTES: usize = 2 * 1024 * 1024;
 
+/// # Errors
+/// Returns an error when the operation or validation fails.
 pub(crate) fn apply(
     resource: Resource,
     mut object: Value,
@@ -50,6 +52,8 @@ pub(crate) fn apply(
     Ok(object)
 }
 
+/// # Errors
+/// Returns an error when the operation or validation fails.
 pub(crate) fn check_size(value: &Value) -> Result<()> {
     // The patched object can exceed the request-body limit even for small input.
     if serde_json::to_vec(value)?.len() > MAX_OBJECT_BYTES {

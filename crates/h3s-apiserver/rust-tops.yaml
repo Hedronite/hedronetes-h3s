@@ -13,7 +13,10 @@ agent:
 crate:
   class: "library-core"
   edition: "2021"
-  hot_paths: []
+  hot_paths:
+    - "authz::resource"
+    - "read::watch"
+    - "wire::to_json"
   msrv: "1.88"
   name: "h3s-apiserver"
   unsafe_policy: "forbid"

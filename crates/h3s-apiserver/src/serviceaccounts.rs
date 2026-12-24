@@ -18,6 +18,10 @@ fn items(v: &Value) -> impl Iterator<Item = &Value> {
     v.as_array().into_iter().flatten()
 }
 
+/// # Errors
+/// Returns an error when the operation or validation fails.
+/// # Panics
+/// Panics when a precondition or fixture check fails.
 pub async fn admit(store: &Arc<dyn Storage>, namespace: &str, pod: &mut Value) -> Result<()> {
     if pod["metadata"]["annotations"]
         .get("kubernetes.io/config.mirror")
@@ -58,6 +62,8 @@ pub async fn admit(store: &Arc<dyn Storage>, namespace: &str, pod: &mut Value) -
     }
     Ok(())
 }
+/// # Panics
+/// Panics when a precondition or fixture check fails.
 /// The upstream projection a Pod with `automountServiceAccountToken` carries:
 /// the bound token, the cluster CA and the namespace, mounted read-only at the
 /// documented path in every container. The kubelet materialises exactly this
@@ -114,6 +120,8 @@ fn project_token(spec: &mut Value) {
         }
     }
 }
+/// # Errors
+/// Returns an error when the operation or validation fails.
 fn validate_secret_references(spec: &Value, account: &Value) -> Result<()> {
     let allowed: BTreeSet<_> = items(&account["secrets"])
         .filter_map(|v| v["name"].as_str())

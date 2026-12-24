@@ -11,6 +11,8 @@ use std::sync::OnceLock;
 fn invalid(message: &str) -> Failure {
     Failure::new(422, "Invalid", message)
 }
+/// # Panics
+/// Panics when a precondition or fixture check fails.
 fn schemas() -> &'static Value {
     static SCHEMAS: OnceLock<Value> = OnceLock::new();
     SCHEMAS.get_or_init(|| {
@@ -38,6 +40,8 @@ fn strategy(schema: &Value, expected: &str) -> bool {
 fn merge_key(schema: &Value) -> Option<&str> {
     schema["x-kubernetes-patch-merge-key"].as_str()
 }
+/// # Errors
+/// Returns an error when the operation or validation fails.
 fn identity<'a>(value: &'a Value, key: Option<&str>) -> Result<&'a Value> {
     let id = if let Some(key) = key {
         value
@@ -54,6 +58,8 @@ fn identity<'a>(value: &'a Value, key: Option<&str>) -> Result<&'a Value> {
 
 struct Budget(usize);
 impl Budget {
+    /// # Errors
+    /// Returns an error when the operation or validation fails.
     fn spend(&mut self, amount: usize) -> Result<()> {
         self.0 = self.0.checked_sub(amount).ok_or_else(|| {
             Failure::new(
@@ -66,6 +72,8 @@ impl Budget {
     }
 }
 
+/// # Errors
+/// Returns an error when the operation or validation fails.
 pub(super) fn apply(resource: Resource, original: Value, patch: Value) -> Result<Value> {
     if !patch.is_object() {
         return Err(invalid("strategic patch must be an object"));
@@ -85,6 +93,8 @@ pub(super) fn apply(resource: Resource, original: Value, patch: Value) -> Result
     )
 }
 
+/// # Errors
+/// Returns an error when the operation or validation fails.
 fn merge(
     original: Value,
     patch: &Value,
@@ -109,6 +119,8 @@ fn merge(
     }
 }
 
+/// # Errors
+/// Returns an error when the operation or validation fails.
 fn map(
     original: Value,
     patch: &Map<String, Value>,
@@ -241,6 +253,8 @@ fn map(
 // When a field is newly added, Kubernetes copies it, pruning null map fields
 // and whole map/list items containing $patch. Parallel directives are not
 // interpreted inside that new subtree; ordinary typed normalization follows.
+/// # Errors
+/// Returns an error when the operation or validation fails.
 fn fresh(value: &Value, depth: usize, budget: &mut Budget) -> Result<Option<Value>> {
     budget.spend(1)?;
     if depth > 64 {
@@ -270,6 +284,8 @@ fn fresh(value: &Value, depth: usize, budget: &mut Budget) -> Result<Option<Valu
     })
 }
 
+/// # Errors
+/// Returns an error when the operation or validation fails.
 fn list(
     old: &[Value],
     patch: &[Value],
@@ -338,6 +354,10 @@ fn list(
     Ok(Value::Array(reorder(&result, &ordinary, old, key, budget)?))
 }
 
+/// # Errors
+/// Returns an error when the operation or validation fails.
+/// # Panics
+/// Panics when a precondition or fixture check fails.
 /// Preserve requested relative order and untouched server order, interleaving
 /// untouched entries according to their previous positions where possible.
 fn reorder(
@@ -385,6 +405,8 @@ mod tests {
     use super::*;
     use crate::resources::RESOURCES;
 
+    /// # Panics
+    /// Panics when a precondition or fixture check fails.
     #[test]
     fn matches_pinned_kubernetes_oracle() {
         let cases: Vec<Value> =
@@ -420,6 +442,8 @@ mod tests {
         }
     }
 
+    /// # Panics
+    /// Panics when a precondition or fixture check fails.
     #[test]
     fn bounds_work_and_rejects_malformed_directives() {
         let node = *RESOURCES.iter().find(|r| r.kind == "Node").unwrap();

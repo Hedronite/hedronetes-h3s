@@ -22,6 +22,8 @@ pub(crate) struct Resource {
     pub namespaced: bool,
     convert: fn(Value) -> Result<Value, serde_json::Error>,
 }
+/// # Errors
+/// Returns an error when the operation or validation fails.
 fn convert<T: serde::de::DeserializeOwned + serde::Serialize>(
     value: Value,
 ) -> Result<Value, serde_json::Error> {
@@ -228,6 +230,8 @@ impl Resource {
             format!("{}/{}", self.group, self.version)
         }
     }
+    /// # Errors
+    /// Returns an error when the operation or validation fails.
     pub fn normalize(&self, value: Value) -> Result<Value, serde_json::Error> {
         (self.convert)(value)
     }
