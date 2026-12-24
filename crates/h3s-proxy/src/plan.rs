@@ -134,7 +134,7 @@ fn endpoint_chain(service: &Frontend, backend: &Backend) -> String {
 /// Returns a proxy error.
 fn service_range() -> Result<Ipv4Net> {
     "10.43.0.0/16".parse::<Ipv4Net>().map_err(|error| {
-        drop(error);
+        let _ = error;
         Error::Invalid("invalid service range")
     })
 }
@@ -150,7 +150,7 @@ fn valid_subnet(subnet: Ipv4Net, cidr: &str, range: Ipv4Net) -> bool {
 /// Returns a proxy error.
 fn parse_node_cidr(cidr: &str, range: Ipv4Net) -> Result<Ipv4Net> {
     let subnet = cidr.parse::<Ipv4Net>().map_err(|error| {
-        drop(error);
+        let _ = error;
         Error::Invalid("node CIDR must be IPv4")
     })?;
     if !valid_subnet(subnet, cidr, range) {
@@ -168,7 +168,7 @@ struct Topology {
 /// Returns a proxy error.
 fn node_addresses(node: &Value) -> Result<Vec<Ipv4Addr>> {
     let mut addresses = Vec::new();
-    for address in values(&node.at("status").at("addresses")) {
+    for address in values(node.at("status").at("addresses")) {
         if !matches!(address["type"].as_str(), Some("InternalIP" | "ExternalIP")) {
             continue;
         }
@@ -339,7 +339,7 @@ fn slice_port_matches(
     ) && protocol_matches(sp, protocol)
 }
 fn slice_allowed(slice: &Value, uid: &str, name: &str) -> bool {
-    !values(&slice.at("metadata").at("ownerReferences"))
+    !values(slice.at("metadata").at("ownerReferences"))
         .any(|o| o["kind"] == "Service" && (o["uid"] != uid || o["name"] != name))
 }
 fn skip_endpoint(endpoint: &Value, local: bool, node_name: &str) -> bool {

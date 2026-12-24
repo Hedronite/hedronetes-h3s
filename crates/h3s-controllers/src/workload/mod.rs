@@ -322,7 +322,7 @@ async fn delete_orphan(
 }
 fn eligible_owner<'a>(object: &'a Value, kind: &str) -> Option<&'a Value> {
     // Additional owner references require a general GC graph; preserve them.
-    if values(&object.at("metadata").at("ownerReferences")).count() != 1 {
+    if values(object.at("metadata").at("ownerReferences")).count() != 1 {
         return None;
     }
     controller(object).filter(|owner| owner["apiVersion"] == "apps/v1" && owner["kind"] == kind)
@@ -386,7 +386,7 @@ pub async fn run_workload_gc(client: Client) -> Result<(), Error> {
         let outcome = tokio::time::timeout(Duration::from_secs(60), gc_once(client.clone()))
             .await
             .map_err(|error| {
-                drop(error);
+                let _ = error;
                 Error::Invalid("workload GC cycle timed out")
             })?;
         if let Err(error) = outcome {

@@ -218,7 +218,7 @@ async fn send_watch(client: &Client, url: Url) -> Result<Response> {
 /// Returns a proxy error.
 async fn send_event(tx: &mpsc::Sender<WatchEvent>, event: WatchEvent) -> Result<()> {
     tx.send(event).await.map_err(|error| {
-        drop(error);
+        let _ = error;
         Error::Invalid("watch consumer closed")
     })
 }

@@ -97,7 +97,7 @@ pub async fn replicaset_once(client: Client, namespace: &str, name: &str) -> Res
     result
 }
 fn orphan_pod(p: &Value) -> bool {
-    !values(&p.at("metadata").at("ownerReferences")).any(|o| o.at("controller") == true)
+    !values(p.at("metadata").at("ownerReferences")).any(|o| o.at("controller") == true)
 }
 fn ownership_needed(ours: bool, matching: bool, orphan: bool) -> bool {
     (ours && !matching) || (orphan && matching)
@@ -120,10 +120,7 @@ fn updated_pod_owners(rs: &Value, p: &Value, orphan: bool, matching: bool) -> Va
     updated
 }
 fn ownership_change(rs: &Value, p: &Value) -> MaybeValue {
-    let matching = matches(
-        &rs.at("spec").at("selector"),
-        &p.at("metadata").at("labels"),
-    );
+    let matching = matches(rs.at("spec").at("selector"), p.at("metadata").at("labels"));
     let ours = owned(p, rs);
     let orphan = orphan_pod(p);
     if !ownership_needed(ours, matching, orphan) {
@@ -192,7 +189,7 @@ async fn create_pod_now(
     pods: &mut Vec<Value>,
     meta: &Value,
 ) -> Result<(), Error> {
-    let pod = new_pod(rs, meta, &rs.at("spec").at("template"))?;
+    let pod = new_pod(rs, meta, rs.at("spec").at("template"))?;
     let created = pods_api.create(&PostParams::default(), &pod).await?;
     pods.push(serde_json::to_value(created)?);
     Ok(())
@@ -275,11 +272,11 @@ async fn delete_excess_pods(
 /// # Errors
 fn prepare_sync(rs: &Value) -> Result<ReplicaSetSpec, Error> {
     let desired = usize::try_from(replicas(rs)?).map_err(|error| {
-        drop(error);
+        let _ = error;
         Error::Invalid("replica count exceeds the current bounded controller range")
     })?;
     minimum_ready(rs)?;
-    let meta = template_metadata(&rs.at("spec").at("template"))?;
+    let meta = template_metadata(rs.at("spec").at("template"))?;
     Ok((desired, meta))
 }
 /// # Errors

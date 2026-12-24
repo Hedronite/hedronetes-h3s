@@ -16,7 +16,7 @@ async fn load_allocation(client: &Client) -> Result<NodeCidrAllocations, Error> 
     let request = http::Request::get(NODE_CIDR_PATH)
         .body(Vec::new())
         .map_err(|error| {
-            drop(error);
+            let _ = error;
             Error::Invalid("constant node CIDR request")
         })?;
     let allocation: NodeCidrAllocations = client.request(request).await?;
@@ -139,7 +139,7 @@ async fn reconcile_cycle(client: Client) -> Result<Action, Error> {
     let outcome = tokio::time::timeout(Duration::from_secs(60), node_cidrs_once(client))
         .await
         .map_err(|error| {
-            drop(error);
+            let _ = error;
             Error::Invalid("node CIDR reconciliation timed out")
         })?;
     outcome?;

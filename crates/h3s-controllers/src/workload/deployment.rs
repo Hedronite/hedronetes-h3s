@@ -119,7 +119,7 @@ fn plan_recreate(desired: i64, sets: &[Value], new: usize) -> Result<Option<Roll
     if old_with_counted_replicas(sets, new) {
         return Ok(None);
     }
-    Ok((replicas(&sets.get(new).unwrap_or(&Value::Null))? != desired).then_some((new, desired)))
+    Ok((replicas(sets.get(new).unwrap_or(&Value::Null))? != desired).then_some((new, desired)))
 }
 /// # Errors
 fn total_replicas(sets: &[Value]) -> Result<ReplicaCount, Error> {
@@ -179,7 +179,7 @@ fn plan_rolling(
     desired: i64,
 ) -> Result<Option<RolloutStep>, Error> {
     let (surge, unavailable) = bounds(d)?;
-    let new_desired = replicas(&sets.get(new).unwrap_or(&Value::Null))?;
+    let new_desired = replicas(sets.get(new).unwrap_or(&Value::Null))?;
     if let Some(step) = plan_scale_up(sets, new, new_desired, desired, surge)? {
         return Ok(Some(step));
     }
@@ -240,14 +240,14 @@ fn hash_conflict(d: &Value) -> bool {
             .at("matchLabels")
             .get(HASH)
             .is_some()
-        || values(&d.at("spec").at("selector").at("matchExpressions"))
+        || values(d.at("spec").at("selector").at("matchExpressions"))
             .any(|rule| rule.at("key") == HASH)
 }
 /// # Errors
 fn prepare_sync(d: &Value) -> Result<SyncSpec, Error> {
     let desired = replicas(d)?;
     let minimum = minimum_ready(d)?;
-    template_metadata(&d.at("spec").at("template"))?;
+    template_metadata(d.at("spec").at("template"))?;
     if hash_conflict(d) {
         return Err(Error::Invalid(
             "Deployment cannot supply the controller-owned pod-template-hash label",
@@ -256,7 +256,7 @@ fn prepare_sync(d: &Value) -> Result<SyncSpec, Error> {
     Ok((desired, minimum))
 }
 fn orphan_set(set: &Value) -> bool {
-    !values(&set.at("metadata").at("ownerReferences")).any(|owner| owner.at("controller") == true)
+    !values(set.at("metadata").at("ownerReferences")).any(|owner| owner.at("controller") == true)
 }
 fn ownership_needed(ours: bool, matching: bool, orphan: bool) -> bool {
     (ours && !matching) || (orphan && matching)
@@ -279,10 +279,7 @@ fn updated_set_owners(d: &Value, set: &Value, orphan: bool, matching: bool) -> V
     updated
 }
 fn set_ownership_change(d: &Value, set: &Value) -> MaybeValue {
-    let matching = matches(
-        &d.at("spec").at("selector"),
-        &set.at("metadata").at("labels"),
-    );
+    let matching = matches(d.at("spec").at("selector"), set.at("metadata").at("labels"));
     let ours = owned(set, d);
     let orphan = orphan_set(set);
     if !ownership_needed(ours, matching, orphan) {
@@ -333,7 +330,7 @@ fn sorted_owned_sets(all: Vec<Value>, d: &Value) -> ValueList {
 /// # Errors
 fn template_hash(d: &Value) -> Result<String, Error> {
     let uid = text(&d["metadata"], "uid")?;
-    let template = &d.at("spec").at("template");
+    let template = d.at("spec").at("template");
     let hash = format!(
         "{:x}",
         Sha256::digest(serde_json::to_vec(&json!([uid, template]))?)
@@ -510,8 +507,8 @@ async fn apply_plan(
 /// # Errors
 fn history_ready(d: &Value, sets: &[Value], new: usize) -> Result<bool, Error> {
     let desired = replicas(d)?;
-    let new_ready = count(&sets.get(new).unwrap_or(&Value::Null), "availableReplicas") >= desired
-        && replicas(&sets.get(new).unwrap_or(&Value::Null))? == desired;
+    let new_ready = count(sets.get(new).unwrap_or(&Value::Null), "availableReplicas") >= desired
+        && replicas(sets.get(new).unwrap_or(&Value::Null))? == desired;
     let old_zero = sets
         .iter()
         .enumerate()
@@ -749,7 +746,7 @@ fn failure_condition(old: &Value, sets: &[Value], error: Option<&Error>) -> Mayb
     }
     let failed = sets
         .iter()
-        .flat_map(|set| values(&set.at("status").at("conditions")))
+        .flat_map(|set| values(set.at("status").at("conditions")))
         .find(|condition| condition["type"] == "ReplicaFailure" && condition["status"] == "True")?;
     Some(condition(
         old,

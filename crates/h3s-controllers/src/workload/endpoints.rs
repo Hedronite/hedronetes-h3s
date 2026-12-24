@@ -335,7 +335,7 @@ pub async fn endpoints_once(client: Client, namespace: &str, name: &str) -> Resu
 }
 /// # Errors
 fn gc_reference<'a>(slice: &'a Value) -> Result<Option<GcRef<'a>>, Error> {
-    if !managed(slice) || values(&slice.at("metadata").at("ownerReferences")).count() != 1 {
+    if !managed(slice) || values(slice.at("metadata").at("ownerReferences")).count() != 1 {
         return Ok(None);
     }
     let Some(reference) = controller(slice) else {
@@ -393,7 +393,7 @@ fn inferred_family(spec: &Value) -> Result<&'static str, Error> {
         Some("None") | None => Ok("IPv4"),
         Some(ip) => {
             let parsed = ip.parse::<IpAddr>().map_err(|error| {
-                drop(error);
+                let _ = error;
                 Error::Invalid("invalid Service IP")
             })?;
             Ok(if parsed.is_ipv4() { "IPv4" } else { "IPv6" })
@@ -486,7 +486,7 @@ struct PodEndpoint {
     endpoint: Value,
 }
 fn pod_health(p: &Value) -> PodHealth {
-    let serving = values(&p.at("status").at("conditions"))
+    let serving = values(p.at("status").at("conditions"))
         .any(|c| c.at("type") == "Ready" && c.at("status") == "True");
     (serving, !p.at("metadata").at("deletionTimestamp").is_null())
 }

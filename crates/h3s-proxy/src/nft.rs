@@ -115,7 +115,7 @@ impl Backend {
         tokio::time::timeout(timeout, exchange(child, input))
             .await
             .map_err(|error| {
-                drop(error);
+                let _ = error;
                 Error::Invalid("nft helper timed out")
             })?
     }
