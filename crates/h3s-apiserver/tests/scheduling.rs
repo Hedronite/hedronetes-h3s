@@ -40,6 +40,27 @@ async fn pod(s: &Server, name: &str, extra: Value) -> Value {
     assert_eq!(code, 201, "{p}");
     p
 }
+async fn wait_bound(s: &Server, name: &str) {
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        let (_, p) = s
+            .json(
+                s.admin(),
+                "GET",
+                &format!("/api/v1/namespaces/default/pods/{name}"),
+                json!({}),
+            )
+            .await;
+        if p["spec"]["nodeName"] == "worker" {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "pod {name} was not bound within deadline"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+}
 async fn pods(s: &Server) -> Vec<Value> {
     s.json(
         s.admin(),
@@ -143,4 +164,52 @@ async fn scoped_scheduler_binds_reserves_recovers_and_preserves_foreign_work() {
             "{method} {path}"
         );
     }
+}
+
+#[tokio::test]
+async fn event_driven_scheduler_binds_created_pods_under_100ms_p50() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = Server::start(dir.path()).await;
+    let (code, mut n) = s
+        .json(
+            s.admin(),
+            "POST",
+            "/api/v1/nodes",
+            json!({"apiVersion":"v1","kind":"Node","metadata":{"name":"worker","labels":{"zone":"a"}}}),
+        )
+        .await;
+    assert_eq!(code, 201, "{n}");
+    n["status"] = json!({"allocatable":{"cpu":"16","memory":"64Gi","pods":"10"},"conditions":[{"type":"Ready","status":"True"}]});
+    assert_eq!(
+        s.json(s.admin(), "PUT", "/api/v1/nodes/worker/status", n.clone())
+            .await
+            .0,
+        200
+    );
+    let (code, lease) = s
+        .json(
+            s.admin(),
+            "POST",
+            "/apis/coordination.k8s.io/v1/namespaces/kube-node-lease/leases",
+            json!({"apiVersion":"coordination.k8s.io/v1","kind":"Lease","metadata":{"name":"worker","ownerReferences":[{"apiVersion":"v1","kind":"Node","name":"worker","uid":n["metadata"]["uid"]}]},"spec":{"holderIdentity":"worker","leaseDurationSeconds":40,"renewTime":time::OffsetDateTime::now_utc().format(&time::format_description::well_known::Rfc3339).unwrap()}}),
+        )
+        .await;
+    assert_eq!(code, 201, "{lease}");
+    let c = client(&s).await;
+    let run = tokio::spawn(h3s_scheduler::run(c));
+    pod(&s, "warmup", json!({})).await;
+    wait_bound(&s, "warmup").await;
+    let mut latencies = Vec::new();
+    for index in 0..5 {
+        let name = format!("latency-{index}");
+        let started = std::time::Instant::now();
+        pod(&s, &name, json!({})).await;
+        wait_bound(&s, &name).await;
+        latencies.push(started.elapsed());
+    }
+    latencies.sort();
+    let p50 = latencies[latencies.len() / 2];
+    assert!(p50 < std::time::Duration::from_millis(100), "p50={p50:?}");
+    run.abort();
+    drop(run.await);
 }

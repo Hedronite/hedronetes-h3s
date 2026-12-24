@@ -77,10 +77,10 @@ pub(crate) async fn cluster(api: &Api) -> Result {
             "h3s-scheduler",
             "system:h3s:scheduler",
             json!([
-                {"apiGroups":[""],"resources":["nodes","pods"],"verbs":["get","list"]},
+                {"apiGroups":[""],"resources":["nodes","pods"],"verbs":["get","list","watch"]},
                 {"apiGroups":[""],"resources":["pods/binding"],"verbs":["create"]},
                 {"apiGroups":[""],"resources":["pods/status"],"verbs":["update"]},
-                {"apiGroups":["coordination.k8s.io"],"resources":["leases"],"verbs":["list"]}
+                {"apiGroups":["coordination.k8s.io"],"resources":["leases"],"verbs":["list","watch"]}
             ]),
         ),
         (

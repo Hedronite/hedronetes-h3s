@@ -41,95 +41,89 @@ impl Resources {
         self.cpu <= capacity.cpu && self.memory <= capacity.memory && self.pods <= capacity.pods
     }
 }
-fn requests(p: &Value) -> Option<Resources> {
-    let s = &p["spec"];
-    if populated(&s["initContainers"])
-        || populated(&s["resources"])
-        || populated(&s["resourceClaims"])
-    {
+fn optional_quantity(v: &Value, cpu: bool) -> Option<Option<i64>> {
+    let Some(text) = v.as_str() else {
+        return Some(None);
+    };
+    let q = Quantity::parse(text)?;
+    let value = if cpu { q.as_milli_cpu() } else { q.as_bytes() };
+    value.map(Some)
+}
+fn resource_request(resources: &Value, key: &str, cpu: bool) -> Option<i64> {
+    let limit = optional_quantity(&resources["limits"][key], cpu)?;
+    let request = optional_quantity(&resources["requests"][key], cpu)?
+        .or(limit)
+        .unwrap_or(0);
+    if limit.is_some_and(|limit| request > limit) {
         return None;
     }
+    Some(request)
+}
+fn extra_resource_keys(v: &Value) -> bool {
+    v.as_object()
+        .is_some_and(|map| map.keys().any(|k| !matches!(k.as_str(), "cpu" | "memory")))
+}
+fn container_requests(c: &Value) -> Option<Resources> {
+    let resources = &c["resources"];
+    if extra_resource_keys(&resources["requests"]) || extra_resource_keys(&resources["limits"]) {
+        return None;
+    }
+    Some(Resources {
+        cpu: resource_request(resources, "cpu", true)?,
+        memory: resource_request(resources, "memory", false)?,
+        pods: 0,
+    })
+}
+fn overhead_requests(spec: &Value) -> Option<Resources> {
+    let overhead = &spec["overhead"];
+    if extra_resource_keys(overhead) {
+        return None;
+    }
+    Some(Resources {
+        cpu: optional_quantity(&overhead["cpu"], true)?.unwrap_or(0),
+        memory: optional_quantity(&overhead["memory"], false)?.unwrap_or(0),
+        pods: 0,
+    })
+}
+fn unsupported_resource_shape(s: &Value) -> bool {
+    populated(&s["initContainers"]) || populated(&s["resources"]) || populated(&s["resourceClaims"])
+}
+fn container_total(s: &Value) -> Option<Resources> {
     let containers = s["containers"].as_array().filter(|a| !a.is_empty())?;
     let mut total = Resources {
         pods: 1,
         ..Default::default()
     };
     for c in containers {
-        let r = &c["resources"];
-        for kind in ["requests", "limits"] {
-            if r[kind]
-                .as_object()
-                .is_some_and(|m| m.keys().any(|k| !matches!(k.as_str(), "cpu" | "memory")))
-            {
-                return None;
-            }
-        }
-        let mut values = [0, 0];
-        for (i, key) in ["cpu", "memory"].iter().enumerate() {
-            let convert = |s: &str| {
-                let q = Quantity::parse(s)?;
-                if i == 0 {
-                    q.as_milli_cpu()
-                } else {
-                    q.as_bytes()
-                }
-            };
-            let limit = r["limits"][key].as_str().map(convert).transpose_option()?;
-            let request = r["requests"][key]
-                .as_str()
-                .map(convert)
-                .transpose_option()?
-                .or(limit)
-                .unwrap_or(0);
-            if limit.is_some_and(|l| request > l) {
-                return None;
-            }
-            values[i] = request;
-        }
-        total = total.add(Resources {
-            cpu: values[0],
-            memory: values[1],
-            pods: 0,
-        })?;
+        total = total.add(container_requests(c)?)?;
     }
-    let overhead = &s["overhead"];
-    if overhead
-        .as_object()
-        .is_some_and(|m| m.keys().any(|k| !matches!(k.as_str(), "cpu" | "memory")))
-    {
+    Some(total)
+}
+fn requests(p: &Value) -> Option<Resources> {
+    let s = &p["spec"];
+    if unsupported_resource_shape(s) {
         return None;
     }
-    total.add(Resources {
-        cpu: overhead["cpu"]
-            .as_str()
-            .map(|s| Quantity::parse(s).and_then(|q| q.as_milli_cpu()))
-            .transpose_option()?
-            .unwrap_or(0),
-        memory: overhead["memory"]
-            .as_str()
-            .map(|s| Quantity::parse(s).and_then(|q| q.as_bytes()))
-            .transpose_option()?
-            .unwrap_or(0),
-        pods: 0,
-    })
+    let total = container_total(s)?;
+    total.add(overhead_requests(s)?)
 }
-trait TransposeOption<T> {
-    fn transpose_option(self) -> Option<Option<T>>;
-}
-impl<T> TransposeOption<T> for Option<Option<T>> {
-    fn transpose_option(self) -> Option<Option<T>> {
-        match self {
-            None => Some(None),
-            Some(v) => v.map(Some),
-        }
+fn capacity_quantity(v: &Value, cpu: bool) -> Option<i64> {
+    let q = Quantity::parse(v.as_str()?)?;
+    if cpu {
+        q.as_milli_cpu()
+    } else {
+        q.as_bytes()
     }
+}
+fn positive_pods(v: &Value) -> Option<i64> {
+    v.as_str()?.parse().ok().filter(|v| *v > 0)
 }
 fn capacity(n: &Value) -> Option<Resources> {
     let a = &n["status"]["allocatable"];
     Some(Resources {
-        cpu: Quantity::parse(a["cpu"].as_str()?)?.as_milli_cpu()?,
-        memory: Quantity::parse(a["memory"].as_str()?)?.as_bytes()?,
-        pods: a["pods"].as_str()?.parse().ok().filter(|v| *v > 0)?,
+        cpu: capacity_quantity(&a["cpu"], true)?,
+        memory: capacity_quantity(&a["memory"], false)?,
+        pods: positive_pods(&a["pods"])?,
     })
 }
 fn alive(n: &Value, leases: &[Value], now: DateTime<Utc>) -> bool {
@@ -188,19 +182,57 @@ fn tolerates(p: &Value, t: &Value) -> bool {
         }
     })
 }
+fn in_match(values: &[&str], value: Option<&str>) -> bool {
+    !values.is_empty() && value.is_some_and(|v| values.contains(&v))
+}
+fn not_in_match(values: &[&str], value: Option<&str>) -> bool {
+    !values.is_empty() && value.is_none_or(|v| !values.contains(&v))
+}
+fn exists_match(values: &[&str], value: Option<&str>) -> bool {
+    values.is_empty() && value.is_some()
+}
+fn absent_match(values: &[&str], value: Option<&str>) -> bool {
+    values.is_empty() && value.is_none()
+}
+fn positive_match(operator: &str, values: &[&str], value: Option<&str>) -> Option<bool> {
+    match operator {
+        "In" => Some(in_match(values, value)),
+        "Exists" => Some(exists_match(values, value)),
+        _ => None,
+    }
+}
+fn negative_match(operator: &str, values: &[&str], value: Option<&str>) -> Option<bool> {
+    match operator {
+        "NotIn" => Some(not_in_match(values, value)),
+        "DoesNotExist" => Some(absent_match(values, value)),
+        _ => None,
+    }
+}
+fn numeric_pair(values: &[&str], value: Option<&str>) -> Option<(i64, i64)> {
+    if values.len() != 1 {
+        return None;
+    }
+    let left = value?.parse::<i64>().ok()?;
+    let right = values.first()?.parse::<i64>().ok()?;
+    Some((left, right))
+}
+fn ordered(operator: &str, values: &[&str], value: Option<&str>) -> Option<bool> {
+    let (left, right) = numeric_pair(values, value)?;
+    match operator {
+        "Gt" => Some(left > right),
+        "Lt" => Some(left < right),
+        _ => None,
+    }
+}
 fn requirement(r: &Value, value: Option<&str>) -> bool {
     let values: Vec<_> = array(&r["values"]).filter_map(Value::as_str).collect();
-    match r["operator"].as_str() {
-        Some("In") => !values.is_empty() && value.is_some_and(|v| values.contains(&v)),
-        Some("NotIn") => !values.is_empty() && value.is_none_or(|v| !values.contains(&v)),
-        Some("Exists") => values.is_empty() && value.is_some(),
-        Some("DoesNotExist") => values.is_empty() && value.is_none(),
-        Some("Gt" | "Lt") if values.len() == 1 => value
-            .and_then(|v| v.parse::<i64>().ok())
-            .zip(values[0].parse::<i64>().ok())
-            .is_some_and(|(a, b)| if r["operator"] == "Gt" { a > b } else { a < b }),
-        _ => false,
+    let operator = r["operator"].as_str().unwrap_or("");
+    if matches!(operator, "Gt" | "Lt") {
+        return ordered(operator, &values, value).unwrap_or(false);
     }
+    negative_match(operator, &values, value)
+        .or_else(|| positive_match(operator, &values, value))
+        .unwrap_or(false)
 }
 fn term(t: &Value, n: &Value) -> bool {
     let labels = &n["metadata"]["labels"];
@@ -216,27 +248,123 @@ fn term(t: &Value, n: &Value) -> bool {
             .iter()
             .all(|r| r["key"] == "metadata.name" && requirement(r, n["metadata"]["name"].as_str()))
 }
-fn affinity(p: &Value, n: &Value) -> Option<i64> {
-    if p["spec"]["nodeSelector"]
+fn node_selector_matches(p: &Value, n: &Value) -> bool {
+    p["spec"]["nodeSelector"]
         .as_object()
-        .is_some_and(|m| m.iter().any(|(k, v)| n["metadata"]["labels"][k] != *v))
-    {
-        return None;
-    }
-    let a = &p["spec"]["affinity"]["nodeAffinity"];
+        .is_none_or(|m| m.iter().all(|(k, v)| n["metadata"]["labels"][k] == *v))
+}
+fn required_affinity_ok(a: &Value, n: &Value) -> bool {
     let required = &a["requiredDuringSchedulingIgnoredDuringExecution"];
-    if !required.is_null() && !array(&required["nodeSelectorTerms"]).any(|t| term(t, n)) {
-        return None;
-    }
+    required.is_null() || array(&required["nodeSelectorTerms"]).any(|t| term(t, n))
+}
+fn preference_weight(pref: &Value) -> Option<i64> {
+    pref.get("weight")
+        .and_then(Value::as_i64)
+        .filter(|weight| (1..=100).contains(weight))
+}
+fn preferred_score(a: &Value, n: &Value) -> Option<i64> {
     let mut score = 0i64;
     for pref in array(&a["preferredDuringSchedulingIgnoredDuringExecution"]) {
-        let weight = pref["weight"].as_i64().filter(|w| (1..=100).contains(w))?;
+        let weight = preference_weight(pref)?;
         if term(&pref["preference"], n) {
             score = score.checked_add(weight)?;
         }
     }
     Some(score)
 }
+fn affinity(p: &Value, n: &Value) -> Option<i64> {
+    let a = &p["spec"]["affinity"]["nodeAffinity"];
+    if !node_selector_matches(p, n) || !required_affinity_ok(a, n) {
+        return None;
+    }
+    preferred_score(a, n)
+}
+fn has_unsupported_volume(s: &Value) -> bool {
+    array(&s["volumes"]).any(|v| {
+        ![
+            "configMap",
+            "secret",
+            "projected",
+            "downwardAPI",
+            "emptyDir",
+            "persistentVolumeClaim",
+        ]
+        .iter()
+        .any(|k| !v[k].is_null())
+    })
+}
+fn has_host_port(s: &Value) -> bool {
+    array(&s["containers"])
+        .any(|c| array(&c["ports"]).any(|p| p["hostPort"].as_i64().unwrap_or(0) != 0))
+}
+fn unsupported_constraints(s: &Value) -> bool {
+    populated(&s["affinity"]["podAffinity"])
+        || populated(&s["affinity"]["podAntiAffinity"])
+        || populated(&s["topologySpreadConstraints"])
+        || has_unsupported_volume(s)
+        || has_host_port(s)
+}
+fn select_error(s: &Value) -> Option<&'static str> {
+    if populated(&s["schedulingGates"]) {
+        return Some("SchedulingGated");
+    }
+    unsupported_constraints(s).then_some("UnsupportedScheduling")
+}
+fn taint_penalty(p: &Value, node: &Value) -> Option<usize> {
+    let taints = &node["spec"]["taints"];
+    if array(taints).any(|t| {
+        matches!(t["effect"].as_str(), Some("NoSchedule" | "NoExecute")) && !tolerates(p, t)
+    }) {
+        return None;
+    }
+    Some(
+        array(taints)
+            .filter(|t| t["effect"] == "PreferNoSchedule" && !tolerates(p, t))
+            .count(),
+    )
+}
+fn used_resources(pods: &[Value], name: &str) -> Option<Resources> {
+    pods.iter()
+        .filter(|other| other["spec"]["nodeName"] == name && !terminal(other))
+        .try_fold(Resources::default(), |sum, p| sum.add(requests(p)?))
+}
+fn node_shape(
+    p: &Value,
+    node: &Value,
+    leases: &[Value],
+    now: DateTime<Utc>,
+) -> Option<(String, Resources, i64, usize)> {
+    if !alive(node, leases, now) {
+        return None;
+    }
+    let name = node
+        .pointer("/metadata/name")
+        .and_then(Value::as_str)
+        .filter(|n| !n.is_empty())?;
+    let capacity = capacity(node)?;
+    let preference = affinity(p, node)?;
+    let soft = taint_penalty(p, node)?;
+    Some((name.to_owned(), capacity, preference, soft))
+}
+fn candidate(
+    p: &Value,
+    node: &Value,
+    pods: &[Value],
+    leases: &[Value],
+    now: DateTime<Utc>,
+    requested: Resources,
+) -> Option<(usize, std::cmp::Reverse<i64>, i64, String)> {
+    let (name, capacity, preference, soft) = node_shape(p, node, leases, now)?;
+    let used = used_resources(pods, &name)?;
+    if !used.add(requested).is_some_and(|r| r.fits(capacity)) {
+        return None;
+    }
+    Some((soft, std::cmp::Reverse(preference), used.pods, name))
+}
+/// Choose the best feasible Node for a pending Pod.
+///
+/// # Errors
+/// Returns a scheduling failure reason when no supported placement exists.
 pub fn select(
     p: &Value,
     nodes: &[Value],
@@ -245,70 +373,14 @@ pub fn select(
     now: DateTime<Utc>,
 ) -> Result<String, &'static str> {
     let s = &p["spec"];
-    if populated(&s["schedulingGates"]) {
-        return Err("SchedulingGated");
-    }
-    if populated(&s["affinity"]["podAffinity"])
-        || populated(&s["affinity"]["podAntiAffinity"])
-        || populated(&s["topologySpreadConstraints"])
-        || array(&s["volumes"]).any(|v| {
-            ![
-                "configMap",
-                "secret",
-                "projected",
-                "downwardAPI",
-                "emptyDir",
-                "persistentVolumeClaim",
-            ]
-            .iter()
-            .any(|k| !v[k].is_null())
-        })
-        || array(&s["containers"])
-            .any(|c| array(&c["ports"]).any(|p| p["hostPort"].as_i64().unwrap_or(0) != 0))
-    {
-        return Err("UnsupportedScheduling");
+    if let Some(reason) = select_error(s) {
+        return Err(reason);
     }
     let requested = requests(p).ok_or("UnsupportedResources")?;
-    let mut choices = Vec::new();
-    for node in nodes {
-        if !alive(node, leases, now) {
-            continue;
-        }
-        let Some(name) = node["metadata"]["name"].as_str().filter(|n| !n.is_empty()) else {
-            continue;
-        };
-        let Some(capacity) = capacity(node) else {
-            continue;
-        };
-        let Some(preference) = affinity(p, node) else {
-            continue;
-        };
-        let taints = &node["spec"]["taints"];
-        if array(taints).any(|t| {
-            matches!(t["effect"].as_str(), Some("NoSchedule" | "NoExecute")) && !tolerates(p, t)
-        }) {
-            continue;
-        }
-        let soft = array(taints)
-            .filter(|t| t["effect"] == "PreferNoSchedule" && !tolerates(p, t))
-            .count();
-        let used = pods
-            .iter()
-            .filter(|other| other["spec"]["nodeName"] == name && !terminal(other))
-            .try_fold(Resources::default(), |sum, p| sum.add(requests(p)?));
-        let Some(used) = used else {
-            continue;
-        };
-        if !used.add(requested).is_some_and(|r| r.fits(capacity)) {
-            continue;
-        }
-        choices.push((
-            soft,
-            std::cmp::Reverse(preference),
-            used.pods,
-            name.to_owned(),
-        ));
-    }
+    let mut choices: Vec<_> = nodes
+        .iter()
+        .filter_map(|node| candidate(p, node, pods, leases, now, requested))
+        .collect();
     choices.sort();
     choices
         .into_iter()
@@ -559,6 +631,133 @@ mod tests {
         assert_eq!(
             select(&plain, &[untainted], &[], &[lease], time),
             Ok("matching".to_owned())
+        );
+    }
+    #[test]
+    /// # Panics
+    /// Panics when selector operators, preferences, or unsupported shape checks disagree.
+    fn selector_operators_preferences_resources_and_unsupported_shapes_cover_edges() {
+        let node =
+            json!({"metadata":{"name":"worker","labels":{"zone":"a","size":"4","team":"x"}}});
+        let in_rule = json!({"key":"zone","operator":"In","values":["a","b"]});
+        assert!(requirement(&in_rule, Some("a")));
+        assert!(!requirement(&in_rule, Some("c")));
+        assert!(!requirement(&in_rule, None));
+        let not_in = json!({"key":"zone","operator":"NotIn","values":["a"]});
+        assert!(!requirement(&not_in, Some("a")));
+        assert!(requirement(&not_in, None));
+        assert!(!requirement(
+            &json!({"key":"zone","operator":"In","values":[]}),
+            Some("a")
+        ));
+        assert!(requirement(
+            &json!({"key":"team","operator":"Exists","values":[]}),
+            Some("x")
+        ));
+        assert!(requirement(
+            &json!({"key":"team","operator":"DoesNotExist","values":[]}),
+            None
+        ));
+        assert!(!requirement(
+            &json!({"key":"team","operator":"Bogus"}),
+            Some("x")
+        ));
+        assert!(requirement(
+            &json!({"key":"size","operator":"Lt","values":["5"]}),
+            Some("4")
+        ));
+        assert!(!requirement(
+            &json!({"key":"size","operator":"Gt","values":["5","6"]}),
+            Some("7")
+        ));
+        assert!(!requirement(
+            &json!({"key":"size","operator":"Gt","values":["not-number"]}),
+            Some("7")
+        ));
+        assert_eq!(ordered("Bogus", &["1"], Some("2")), None);
+        assert_eq!(numeric_pair(&["1"], None), None);
+        assert_eq!(numeric_pair(&["bad"], Some("2")), None);
+        let field_selector = json!({
+            "matchFields":[{"key":"metadata.name","operator":"In","values":["worker"]}],
+            "matchExpressions":[{"key":"size","operator":"Gt","values":["2"]}]
+        });
+        assert!(term(&field_selector, &node));
+        assert!(!term(&json!({}), &node));
+        let preferences = json!({"preferredDuringSchedulingIgnoredDuringExecution":[
+            {"weight":10,"preference":{"matchExpressions":[{"key":"zone","operator":"In","values":["a"]}]}},
+            {"weight":5,"preference":{"matchExpressions":[{"key":"zone","operator":"In","values":["b"]}]}}
+        ]});
+        assert_eq!(preferred_score(&preferences, &node), Some(10));
+        assert_eq!(
+            preferred_score(
+                &json!({"preferredDuringSchedulingIgnoredDuringExecution":[{"weight":0,"preference":{}}]}),
+                &node
+            ),
+            None
+        );
+        assert_eq!(
+            affinity(&json!({"spec":{"nodeSelector":{"zone":"b"}}}), &node),
+            None
+        );
+        let preferred_pod = json!({
+            "metadata":{"uid":"preferred"},
+            "spec":{
+                "affinity":{"nodeAffinity":preferences},
+                "containers":[{"resources":{"requests":{"cpu":"100m","memory":"1Mi"},"limits":{"cpu":"200m"}}}],
+                "overhead":{"cpu":"100m","memory":"1Mi"}
+            }
+        });
+        assert!(requests(&preferred_pod).is_some());
+        assert_eq!(
+            select_error(&json!({"schedulingGates":[{}]})),
+            Some("SchedulingGated")
+        );
+        assert_eq!(
+            select_error(&json!({"volumes":[{"hostPath":{}}]})),
+            Some("UnsupportedScheduling")
+        );
+        assert_eq!(
+            select_error(&json!({"containers":[{"ports":[{"hostPort":80}]}]})),
+            Some("UnsupportedScheduling")
+        );
+        assert_eq!(
+            select_error(&json!({"containers":[{"ports":[{"hostPort":0}]}]})),
+            None
+        );
+        assert!(
+            requests(&json!({"spec":{"containers":[{"resources":{"requests":{"gpu":"1"}}}]}}))
+                .is_none()
+        );
+        assert!(requests(&json!({"spec":{"containers":[{"resources":{"limits":{"cpu":"1"},"requests":{"cpu":"2"}}}]}})).is_none());
+        assert!(requests(
+            &json!({"spec":{"containers":[{"resources":{}}],"overhead":{"gpu":"1"}}})
+        )
+        .is_none());
+        assert!(
+            capacity(&json!({"status":{"allocatable":{"cpu":"1","memory":"1Gi","pods":"0"}}}))
+                .is_none()
+        );
+        assert!(
+            capacity(&json!({"status":{"allocatable":{"cpu":"1","memory":"1Gi","pods":"2"}}}))
+                .is_some()
+        );
+        let time = chrono::DateTime::<Utc>::from(std::time::SystemTime::now());
+        let lease = runtime_class_lease("worker", "worker-node", time);
+        let mut preferred_node =
+            runtime_class_node("worker", "worker-node", &json!({"zone":"a"}), &json!([]));
+        preferred_node["status"]["allocatable"]["memory"] = json!("1Gi");
+        let other_node =
+            runtime_class_node("other", "other-node", &json!({"zone":"b"}), &json!([]));
+        let other_lease = runtime_class_lease("other", "other-node", time);
+        assert_eq!(
+            select(
+                &preferred_pod,
+                &[other_node, preferred_node],
+                &[],
+                &[other_lease, lease],
+                time
+            ),
+            Ok("worker".to_owned())
         );
     }
 }
