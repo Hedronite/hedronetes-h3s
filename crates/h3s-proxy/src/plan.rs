@@ -133,9 +133,10 @@ fn endpoint_chain(service: &Frontend, backend: &Backend) -> String {
 /// # Errors
 /// Returns a proxy error.
 fn service_range() -> Result<Ipv4Net> {
-    "10.43.0.0/16"
-        .parse::<Ipv4Net>()
-        .map_err(|_| Error::Invalid("invalid service range"))
+    "10.43.0.0/16".parse::<Ipv4Net>().map_err(|error| {
+        drop(error);
+        Error::Invalid("invalid service range")
+    })
 }
 fn valid_subnet(subnet: Ipv4Net, cidr: &str, range: Ipv4Net) -> bool {
     subnet.addr() == subnet.network()
@@ -148,9 +149,10 @@ fn valid_subnet(subnet: Ipv4Net, cidr: &str, range: Ipv4Net) -> bool {
 /// # Errors
 /// Returns a proxy error.
 fn parse_node_cidr(cidr: &str, range: Ipv4Net) -> Result<Ipv4Net> {
-    let subnet = cidr
-        .parse::<Ipv4Net>()
-        .map_err(|_| Error::Invalid("node CIDR must be IPv4"))?;
+    let subnet = cidr.parse::<Ipv4Net>().map_err(|error| {
+        drop(error);
+        Error::Invalid("node CIDR must be IPv4")
+    })?;
     if !valid_subnet(subnet, cidr, range) {
         return Err(Error::Invalid("invalid node CIDR"));
     }

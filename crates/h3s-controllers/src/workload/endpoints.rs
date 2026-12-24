@@ -394,9 +394,10 @@ fn inferred_family(spec: &Value) -> Result<&'static str, Error> {
     match spec["clusterIP"].as_str() {
         Some("None") | None => Ok("IPv4"),
         Some(ip) => {
-            let parsed = ip
-                .parse::<IpAddr>()
-                .map_err(|_| Error::Invalid("invalid Service IP"))?;
+            let parsed = ip.parse::<IpAddr>().map_err(|error| {
+                drop(error);
+                Error::Invalid("invalid Service IP")
+            })?;
             Ok(if parsed.is_ipv4() { "IPv4" } else { "IPv6" })
         }
     }

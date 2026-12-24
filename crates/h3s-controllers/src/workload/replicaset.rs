@@ -274,7 +274,8 @@ async fn delete_excess_pods(
 /// # Errors
 /// # Errors
 fn prepare_sync(rs: &Value) -> Result<ReplicaSetSpec, Error> {
-    let desired = usize::try_from(replicas(rs)?).map_err(|_| {
+    let desired = usize::try_from(replicas(rs)?).map_err(|error| {
+        drop(error);
         Error::Invalid("replica count exceeds the current bounded controller range")
     })?;
     minimum_ready(rs)?;

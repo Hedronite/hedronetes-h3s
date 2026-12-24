@@ -57,7 +57,7 @@ async fn wait_bound(s: &Server, name: &str) {
                 json!({}),
             )
             .await;
-        if p["spec"]["nodeName"] == "worker" {
+        if p.pointer("/spec/nodeName") == Some(&json!("worker")) {
             break;
         }
         assert!(
@@ -173,19 +173,25 @@ async fn scoped_scheduler_binds_reserves_recovers_and_preserves_foreign_work() {
 }
 
 /// # Panics
-async fn admin_client(s: &Server) -> kube::Client {
-    let config = s.pki.kubeconfig(&s.endpoint(), s.pki.admin()).unwrap();
-    h3s_controllers::client_from_kubeconfig(&config)
-        .await
-        .unwrap()
+/// # Errors
+async fn admin_client(
+    s: &Server,
+) -> Result<kube::Client, Box<dyn std::error::Error + Send + Sync>> {
+    let config = s.pki.kubeconfig(&s.endpoint(), s.pki.admin())?;
+    h3s_controllers::client_from_kubeconfig(&config).await
 }
 fn latency_pod_value(name: &str) -> Value {
     json!({"apiVersion":"v1","kind":"Pod","metadata":{"name":name},"spec":{"automountServiceAccountToken":false,"securityContext":{"runAsNonRoot":true,"runAsUser":65534,"seccompProfile":{"type":"RuntimeDefault"}},"containers":[{"name":"web","image":"example.invalid/web:v1","resources":{"limits":{"cpu":"700m","memory":"64Mi"}},"securityContext":{"allowPrivilegeEscalation":false,"capabilities":{"drop":["ALL"]}}}]}})
 }
 /// # Panics
-async fn create_latency_pod(pods_api: &Api<KubePod>, name: &str) {
-    let pod: KubePod = serde_json::from_value(latency_pod_value(name)).unwrap();
-    pods_api.create(&PostParams::default(), &pod).await.unwrap();
+/// # Errors
+async fn create_latency_pod(
+    pods_api: &Api<KubePod>,
+    name: &str,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let pod: KubePod = serde_json::from_value(latency_pod_value(name))?;
+    pods_api.create(&PostParams::default(), &pod).await?;
+    Ok(())
 }
 /// # Panics
 async fn wait_bound_api(pods_api: &Api<KubePod>, name: &str) {
@@ -211,21 +217,21 @@ async fn wait_bound_api(pods_api: &Api<KubePod>, name: &str) {
     }
 }
 /// # Panics
-async fn schedule_latency(s: &Server) -> Vec<std::time::Duration> {
-    let config = s.pki.kubeconfig(&s.endpoint(), s.pki.admin()).unwrap();
-    let admin = h3s_controllers::client_from_kubeconfig(&config)
-        .await
-        .unwrap();
+/// # Errors
+async fn schedule_latency(
+    s: &Server,
+) -> Result<Vec<std::time::Duration>, Box<dyn std::error::Error + Send + Sync>> {
+    let admin = admin_client(s).await?;
     let pods_api = Api::<KubePod>::namespaced(admin, "default");
     let mut latencies = Vec::new();
     for index in 0..5 {
         let name = format!("latency-{index}");
         let started = std::time::Instant::now();
-        create_latency_pod(&pods_api, &name).await;
+        create_latency_pod(&pods_api, &name).await?;
         wait_bound_api(&pods_api, &name).await;
         latencies.push(started.elapsed());
     }
-    latencies
+    Ok(latencies)
 }
 #[tokio::test]
 /// # Panics
@@ -242,7 +248,9 @@ async fn event_driven_scheduler_binds_created_pods_under_100ms_p50() {
         )
         .await;
     assert_eq!(code, 201, "{n}");
-    n["status"] = json!({"allocatable":{"cpu":"16","memory":"64Gi","pods":"10"},"conditions":[{"type":"Ready","status":"True"}]});
+    if let Some(node) = n.as_object_mut() {
+        node.insert("status".into(), json!({"allocatable":{"cpu":"16","memory":"64Gi","pods":"10"},"conditions":[{"type":"Ready","status":"True"}]}));
+    }
     assert_eq!(
         s.json(s.admin(), "PUT", "/api/v1/nodes/worker/status", n.clone())
             .await
@@ -254,17 +262,17 @@ async fn event_driven_scheduler_binds_created_pods_under_100ms_p50() {
             s.admin(),
             "POST",
             "/apis/coordination.k8s.io/v1/namespaces/kube-node-lease/leases",
-            json!({"apiVersion":"coordination.k8s.io/v1","kind":"Lease","metadata":{"name":"worker","ownerReferences":[{"apiVersion":"v1","kind":"Node","name":"worker","uid":n["metadata"]["uid"]}]},"spec":{"holderIdentity":"worker","leaseDurationSeconds":40,"renewTime":time::OffsetDateTime::now_utc().format(&time::format_description::well_known::Rfc3339).unwrap()}}),
+            json!({"apiVersion":"coordination.k8s.io/v1","kind":"Lease","metadata":{"name":"worker","ownerReferences":[{"apiVersion":"v1","kind":"Node","name":"worker","uid":n.pointer("/metadata/uid").cloned().unwrap_or(Value::Null)}]},"spec":{"holderIdentity":"worker","leaseDurationSeconds":40,"renewTime":time::OffsetDateTime::now_utc().format(&time::format_description::well_known::Rfc3339).unwrap()}}),
         )
         .await;
     assert_eq!(code, 201, "{lease}");
     let c = client(&s).await;
     let run = tokio::spawn(h3s_scheduler::run(c));
-    let admin = admin_client(&s).await;
+    let admin = admin_client(&s).await.unwrap();
     let pods_api = Api::<KubePod>::namespaced(admin, "default");
-    create_latency_pod(&pods_api, "warmup").await;
+    create_latency_pod(&pods_api, "warmup").await.unwrap();
     wait_bound_api(&pods_api, "warmup").await;
-    let mut latencies = schedule_latency(&s).await;
+    let mut latencies = schedule_latency(&s).await.unwrap();
     latencies.sort();
     let p50 = latencies
         .get(latencies.len() / 2)

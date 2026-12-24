@@ -114,7 +114,10 @@ impl Backend {
         let child = self.spawn(args)?;
         tokio::time::timeout(timeout, exchange(child, input))
             .await
-            .map_err(|_| Error::Invalid("nft helper timed out"))?
+            .map_err(|error| {
+                drop(error);
+                Error::Invalid("nft helper timed out")
+            })?
     }
     /// # Errors
     /// Returns a proxy error.

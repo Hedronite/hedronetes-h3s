@@ -747,7 +747,12 @@ mod tests {
         let lease = runtime_class_lease("worker", "worker-node", time);
         let mut preferred_node =
             runtime_class_node("worker", "worker-node", &json!({"zone":"a"}), &json!([]));
-        preferred_node["status"]["allocatable"]["memory"] = json!("1Gi");
+        if let Some(allocatable) = preferred_node
+            .pointer_mut("/status/allocatable")
+            .and_then(Value::as_object_mut)
+        {
+            allocatable.insert("memory".into(), json!("1Gi"));
+        }
         let other_node =
             runtime_class_node("other", "other-node", &json!({"zone":"b"}), &json!([]));
         let other_lease = runtime_class_lease("other", "other-node", time);

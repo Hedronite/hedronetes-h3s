@@ -199,7 +199,10 @@ fn status_bytes(snapshot: &Snapshot, plan: &Plan) -> Result<Vec<u8>> {
 async fn persist(path: PathBuf, bytes: Vec<u8>) -> Result<()> {
     let write = tokio::task::spawn_blocking(move || h3s_certs::private::write(&path, &bytes, true))
         .await
-        .map_err(|_| Error::Invalid("state write task failed"))?;
+        .map_err(|error| {
+            drop(error);
+            Error::Invalid("state write task failed")
+        })?;
     write?;
     Ok(())
 }

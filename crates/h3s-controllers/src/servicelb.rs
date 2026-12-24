@@ -113,7 +113,10 @@ pub async fn run_servicelb(client: Client, node_name: Option<String>) -> Result<
             servicelb_once(client.clone(), node_name.clone()),
         )
         .await
-        .map_err(|_| Error::Invalid("servicelb reconciliation timed out"))?;
+        .map_err(|error| {
+            drop(error);
+            Error::Invalid("servicelb reconciliation timed out")
+        })?;
         if let Err(error) = outcome {
             eprintln!("servicelb controller: {error}");
         }

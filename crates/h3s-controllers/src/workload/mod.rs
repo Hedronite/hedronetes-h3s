@@ -383,7 +383,10 @@ pub async fn run_workload_gc(client: Client) -> Result<(), Error> {
         }
         let outcome = tokio::time::timeout(Duration::from_secs(60), gc_once(client.clone()))
             .await
-            .map_err(|_| Error::Invalid("workload GC cycle timed out"))?;
+            .map_err(|error| {
+                drop(error);
+                Error::Invalid("workload GC cycle timed out")
+            })?;
         if let Err(error) = outcome {
             eprintln!("workload GC: {}", failure(&error));
         }

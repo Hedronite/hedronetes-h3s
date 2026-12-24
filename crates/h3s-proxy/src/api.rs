@@ -217,9 +217,10 @@ async fn send_watch(client: &Client, url: Url) -> Result<Response> {
 /// # Errors
 /// Returns a proxy error.
 async fn send_event(tx: &mpsc::Sender<WatchEvent>, event: WatchEvent) -> Result<()> {
-    tx.send(event)
-        .await
-        .map_err(|_| Error::Invalid("watch consumer closed"))
+    tx.send(event).await.map_err(|error| {
+        drop(error);
+        Error::Invalid("watch consumer closed")
+    })
 }
 fn drain_lines(buffer: &mut Vec<u8>) -> Vec<Vec<u8>> {
     let mut lines = Vec::new();
@@ -450,7 +451,8 @@ mod tests {
         let lines = drain_lines(&mut buffer);
         assert_eq!(lines.len(), 1);
         assert_eq!(buffer, b"partial");
-        let value: Value = serde_json::from_slice(&lines[0]).unwrap();
+        let value: Value =
+            serde_json::from_slice(lines.first().map(Vec::as_slice).unwrap_or_default()).unwrap();
         assert!(!is_relist(&value));
         let mut revision = "1".to_owned();
         update_revision(&value, &mut revision);

@@ -865,7 +865,8 @@ mod metric_tests {
                     if size == 0 {
                         return;
                     }
-                    let text = String::from_utf8_lossy(&buffer[..size]).into_owned();
+                    let text = String::from_utf8_lossy(buffer.get(..size).unwrap_or_default())
+                        .into_owned();
                     let Some((head, body)) = text.split_once("\r\n\r\n") else {
                         return;
                     };
@@ -900,7 +901,10 @@ mod metric_tests {
                     {
                         let payload: Value =
                             serde_json::from_str(body).unwrap_or_else(|_| json!({}));
-                        let name = payload["target"]["name"].as_str().unwrap_or_default();
+                        let name = payload
+                            .pointer("/target/name")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default();
                         let conflict = pod
                             .lock()
                             .unwrap()
@@ -923,7 +927,14 @@ mod metric_tests {
                             drop(stream.write_all(response.as_bytes()).await);
                             return;
                         }
-                        pod.lock().unwrap()["spec"]["nodeName"] = name.into();
+                        {
+                            let mut guard = pod.lock().unwrap();
+                            if let Some(spec) =
+                                guard.pointer_mut("/spec").and_then(Value::as_object_mut)
+                            {
+                                spec.insert("nodeName".into(), name.into());
+                            }
+                        }
                         drop(stream
  .write_all(
                                 b"HTTP/1.1 201 Created\r\ncontent-type: application/json\r\ncontent-length: 2\r\nconnection: close\r\n\r\n{}",
@@ -1046,9 +1057,10 @@ mod metric_tests {
         let bound = reconcile_once(api.client.clone()).await.unwrap();
         assert_eq!(bound, 1, "one pending pod is bound");
         let pod = api.pod.lock().unwrap().clone();
-        assert_eq!(pod["spec"]["nodeName"], "worker");
+        assert_eq!(pod.pointer("/spec/nodeName"), Some(&json!("worker")));
         assert_eq!(
-            pod["status"]["conditions"][0]["reason"], "Scheduled",
+            pod.pointer("/status/conditions/0/reason"),
+            Some(&json!("Scheduled")),
             "{pod}"
         );
         let requests = api.requests.lock().unwrap().clone();
@@ -1068,8 +1080,14 @@ mod metric_tests {
         let bound = reconcile_once(api.client.clone()).await.unwrap();
         assert_eq!(bound, 0, "no node selected");
         let pod = api.pod.lock().unwrap().clone();
-        assert_eq!(pod["status"]["conditions"][0]["status"], "False");
-        assert_eq!(pod["status"]["conditions"][0]["reason"], "Unschedulable");
+        assert_eq!(
+            pod.pointer("/status/conditions/0/status"),
+            Some(&json!("False"))
+        );
+        assert_eq!(
+            pod.pointer("/status/conditions/0/reason"),
+            Some(&json!("Unschedulable"))
+        );
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1085,7 +1103,7 @@ mod metric_tests {
         let task = tokio::spawn(run(api.client.clone()));
         let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
         loop {
-            if api.pod.lock().unwrap()["spec"]["nodeName"] == "worker" {
+            if api.pod.lock().unwrap().pointer("/spec/nodeName") == Some(&json!("worker")) {
                 break;
             }
             assert!(
@@ -1103,13 +1121,22 @@ mod metric_tests {
     #[tokio::test]
     async fn reconcile_once_handles_binding_conflict_and_server_failure() {
         let mut conflict = pending_pod_fixture();
-        conflict["metadata"]["labels"] = json!({"conflict": "true"});
+        if let Some(metadata) = conflict.get_mut("metadata").and_then(Value::as_object_mut) {
+            metadata.insert("labels".into(), json!({"conflict": "true"}));
+        }
         let api = fake_api(conflict, Some(node_fixture()), Some(lease_fixture())).await;
         let bound = reconcile_once(api.client.clone()).await.unwrap();
         assert_eq!(bound, 0, "409 binding conflict is retryable, not fatal");
-        assert!(api.pod.lock().unwrap()["spec"]["nodeName"].is_null());
+        assert!(api
+            .pod
+            .lock()
+            .unwrap()
+            .pointer("/spec/nodeName")
+            .is_none_or(Value::is_null));
         let mut failure = pending_pod_fixture();
-        failure["metadata"]["labels"] = json!({"error": "true"});
+        if let Some(metadata) = failure.get_mut("metadata").and_then(Value::as_object_mut) {
+            metadata.insert("labels".into(), json!({"error": "true"}));
+        }
         let api = fake_api(failure, Some(node_fixture()), Some(lease_fixture())).await;
         let result = reconcile_once(api.client).await;
         assert!(result.is_err(), "unexpected binding failure is returned");
@@ -1122,13 +1149,13 @@ mod metric_tests {
         let pod = pending_pod_fixture();
         let binding = binding_object(&pod, "worker", "node-a").unwrap();
         let value = serde_json::to_value(binding).unwrap();
-        assert_eq!(value["metadata"]["name"], "worker");
-        assert_eq!(value["target"]["name"], "node-a");
+        assert_eq!(value.pointer("/metadata/name"), Some(&json!("worker")));
+        assert_eq!(value.pointer("/target/name"), Some(&json!("node-a")));
         let sparse = json!({"metadata":{}});
         let binding = binding_object(&sparse, "worker", "node-a").unwrap();
         let value = serde_json::to_value(binding).unwrap();
-        assert_eq!(value["metadata"]["namespace"], "");
-        assert!(value["metadata"]["uid"].is_null());
+        assert_eq!(value.pointer("/metadata/namespace"), Some(&json!("")));
+        assert!(value.pointer("/metadata/uid").is_none_or(Value::is_null));
     }
 
     /// # Panics
@@ -1178,7 +1205,12 @@ mod metric_tests {
     fn mark_bound_updates_local_node_placement_and_condition_helpers_cover_edges() {
         let mut objects = vec![json!({"metadata":{"name":"worker"},"spec":{}})];
         mark_bound(&mut objects, 0, "node-a");
-        assert_eq!(objects[0]["spec"]["nodeName"], "node-a");
+        assert_eq!(
+            objects
+                .first()
+                .and_then(|obj| obj.pointer("/spec/nodeName")),
+            Some(&json!("node-a"))
+        );
         mark_bound(&mut objects, 99, "ignored");
         assert!(condition_message(true).contains("bound"));
         assert!(condition_message(false).contains("no placement"));
