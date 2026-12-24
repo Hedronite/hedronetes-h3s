@@ -89,7 +89,7 @@ pub(crate) async fn cluster(api: &Api) -> Result {
             json!([
                 {"apiGroups":[""],"resources":["services"],"verbs":["get","list","watch"]},
                 {"apiGroups":[""],"resources":["services/status"],"verbs":["get","update","patch"]},
-                {"apiGroups":[""],"resources":["nodes"],"verbs":["get","list"]}
+                {"apiGroups":[""],"resources":["nodes"],"verbs":["get","list","watch"]}
             ]),
         ),
         (
@@ -105,7 +105,7 @@ pub(crate) async fn cluster(api: &Api) -> Result {
             "system:h3s:endpointslice-controller",
             json!([
                 {"apiGroups":[""],"resources":["services"],"verbs":["get","list","watch"]},
-                {"apiGroups":[""],"resources":["pods"],"verbs":["list"]},
+                {"apiGroups":[""],"resources":["pods"],"verbs":["list","watch"]},
                 {"apiGroups":["discovery.k8s.io"],"resources":["endpointslices"],"verbs":["get","list","watch","create","update","delete"]}
             ]),
         ),
@@ -132,9 +132,9 @@ pub(crate) async fn cluster(api: &Api) -> Result {
             "h3s-workload-gc",
             "system:h3s:workload-gc",
             json!([
-                {"apiGroups":["apps"],"resources":["deployments","replicasets"],"verbs":["get","list"]},
+                {"apiGroups":["apps"],"resources":["deployments","replicasets"],"verbs":["get","list","watch"]},
                 {"apiGroups":["apps"],"resources":["replicasets"],"verbs":["delete"]},
-                {"apiGroups":[""],"resources":["pods"],"verbs":["list","delete"]}
+                {"apiGroups":[""],"resources":["pods"],"verbs":["list","watch","delete"]}
             ]),
         ),
     ] {
@@ -177,7 +177,7 @@ pub(crate) async fn node_cidrs(api: &Api) -> Result {
         (
             "h3s-node-cidr-controller",
             json!([
-                {"apiGroups":[""],"resources":["nodes"],"verbs":["get","list","patch"]},
+                {"apiGroups":[""],"resources":["nodes"],"verbs":["get","list","watch","patch"]},
                 {"nonResourceURLs":[NODE_CIDR_PATH],"verbs":["get"]}
             ]),
             user(NODE_CIDR_CONTROLLER_ID),

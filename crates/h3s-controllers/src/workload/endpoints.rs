@@ -3,12 +3,11 @@
 use super::*;
 use futures_util::StreamExt;
 use k8s_openapi::api::{core::v1::Service, discovery::v1::EndpointSlice};
-use kube::runtime::{controller::Action, watcher, Controller};
+use kube::runtime::{watcher, WatchStreamExt};
 use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
     net::IpAddr,
-    sync::Arc,
 };
 
 pub const ENDPOINT_CONTROLLER_ID: &str = "system:h3s:endpointslice-controller";
@@ -16,51 +15,69 @@ const MANAGER: &str = "hedronetes.io/endpointslice-controller";
 const MANAGED_BY: &str = "endpointslice.kubernetes.io/managed-by";
 const SERVICE_NAME: &str = "kubernetes.io/service-name";
 const SLICE_SIZE: usize = 100;
+type SliceGroup = (Vec<Value>, Vec<Value>);
+type EndpointGroups = BTreeMap<String, SliceGroup>;
+type SliceSeed = (String, SliceGroup);
+type GcRef<'a> = (&'a str, &'a Value);
 
-pub async fn run_endpoint_controller(client: Client) -> Result<(), Error> {
-    let controller = Controller::new(
-        Api::<Service>::all(client.clone()),
-        watcher::Config::default(),
-    )
-    .owns(
-        Api::<EndpointSlice>::all(client.clone()),
-        watcher::Config::default(),
-    )
-    .run(
-        |service, client: Arc<Client>| async move {
-            endpoints_once(
-                (*client).clone(),
-                &service
-                    .namespace()
-                    .ok_or(Error::Invalid("Service namespace missing"))?,
-                &service.name_any(),
-            )
-            .await?;
-            Ok(Action::requeue(Duration::from_secs(2)))
-        },
-        |_, _: &Error, _| Action::requeue(Duration::from_secs(5)),
-        Arc::new(client.clone()),
-    )
-    .for_each(|result| async move {
-        if let Err(error) = result {
+/// # Errors
+async fn reconcile_all_services(client: &Client) -> Result<(), Error> {
+    let services = Api::<Service>::all(client.clone())
+        .list(&ListParams::default())
+        .await?;
+    for service in services.items {
+        let Some(namespace) = service.namespace() else {
+            continue;
+        };
+        if let Err(error) = endpoints_once(client.clone(), &namespace, &service.name_any()).await {
             eprintln!("EndpointSlice controller: {error}");
         }
-    });
-    let gc = async move {
-        let mut interval = tokio::time::interval(Duration::from_secs(5));
-        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        loop {
-            interval.tick().await;
-            match tokio::time::timeout(Duration::from_secs(60), endpoint_gc_once(client.clone()))
-                .await
-            {
-                Err(error) => eprintln!("EndpointSlice cleanup timed out: {error}"),
-                Ok(Err(error)) => eprintln!("EndpointSlice cleanup: {}", failure(&error)),
-                Ok(Ok(_)) => {}
-            }
+    }
+    Ok(())
+}
+async fn report_gc(client: &Client) {
+    let error =
+        match tokio::time::timeout(Duration::from_secs(60), endpoint_gc_once(client.clone())).await
+        {
+            Ok(Ok(_)) => return,
+            Err(error) => format!("EndpointSlice cleanup timed out: {error}"),
+            Ok(Err(error)) => format!("EndpointSlice cleanup: {}", failure(&error)),
+        };
+    eprintln!("{error}");
+}
+/// # Errors
+pub async fn run_endpoint_controller(client: Client) -> Result<(), Error> {
+    let mut services = Box::pin(
+        watcher(
+            Api::<Service>::all(client.clone()),
+            watcher::Config::default(),
+        )
+        .default_backoff(),
+    );
+    let mut slices = Box::pin(
+        watcher(
+            Api::<EndpointSlice>::all(client.clone()),
+            watcher::Config::default(),
+        )
+        .default_backoff(),
+    );
+    let mut pods = Box::pin(
+        watcher(Api::<Pod>::all(client.clone()), watcher::Config::default()).default_backoff(),
+    );
+    let mut tick = tokio::time::interval(Duration::from_secs(45));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    loop {
+        tokio::select! {
+            _ = services.next() => {}
+            _ = slices.next() => {}
+            _ = pods.next() => {}
+            _ = tick.tick() => {}
         }
-    };
-    tokio::select! { _ = controller => Err(Error::Stopped), _ = gc => Err(Error::Stopped) }
+        if let Err(error) = reconcile_all_services(&client).await {
+            eprintln!("EndpointSlice controller: {error}");
+        }
+        report_gc(&client).await;
+    }
 }
 
 fn managed(slice: &Value) -> bool {
@@ -71,6 +88,7 @@ fn ours(slice: &Value, service: &Value) -> bool {
         && values(&slice["metadata"]["ownerReferences"]).count() == 1
         && owned(slice, service)
 }
+/// # Errors
 async fn unchanged(api: &Api<Service>, old: &Value) -> Result<bool, Error> {
     let (_, name, uid) = identity(old)?;
     Ok(api.get_opt(name).await?.is_some_and(|s| {
@@ -79,124 +97,304 @@ async fn unchanged(api: &Api<Service>, old: &Value) -> Result<bool, Error> {
             && s.resource_version().as_deref() == old["metadata"]["resourceVersion"].as_str()
     }))
 }
-pub async fn endpoints_once(client: Client, namespace: &str, name: &str) -> Result<(), Error> {
+/// # Errors
+async fn live_service(
+    client: &Client,
+    namespace: &str,
+    name: &str,
+) -> Result<Option<Value>, Error> {
     let services = Api::<Service>::namespaced(client.clone(), namespace);
     let Some(service) = services.get_opt(name).await? else {
-        return Ok(());
+        return Ok(None);
     };
     let service = serde_json::to_value(service)?;
     if !service["metadata"]["deletionTimestamp"].is_null() {
+        return Ok(None);
+    }
+    Ok(Some(service))
+}
+fn merge_slice(existing: &Value, desired: &Value) -> Value {
+    let mut next = existing.clone();
+    for field in ["addressType", "endpoints", "ports"] {
+        next[field] = desired[field].clone();
+    }
+    for label in [MANAGED_BY, SERVICE_NAME] {
+        next["metadata"]["labels"][label] = desired["metadata"]["labels"][label].clone();
+    }
+    next
+}
+/// # Errors
+async fn create_slice(
+    services: &Api<Service>,
+    slices_api: &Api<EndpointSlice>,
+    service: &Value,
+    desired: &Value,
+) -> Result<bool, Error> {
+    if !unchanged(services, service).await? {
+        return Ok(false);
+    }
+    let slice: EndpointSlice = serde_json::from_value(desired.clone())?;
+    // An ambiguous/create-conflict response ends this cycle. A new LIST
+    // resolves it before retry, instead of guessing ownership or counts.
+    slices_api.create(&PostParams::default(), &slice).await?;
+    Ok(true)
+}
+/// # Errors
+async fn replace_slice_if_changed(
+    services: &Api<Service>,
+    slices_api: &Api<EndpointSlice>,
+    service: &Value,
+    next: Value,
+    existing: &Value,
+) -> Result<bool, Error> {
+    if next == *existing {
+        return Ok(true);
+    }
+    if !unchanged(services, service).await? {
+        return Ok(false);
+    }
+    replace(slices_api, &next).await?;
+    Ok(true)
+}
+/// # Errors
+async fn update_slice(
+    services: &Api<Service>,
+    slices_api: &Api<EndpointSlice>,
+    service: &Value,
+    desired: &Value,
+    existing: &Value,
+) -> Result<bool, Error> {
+    if !ours(existing, service) {
+        return Err(Error::Invalid(
+            "EndpointSlice name is owned by another manager or Service",
+        ));
+    }
+    replace_slice_if_changed(
+        services,
+        slices_api,
+        service,
+        merge_slice(existing, desired),
+        existing,
+    )
+    .await
+}
+/// # Errors
+async fn ensure_slice(
+    services: &Api<Service>,
+    slices_api: &Api<EndpointSlice>,
+    service: &Value,
+    desired: &Value,
+    existing: Option<&Value>,
+) -> Result<bool, Error> {
+    match existing {
+        Some(existing) => update_slice(services, slices_api, service, desired, existing).await,
+        None => create_slice(services, slices_api, service, desired).await,
+    }
+}
+fn slice_obsolete(slice: &Value, service: &Value, names: &BTreeSet<&str>, name: &str) -> bool {
+    ours(slice, service) && !names.contains(name)
+}
+/// # Errors
+async fn delete_obsolete_slice(
+    services: &Api<Service>,
+    slices_api: &Api<EndpointSlice>,
+    service: &Value,
+    slice: &Value,
+) -> Result<bool, Error> {
+    if !unchanged(services, service).await? {
+        return Ok(false);
+    }
+    delete(slices_api, slice).await?;
+    Ok(true)
+}
+/// # Errors
+async fn delete_if_obsolete(
+    services: &Api<Service>,
+    slices_api: &Api<EndpointSlice>,
+    service: &Value,
+    slice: &Value,
+    names: &BTreeSet<&str>,
+) -> Result<bool, Error> {
+    let name = text(&slice["metadata"], "name")?;
+    if !slice_obsolete(slice, service, names, name) {
+        return Ok(true);
+    }
+    delete_obsolete_slice(services, slices_api, service, slice).await
+}
+/// # Errors
+async fn delete_obsolete(
+    services: &Api<Service>,
+    slices_api: &Api<EndpointSlice>,
+    service: &Value,
+    slices: &[Value],
+    names: &BTreeSet<&str>,
+) -> Result<bool, Error> {
+    for slice in slices {
+        if !delete_if_obsolete(services, slices_api, service, slice, names).await? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+/// # Errors
+async fn publish_desired(
+    services: &Api<Service>,
+    slices_api: &Api<EndpointSlice>,
+    service: &Value,
+    desired: &[Value],
+    slices: &[Value],
+) -> Result<bool, Error> {
+    for value in desired {
+        let name = text(&value["metadata"], "name")?;
+        let existing = slices
+            .iter()
+            .find(|slice| slice["metadata"]["name"] == name);
+        if !ensure_slice(services, slices_api, service, value, existing).await? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+/// # Errors
+struct EndpointSnapshot {
+    service: Value,
+    services: Api<Service>,
+    slices_api: Api<EndpointSlice>,
+    pods: Vec<Value>,
+    slices: Vec<Value>,
+}
+/// # Errors
+async fn load_snapshot(
+    client: &Client,
+    namespace: &str,
+    name: &str,
+) -> Result<Option<EndpointSnapshot>, Error> {
+    let Some(service) = live_service(client, namespace, name).await? else {
+        return Ok(None);
+    };
+    let services = Api::<Service>::namespaced(client.clone(), namespace);
+    let pods = list(&Api::<Pod>::namespaced(client.clone(), namespace)).await?;
+    let slices_api = Api::<EndpointSlice>::namespaced(client.clone(), namespace);
+    let slices = list(&slices_api).await?;
+    Ok(Some(EndpointSnapshot {
+        service,
+        services,
+        slices_api,
+        pods,
+        slices,
+    }))
+}
+fn slice_names(desired: &[Value]) -> BTreeSet<&str> {
+    desired
+        .iter()
+        .filter_map(|slice| slice.pointer("/metadata/name").and_then(Value::as_str))
+        .collect()
+}
+/// # Errors
+async fn reconcile_snapshot(snapshot: EndpointSnapshot) -> Result<(), Error> {
+    let desired = plan(&snapshot.service, &snapshot.pods)?;
+    let names = slice_names(&desired);
+    if !publish_desired(
+        &snapshot.services,
+        &snapshot.slices_api,
+        &snapshot.service,
+        &desired,
+        &snapshot.slices,
+    )
+    .await?
+    {
         return Ok(());
     }
-    let pods = list(&Api::<Pod>::namespaced(client.clone(), namespace)).await?;
-    let slices_api = Api::<EndpointSlice>::namespaced(client, namespace);
-    let slices = list(&slices_api).await?;
-    let desired = plan(&service, &pods)?;
-    let names: BTreeSet<_> = desired
-        .iter()
-        .map(|s| text(&s["metadata"], "name"))
-        .collect::<Result<_, _>>()?;
-    // Publish replacements before collecting obsolete port groups/slices.
-    for value in &desired {
-        let name = text(&value["metadata"], "name")?;
-        if let Some(existing) = slices.iter().find(|s| s["metadata"]["name"] == name) {
-            if !ours(existing, &service) {
-                return Err(Error::Invalid(
-                    "EndpointSlice name is owned by another manager or Service",
-                ));
-            }
-            let mut next = existing.clone();
-            for field in ["addressType", "endpoints", "ports"] {
-                next[field] = value[field].clone();
-            }
-            for label in [MANAGED_BY, SERVICE_NAME] {
-                next["metadata"]["labels"][label] = value["metadata"]["labels"][label].clone();
-            }
-            if next != *existing {
-                if !unchanged(&services, &service).await? {
-                    return Ok(());
-                }
-                replace(&slices_api, &next).await?;
-            }
-        } else {
-            if !unchanged(&services, &service).await? {
-                return Ok(());
-            }
-            let slice: EndpointSlice = serde_json::from_value(value.clone())?;
-            // An ambiguous/create-conflict response ends this cycle. A new LIST
-            // resolves it before retry, instead of guessing ownership or counts.
-            slices_api.create(&PostParams::default(), &slice).await?;
-        }
-    }
-    for slice in &slices {
-        if ours(slice, &service) && !names.contains(text(&slice["metadata"], "name")?) {
-            if !unchanged(&services, &service).await? {
-                return Ok(());
-            }
-            delete(&slices_api, slice).await?;
-        }
-    }
+    delete_obsolete(
+        &snapshot.services,
+        &snapshot.slices_api,
+        &snapshot.service,
+        &snapshot.slices,
+        &names,
+    )
+    .await?;
     Ok(())
 }
+pub async fn endpoints_once(client: Client, namespace: &str, name: &str) -> Result<(), Error> {
+    let Some(snapshot) = load_snapshot(&client, namespace, name).await? else {
+        return Ok(());
+    };
+    reconcile_snapshot(snapshot).await
+}
+/// # Errors
+fn gc_reference<'a>(slice: &'a Value) -> Result<Option<GcRef<'a>>, Error> {
+    if !managed(slice) || values(&slice["metadata"]["ownerReferences"]).count() != 1 {
+        return Ok(None);
+    }
+    let Some(reference) = controller(slice) else {
+        return Ok(None);
+    };
+    if reference["kind"] != "Service" || reference["apiVersion"] != "v1" {
+        return Ok(None);
+    }
+    let (namespace, _, _) = identity(slice)?;
+    Ok(Some((namespace, reference)))
+}
+/// # Errors
+async fn delete_orphan_slice(
+    client: &Client,
+    namespace: &str,
+    slice: &Value,
+    reference: &Value,
+) -> Result<bool, Error> {
+    let service = Api::<Service>::namespaced(client.clone(), namespace)
+        .get_opt(text(reference, "name")?)
+        .await?;
+    if service.is_some_and(|service| service.uid().as_deref() == reference["uid"].as_str()) {
+        return Ok(false);
+    }
+    delete(
+        &Api::<EndpointSlice>::namespaced(client.clone(), namespace),
+        slice,
+    )
+    .await
+}
+/// # Errors
 pub async fn endpoint_gc_once(client: Client) -> Result<usize, Error> {
     let slices = list(&Api::<EndpointSlice>::all(client.clone())).await?;
     let mut removed = 0;
     for slice in slices {
-        if !managed(&slice) || values(&slice["metadata"]["ownerReferences"]).count() != 1 {
-            continue;
-        }
-        let Some(reference) = controller(&slice) else {
+        let Some((namespace, reference)) = gc_reference(&slice)? else {
             continue;
         };
-        if reference["kind"] != "Service" || reference["apiVersion"] != "v1" {
-            continue;
-        }
-        let (namespace, _, _) = identity(&slice)?;
-        let service = Api::<Service>::namespaced(client.clone(), namespace)
-            .get_opt(text(reference, "name")?)
-            .await?;
-        if service.is_some_and(|s| s.uid().as_deref() == reference["uid"].as_str()) {
-            continue;
-        }
-        removed += usize::from(
-            delete(
-                &Api::<EndpointSlice>::namespaced(client.clone(), namespace),
-                &slice,
-            )
-            .await?,
-        );
+        removed += usize::from(delete_orphan_slice(&client, namespace, &slice, reference).await?);
     }
     Ok(removed)
 }
 
+/// # Errors
+fn family_token(value: &Value) -> Result<&'static str, Error> {
+    match value.as_str() {
+        Some("IPv4") => Ok("IPv4"),
+        Some("IPv6") => Ok("IPv6"),
+        _ => Err(Error::Invalid("invalid Service IP family")),
+    }
+}
+/// # Errors
+fn inferred_family(spec: &Value) -> Result<&'static str, Error> {
+    match spec["clusterIP"].as_str() {
+        Some("None") | None => Ok("IPv4"),
+        Some(ip) => {
+            let parsed = ip
+                .parse::<IpAddr>()
+                .map_err(|_| Error::Invalid("invalid Service IP"))?;
+            Ok(if parsed.is_ipv4() { "IPv4" } else { "IPv6" })
+        }
+    }
+}
+/// # Errors
 fn families(service: &Value) -> Result<Vec<&'static str>, Error> {
     let mut out = BTreeSet::new();
     for family in values(&service["spec"]["ipFamilies"]) {
-        out.insert(match family.as_str() {
-            Some("IPv4") => "IPv4",
-            Some("IPv6") => "IPv6",
-            _ => return Err(Error::Invalid("invalid Service IP family")),
-        });
+        out.insert(family_token(family)?);
     }
     if out.is_empty() {
-        match service["spec"]["clusterIP"].as_str() {
-            Some("None") | None => {
-                out.insert("IPv4");
-            }
-            Some(ip) => {
-                out.insert(
-                    if ip
-                        .parse::<IpAddr>()
-                        .map_err(|_| Error::Invalid("invalid Service IP"))?
-                        .is_ipv4()
-                    {
-                        "IPv4"
-                    } else {
-                        "IPv6"
-                    },
-                );
-            }
-        }
+        out.insert(inferred_family(&service["spec"])?);
     }
     Ok(out.into_iter().collect())
 }
@@ -210,6 +408,7 @@ fn selected(service: &Value, p: &Value) -> bool {
             .as_str()
             .is_some_and(|s| !s.is_empty())
 }
+/// # Errors
 fn port_set(service: &Value, pod: Option<&Value>) -> Result<Vec<Value>, Error> {
     let mut ports = vec![];
     for p in values(&service["spec"]["ports"]) {
@@ -261,74 +460,180 @@ fn address(p: &Value, family: &str) -> Option<IpAddr> {
             && !matches!(ip, IpAddr::V4(ip) if ip.is_broadcast() || ip.is_link_local())
             && !matches!(ip, IpAddr::V6(ip) if ip.is_unicast_link_local() || ip.to_ipv4_mapped().is_some()))
 }
-fn plan(service: &Value, pods: &[Value]) -> Result<Vec<Value>, Error> {
-    let (namespace, name, uid) = identity(service)?;
-    if service["spec"]["type"] == "ExternalName"
+struct SliceContext<'a> {
+    namespace: &'a str,
+    name: &'a str,
+    uid: &'a str,
+    family: &'a str,
+    service: &'a Value,
+}
+struct PodEndpoint {
+    key: String,
+    ports: Vec<Value>,
+    endpoint: Value,
+}
+fn pod_health(p: &Value) -> (bool, bool) {
+    let serving =
+        values(&p["status"]["conditions"]).any(|c| c["type"] == "Ready" && c["status"] == "True");
+    (serving, !p["metadata"]["deletionTimestamp"].is_null())
+}
+fn endpoint_ready(service: &Value, serving: bool, terminating: bool) -> bool {
+    service["spec"]["publishNotReadyAddresses"] == true || (serving && !terminating)
+}
+fn attach_hostname(ctx: &SliceContext<'_>, p: &Value, endpoint: &mut Value) {
+    if p["spec"]["subdomain"] == ctx.name
+        && p["spec"]["hostname"]
+            .as_str()
+            .is_some_and(|name| !name.is_empty())
+    {
+        endpoint["hostname"] = p["spec"]["hostname"].clone();
+    }
+}
+/// # Errors
+fn pod_endpoint(ctx: &SliceContext<'_>, p: &Value) -> Result<Option<PodEndpoint>, Error> {
+    let Some(ip) = address(p, ctx.family) else {
+        return Ok(None);
+    };
+    let ports = port_set(ctx.service, Some(p))?;
+    if ports.is_empty() {
+        return Ok(None);
+    }
+    let key = serde_json::to_string(&ports)?;
+    let (_, pod_name, pod_uid) = identity(p)?;
+    let (serving, terminating) = pod_health(p);
+    let ready = endpoint_ready(ctx.service, serving, terminating);
+    let mut endpoint = json!({"addresses":[ip.to_string()],"conditions":{"ready":ready,"serving":serving,"terminating":terminating},"nodeName":p["spec"]["nodeName"],"targetRef":{"apiVersion":"v1","kind":"Pod","namespace":ctx.namespace,"name":pod_name,"uid":pod_uid}});
+    attach_hostname(ctx, p, &mut endpoint);
+    Ok(Some(PodEndpoint {
+        key,
+        ports,
+        endpoint,
+    }))
+}
+/// # Errors
+fn group_pods(ctx: &SliceContext<'_>, pods: &[Value]) -> Result<EndpointGroups, Error> {
+    let mut groups: EndpointGroups = BTreeMap::new();
+    for p in pods.iter().filter(|p| selected(ctx.service, p)) {
+        let Some(entry) = pod_endpoint(ctx, p)? else {
+            continue;
+        };
+        groups
+            .entry(entry.key)
+            .or_insert_with(|| (entry.ports, vec![]))
+            .1
+            .push(entry.endpoint);
+    }
+    Ok(groups)
+}
+impl SliceContext<'_> {
+    /// # Errors
+    fn slice(
+        &self,
+        key: &str,
+        ports: &[Value],
+        endpoints: &[Value],
+        chunk: usize,
+    ) -> Result<Value, Error> {
+        let hash = format!(
+            "{:x}",
+            Sha256::digest(serde_json::to_vec(&json!([
+                self.uid,
+                self.family,
+                key,
+                chunk
+            ]))?)
+        );
+        let prefix = self
+            .name
+            .get(..self.name.len().min(34))
+            .unwrap_or("service")
+            .trim_end_matches(['-', '.']);
+        let slice_name = format!("{prefix}-{}", &hash[..20]);
+        let start = chunk * SLICE_SIZE;
+        let end = (start + SLICE_SIZE).min(endpoints.len());
+        let selected = endpoints.get(start..end).unwrap_or_default();
+        Ok(
+            json!({"apiVersion":"discovery.k8s.io/v1","kind":"EndpointSlice","metadata":{"namespace":self.namespace,"name":slice_name,"labels":{SERVICE_NAME:self.name,MANAGED_BY:MANAGER},"ownerReferences":[owner(self.service)]},"addressType":self.family,"ports":ports,"endpoints":selected}),
+        )
+    }
+    /// # Errors
+    fn group_slices(
+        &self,
+        key: &str,
+        ports: &[Value],
+        endpoints: Vec<Value>,
+    ) -> Result<Vec<Value>, Error> {
+        let mut endpoints = endpoints;
+        endpoints.sort_by_key(|e| {
+            (
+                e["targetRef"]["uid"].to_string(),
+                e["addresses"].to_string(),
+            )
+        });
+        let mut slices = Vec::new();
+        for chunk in 0..endpoints.len().div_ceil(SLICE_SIZE).max(1) {
+            slices.push(self.slice(key, ports, &endpoints, chunk)?);
+        }
+        Ok(slices)
+    }
+}
+/// # Errors
+fn groups_to_slices(ctx: &SliceContext<'_>, groups: EndpointGroups) -> Result<Vec<Value>, Error> {
+    let mut slices = Vec::new();
+    for (key, (ports, endpoints)) in groups {
+        slices.extend(ctx.group_slices(&key, &ports, endpoints)?);
+    }
+    Ok(slices)
+}
+/// # Errors
+fn empty_group(ctx: &SliceContext<'_>) -> Result<SliceSeed, Error> {
+    let ports = port_set(ctx.service, None)?;
+    let key = serde_json::to_string(&ports)?;
+    Ok((key, (ports, vec![])))
+}
+/// # Errors
+fn plan_family(ctx: &SliceContext<'_>, pods: &[Value]) -> Result<Vec<Value>, Error> {
+    let mut groups = group_pods(ctx, pods)?;
+    if groups.is_empty() {
+        let (key, group) = empty_group(ctx)?;
+        groups.insert(key, group);
+    }
+    groups_to_slices(ctx, groups)
+}
+fn skip_plan(service: &Value) -> bool {
+    service["spec"]["type"] == "ExternalName"
         || service["spec"]["selector"]
             .as_object()
-            .is_none_or(|s| s.is_empty())
-    {
+            .is_none_or(|selector| selector.is_empty())
+}
+/// # Errors
+fn collect_slices(
+    service: &Value,
+    pods: &[Value],
+    namespace: &str,
+    name: &str,
+    uid: &str,
+) -> Result<Vec<Value>, Error> {
+    let mut desired = Vec::new();
+    for family in families(service)? {
+        let ctx = SliceContext {
+            namespace,
+            name,
+            uid,
+            family,
+            service,
+        };
+        desired.extend(plan_family(&ctx, pods)?);
+    }
+    Ok(desired)
+}
+/// # Errors
+fn plan(service: &Value, pods: &[Value]) -> Result<Vec<Value>, Error> {
+    let (namespace, name, uid) = identity(service)?;
+    if skip_plan(service) {
         return Ok(vec![]);
     }
-    let mut desired = vec![];
-    for family in families(service)? {
-        let mut groups: BTreeMap<String, (Vec<Value>, Vec<Value>)> = BTreeMap::new();
-        for p in pods.iter().filter(|p| selected(service, p)) {
-            let Some(ip) = address(p, family) else {
-                continue;
-            };
-            let ports = port_set(service, Some(p))?;
-            if ports.is_empty() {
-                continue;
-            }
-            let group = serde_json::to_string(&ports)?;
-            let (_, pod_name, pod_uid) = identity(p)?;
-            let serving = values(&p["status"]["conditions"])
-                .any(|c| c["type"] == "Ready" && c["status"] == "True");
-            let terminating = !p["metadata"]["deletionTimestamp"].is_null();
-            let ready =
-                service["spec"]["publishNotReadyAddresses"] == true || (serving && !terminating);
-            let mut endpoint = json!({"addresses":[ip.to_string()],"conditions":{"ready":ready,"serving":serving,"terminating":terminating},"nodeName":p["spec"]["nodeName"],"targetRef":{"apiVersion":"v1","kind":"Pod","namespace":namespace,"name":pod_name,"uid":pod_uid}});
-            if p["spec"]["subdomain"] == name
-                && p["spec"]["hostname"]
-                    .as_str()
-                    .is_some_and(|s| !s.is_empty())
-            {
-                endpoint["hostname"] = p["spec"]["hostname"].clone();
-            }
-            groups
-                .entry(group)
-                .or_insert_with(|| (ports, vec![]))
-                .1
-                .push(endpoint);
-        }
-        if groups.is_empty() {
-            let ports = port_set(service, None)?;
-            groups.insert(serde_json::to_string(&ports)?, (ports, vec![]));
-        }
-        for (key, (ports, mut endpoints)) in groups {
-            endpoints.sort_by_key(|e| {
-                (
-                    e["targetRef"]["uid"].to_string(),
-                    e["addresses"].to_string(),
-                )
-            });
-            // Keep one empty slice to advertise the Service's family/ports.
-            for chunk in 0..endpoints.len().div_ceil(SLICE_SIZE).max(1) {
-                let hash = format!(
-                    "{:x}",
-                    Sha256::digest(serde_json::to_vec(&json!([uid, family, key, chunk]))?)
-                );
-                let prefix = name
-                    .get(..name.len().min(34))
-                    .unwrap_or("service")
-                    .trim_end_matches(['-', '.']);
-                let slice_name = format!("{prefix}-{}", &hash[..20]);
-                let start = chunk * SLICE_SIZE;
-                desired.push(json!({"apiVersion":"discovery.k8s.io/v1","kind":"EndpointSlice","metadata":{"namespace":namespace,"name":slice_name,"labels":{SERVICE_NAME:name,MANAGED_BY:MANAGER},"ownerReferences":[owner(service)]},"addressType":family,"ports":ports,"endpoints":endpoints[start..endpoints.len().min(start+SLICE_SIZE)]}));
-            }
-        }
-    }
+    let desired = collect_slices(service, pods, namespace, name, uid)?;
     if desired.len() > LIMIT as usize {
         return Err(Error::Invalid("too many desired EndpointSlices"));
     }
@@ -345,6 +650,7 @@ mod tests {
         json!({"apiVersion":"v1","kind":"Pod","metadata":{"name":format!("web-{n}"),"namespace":"default","uid":format!("pod-{n:04}"),"labels":{"app":"web"}},"spec":{"nodeName":"worker","containers":[{"ports":[{"name":"http","containerPort":8080}]}]},"status":{"phase":"Running","podIP":format!("10.42.2.{}",n%250+1),"conditions":[{"type":"Ready","status":"True"}]}})
     }
     #[test]
+    /// # Panics
     fn endpoint_slices_partition_stably_at_one_hundred_and_preserve_ownership() {
         let service = service();
         let pods: Vec<_> = (0..201).map(pod).collect();
@@ -377,6 +683,7 @@ mod tests {
         assert!(!ours(&stolen, &service));
     }
     #[test]
+    /// # Panics
     fn endpoint_conditions_ports_families_and_selection_follow_pod_state() {
         let mut s = service();
         s["spec"]["ipFamilies"] = json!(["IPv4", "IPv6"]);
@@ -438,5 +745,307 @@ mod tests {
         s["spec"]["selector"] = json!({"app":"web"});
         s["spec"]["type"] = json!("ExternalName");
         assert!(plan(&s, &[pod(0)]).unwrap().is_empty());
+    }
+}
+
+#[cfg(test)]
+mod api_tests {
+    use super::*;
+    use crate::test_support::{list, set_path, MockApi};
+    use serde_json::{json, Value};
+
+    fn service() -> Value {
+        json!({
+            "apiVersion":"v1","kind":"Service",
+            "metadata":{"name":"web","namespace":"default","uid":"svc-uid","resourceVersion":"5"},
+            "spec":{"clusterIP":"10.43.0.5","selector":{"app":"web"},"ports":[{"name":"http","port":80,"targetPort":"http"}]}
+        })
+    }
+    fn ready_pod() -> Value {
+        json!({
+            "apiVersion":"v1","kind":"Pod",
+            "metadata":{"name":"web-1","namespace":"default","uid":"pod-uid","labels":{"app":"web"}},
+            "spec":{"nodeName":"worker","containers":[{"name":"web","ports":[{"name":"http","containerPort":8080}]}]},
+            "status":{"phase":"Running","podIP":"10.42.2.1","conditions":[{"type":"Ready","status":"True"}]}
+        })
+    }
+    #[test]
+    /// # Panics
+    fn families_and_plan_edge_cases_are_explicit() {
+        assert_eq!(families(&json!({"spec":{}})).unwrap(), vec!["IPv4"]);
+        assert_eq!(
+            families(&json!({"spec":{"clusterIP":"None"}})).unwrap(),
+            vec!["IPv4"]
+        );
+        assert_eq!(
+            families(&json!({"spec":{"clusterIP":"10.43.0.5"}})).unwrap(),
+            vec!["IPv4"]
+        );
+        assert_eq!(
+            families(&json!({"spec":{"clusterIP":"fd00::1"}})).unwrap(),
+            vec!["IPv6"]
+        );
+        assert!(families(&json!({"spec":{"clusterIP":"bad"}})).is_err());
+        assert!(families(&json!({"spec":{"ipFamilies":["BAD"]}})).is_err());
+        assert!(skip_plan(&json!({"spec":{"type":"ExternalName"}})));
+        assert!(skip_plan(&json!({"spec":{"selector":{}}})));
+        assert!(!skip_plan(&service()));
+        assert!(port_set(&service(), None)
+            .unwrap()
+            .first()
+            .unwrap_or(&Value::Null)
+            .get("port")
+            .unwrap_or(&Value::Null)
+            .is_null());
+        let numeric = json!({"spec":{"ports":[{"port":80}]}});
+        assert_eq!(
+            port_set(&numeric, None)
+                .unwrap()
+                .first()
+                .unwrap_or(&Value::Null)
+                .get("port")
+                .unwrap_or(&Value::Null),
+            80
+        );
+        let mut named_missing = service();
+        set_path(
+            &mut named_missing,
+            "/spec/ports/0/targetPort",
+            json!("missing"),
+        );
+        assert!(port_set(&named_missing, Some(&ready_pod()))
+            .unwrap()
+            .is_empty());
+        set_path(&mut named_missing, "/spec/ports/0/protocol", json!("BAD"));
+        assert!(port_set(&named_missing, Some(&ready_pod())).is_err());
+        let mut bad_port = service();
+        set_path(&mut bad_port, "/spec/ports/0/targetPort", json!(0));
+        assert!(port_set(&bad_port, None).is_err());
+        let mut bad_target = service();
+        let port = bad_target
+            .pointer_mut("/spec/ports/0")
+            .unwrap()
+            .as_object_mut()
+            .unwrap();
+        port.remove("targetPort");
+        port.remove("port");
+        assert!(port_set(&bad_target, None).is_err());
+        let mut app = service();
+        set_path(&mut app, "/spec/ports/0/appProtocol", json!("http"));
+        assert_eq!(
+            port_set(&app, None)
+                .unwrap()
+                .first()
+                .unwrap_or(&Value::Null)
+                .get("appProtocol")
+                .unwrap_or(&Value::Null),
+            "http"
+        );
+    }
+    #[tokio::test]
+    /// # Panics
+    async fn endpoints_once_creates_updates_and_gc_removes_orphaned_slices() {
+        let api = MockApi::start().await;
+        let service = service();
+        let pods = vec![ready_pod()];
+        let desired = plan(&service, &pods).unwrap();
+        let slice = desired.first().unwrap_or(&Value::Null).clone();
+        let slice_name = slice
+            .get("metadata")
+            .unwrap_or(&Value::Null)
+            .get("name")
+            .unwrap_or(&Value::Null)
+            .as_str()
+            .unwrap();
+        api.route(
+            "GET",
+            "/api/v1/namespaces/default/services/web",
+            200,
+            service.clone(),
+        );
+        api.route(
+            "GET",
+            "/api/v1/namespaces/default/pods",
+            200,
+            list(pods.clone(), "5"),
+        );
+        api.route(
+            "GET",
+            "/apis/discovery.k8s.io/v1/namespaces/default/endpointslices",
+            200,
+            list(vec![], "5"),
+        );
+        api.route(
+            "POST",
+            "/apis/discovery.k8s.io/v1/namespaces/default/endpointslices",
+            201,
+            slice.clone(),
+        );
+        endpoints_once(api.client.clone(), "default", "web")
+            .await
+            .unwrap();
+        assert!(api
+            .requests()
+            .iter()
+            .any(|(method, path, _)| method == "POST" && path.ends_with("/endpointslices")));
+
+        let mut stale = slice.clone();
+        set_path(&mut stale, "/metadata/name", json!("stale"));
+        set_path(&mut stale, "/metadata/uid", json!("stale-uid"));
+        set_path(&mut stale, "/metadata/resourceVersion", json!("1"));
+        let mut existing = slice.clone();
+        set_path(&mut existing, "/metadata/uid", json!("existing-uid"));
+        set_path(&mut existing, "/metadata/resourceVersion", json!("1"));
+        let labels = stale
+            .pointer_mut("/metadata/labels")
+            .unwrap()
+            .as_object_mut()
+            .unwrap();
+        labels.insert(MANAGED_BY.into(), json!(MANAGER));
+        labels.insert(SERVICE_NAME.into(), json!("web"));
+        set_path(
+            &mut stale,
+            "/metadata/ownerReferences",
+            json!([owner(&service)]),
+        );
+        api.route(
+            "GET",
+            "/apis/discovery.k8s.io/v1/namespaces/default/endpointslices",
+            200,
+            list(vec![existing, stale.clone()], "5"),
+        );
+        api.route(
+            "PUT",
+            &format!("/apis/discovery.k8s.io/v1/namespaces/default/endpointslices/{slice_name}"),
+            200,
+            slice.clone(),
+        );
+        api.route(
+            "DELETE",
+            "/apis/discovery.k8s.io/v1/namespaces/default/endpointslices/stale",
+            200,
+            json!({"kind":"Status","status":"Success","code":200}),
+        );
+        let mut changed = service.clone();
+        set_path(&mut changed, "/resourceVersion", json!("6"));
+        api.route(
+            "GET",
+            "/api/v1/namespaces/default/services/web",
+            200,
+            changed,
+        );
+        let mut new_pod = ready_pod();
+        set_path(&mut new_pod, "/status/podIP", json!("10.42.2.2"));
+        set_path(&mut new_pod, "/metadata/uid", json!("pod-uid-2"));
+        api.route(
+            "GET",
+            "/api/v1/namespaces/default/pods",
+            200,
+            list(vec![ready_pod(), new_pod], "6"),
+        );
+        endpoints_once(api.client.clone(), "default", "web")
+            .await
+            .unwrap();
+        assert!(api
+            .requests()
+            .iter()
+            .any(|(method, path, _)| method == "DELETE" && path.ends_with("/stale")));
+
+        let mut orphan = stale;
+        set_path(&mut orphan, "/metadata/name", json!("orphan"));
+        set_path(
+            &mut orphan,
+            "/metadata/ownerReferences/0/uid",
+            json!("old-service"),
+        );
+        let mut owned = slice;
+        set_path(&mut owned, "/metadata/name", json!("keep"));
+        api.route(
+            "GET",
+            "/apis/discovery.k8s.io/v1/endpointslices",
+            200,
+            list(vec![orphan.clone(), owned], "7"),
+        );
+        api.route(
+            "GET",
+            "/api/v1/namespaces/default/services/web",
+            404,
+            json!({"kind":"Status","status":"Failure","code":404,"reason":"NotFound","message":"not found"}),
+        );
+        api.route(
+            "GET",
+            "/api/v1/namespaces/default/services/ghost",
+            200,
+            json!({"apiVersion":"v1","kind":"Service","metadata":{"name":"ghost","namespace":"default","uid":"ghost-uid"}}),
+        );
+        owned = orphan.clone();
+        set_path(&mut owned, "/metadata/name", json!("ghost-owned"));
+        set_path(
+            &mut owned,
+            "/metadata/ownerReferences/0/name",
+            json!("ghost"),
+        );
+        set_path(
+            &mut owned,
+            "/metadata/ownerReferences/0/uid",
+            json!("ghost-uid"),
+        );
+        api.route(
+            "GET",
+            "/apis/discovery.k8s.io/v1/endpointslices",
+            200,
+            list(vec![orphan.clone(), owned], "7"),
+        );
+        api.route(
+            "DELETE",
+            "/apis/discovery.k8s.io/v1/namespaces/default/endpointslices/orphan",
+            200,
+            json!({"kind":"Status","status":"Success","code":200}),
+        );
+        assert_eq!(endpoint_gc_once(api.client.clone()).await.unwrap(), 1);
+        assert!(api
+            .requests()
+            .iter()
+            .any(|(method, path, _)| method == "DELETE" && path.ends_with("/orphan")));
+    }
+    #[test]
+    /// # Panics
+    fn gc_reference_filters_foreign_and_invalid_slices() {
+        let base = json!({
+            "metadata":{"namespace":"default","name":"slice","uid":"slice-uid","labels":{MANAGED_BY:MANAGER},"ownerReferences":[{"apiVersion":"v1","kind":"Service","name":"web","uid":"u1","controller":true}]}
+        });
+        assert!(gc_reference(&base).unwrap().is_some());
+        let mut unmanaged = base.clone();
+        set_path(&mut unmanaged, "/metadata/labels", json!({}));
+        assert!(gc_reference(&unmanaged).unwrap().is_none());
+        let mut extra = base.clone();
+        extra
+            .pointer_mut("/metadata/ownerReferences")
+            .unwrap()
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"kind":"Service","uid":"u2","apiVersion":"v1"}));
+        assert!(gc_reference(&extra).unwrap().is_none());
+        let mut wrong_kind = base.clone();
+        set_path(
+            &mut wrong_kind,
+            "/metadata/ownerReferences/0/kind",
+            json!("Pod"),
+        );
+        assert!(gc_reference(&wrong_kind).unwrap().is_none());
+        let mut wrong_api = base.clone();
+        set_path(
+            &mut wrong_api,
+            "/metadata/ownerReferences/0/apiVersion",
+            json!("v2"),
+        );
+        assert!(gc_reference(&wrong_api).unwrap().is_none());
+        let mut non_controller = base;
+        set_path(
+            &mut non_controller,
+            "/metadata/ownerReferences/0/controller",
+            json!(false),
+        );
+        assert!(gc_reference(&non_controller).unwrap().is_none());
     }
 }

@@ -3,6 +3,7 @@ use futures_util::StreamExt;
 use kube::runtime::{controller::Action, watcher, Controller};
 use std::sync::Arc;
 
+/// # Errors
 pub async fn run_replicaset_controller(client: Client) -> Result<(), Error> {
     Controller::new(
         Api::<ReplicaSet>::all(client.clone()),
@@ -18,7 +19,7 @@ pub async fn run_replicaset_controller(client: Client) -> Result<(), Error> {
                 &rs.name_any(),
             )
             .await?;
-            Ok(Action::requeue(Duration::from_secs(2)))
+            Ok(Action::requeue(Duration::from_secs(300)))
         },
         |_, _: &Error, _| Action::requeue(Duration::from_secs(5)),
         Arc::new(client),
@@ -31,36 +32,241 @@ pub async fn run_replicaset_controller(client: Client) -> Result<(), Error> {
     .await;
     Err(Error::Stopped)
 }
-pub async fn replicaset_once(client: Client, namespace: &str, name: &str) -> Result<(), Error> {
-    let api = Api::<ReplicaSet>::namespaced(client.clone(), namespace);
+fn fully_labeled(rs: &Value, p: &Value) -> bool {
+    rs["spec"]["template"]["metadata"]["labels"]
+        .as_object()
+        .is_none_or(|labels| labels.iter().all(|(k, v)| p["metadata"]["labels"][k] == *v))
+}
+fn replicaset_status(rs: &Value, selected: &[&Value], minimum: i64) -> Value {
+    json!({
+        "observedGeneration": rs["metadata"]["generation"],
+        "replicas": selected.len(),
+        "fullyLabeledReplicas": selected.iter().filter(|p| fully_labeled(rs, p)).count(),
+        "readyReplicas": selected.iter().filter(|p| ready(p)).count(),
+        "availableReplicas": selected.iter().filter(|p| available(p, minimum)).count()
+    })
+}
+fn failure_status(rs: &Value, error: &Error) -> Value {
+    json!([condition(
+        &rs["status"],
+        ConditionSpec {
+            kind: "ReplicaFailure",
+            status: "True",
+            reason: "FailedManageReplicas",
+            message: &failure(error),
+            update: false,
+            deployment: false,
+        }
+    )])
+}
+/// # Errors
+async fn live_set(api: &Api<ReplicaSet>, name: &str) -> Result<Option<Value>, Error> {
     let Some(rs) = api.get_opt(name).await? else {
-        return Ok(());
+        return Ok(None);
     };
     let rs = serde_json::to_value(rs)?;
-    if !active(&rs) {
+    Ok(if active(&rs) { Some(rs) } else { None })
+}
+/// # Errors
+pub async fn replicaset_once(client: Client, namespace: &str, name: &str) -> Result<(), Error> {
+    let api = Api::<ReplicaSet>::namespaced(client.clone(), namespace);
+    let Some(rs) = live_set(&api, name).await? else {
         return Ok(());
-    }
+    };
     let pods_api = Api::<Pod>::namespaced(client, namespace);
     let mut pods = list(&pods_api).await?;
     let result = sync(&api, &pods_api, &rs, &mut pods).await;
     let selected: Vec<_> = pods.iter().filter(|p| owned(p, &rs) && active(p)).collect();
     let minimum = minimum_ready(&rs).unwrap_or(0);
-    let mut desired = json!({"observedGeneration":rs["metadata"]["generation"],"replicas":selected.len(),"fullyLabeledReplicas":selected.iter().filter(|p|rs["spec"]["template"]["metadata"]["labels"].as_object().is_none_or(|labels|labels.iter().all(|(k,v)|p["metadata"]["labels"][k]==*v))).count(),"readyReplicas":selected.iter().filter(|p|ready(p)).count(),"availableReplicas":selected.iter().filter(|p|available(p,minimum)).count()});
+    let mut desired = replicaset_status(&rs, &selected, minimum);
     if let Err(error) = &result {
-        desired["conditions"] = json!([condition(
-            &rs["status"],
-            ConditionSpec {
-                kind: "ReplicaFailure",
-                status: "True",
-                reason: "FailedManageReplicas",
-                message: &failure(error),
-                update: false,
-                deployment: false,
-            }
-        )]);
+        desired["conditions"] = failure_status(&rs, error);
     }
     status(&api, &rs, desired).await?;
     result
+}
+fn orphan_pod(p: &Value) -> bool {
+    !values(&p["metadata"]["ownerReferences"]).any(|o| o["controller"] == true)
+}
+fn ownership_needed(ours: bool, matching: bool, orphan: bool) -> bool {
+    (ours && !matching) || (orphan && matching)
+}
+fn updated_pod_owners(rs: &Value, p: &Value, orphan: bool, matching: bool) -> Value {
+    let mut refs = p["metadata"]["ownerReferences"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    refs.retain(|o| o["uid"] != rs["metadata"]["uid"]);
+    if orphan && matching {
+        refs.push(owner(rs));
+    }
+    let mut updated = p.clone();
+    updated["metadata"]["ownerReferences"] = refs.into();
+    updated
+}
+fn ownership_change(rs: &Value, p: &Value) -> Option<Value> {
+    let matching = matches(&rs["spec"]["selector"], &p["metadata"]["labels"]);
+    let ours = owned(p, rs);
+    let orphan = orphan_pod(p);
+    if !ownership_needed(ours, matching, orphan) {
+        return None;
+    }
+    Some(updated_pod_owners(rs, p, orphan, matching))
+}
+/// # Errors
+async fn reconcile_pod_ownership(
+    api: &Api<ReplicaSet>,
+    pods_api: &Api<Pod>,
+    rs: &Value,
+    pods: &mut [Value],
+) -> Result<bool, Error> {
+    // Claim matching orphans and release our mismatches with CAS; never steal another controller's Pod.
+    for p in pods.iter_mut().filter(|p| active(p)) {
+        let Some(updated) = ownership_change(rs, p) else {
+            continue;
+        };
+        if !live(api, rs).await? {
+            return Ok(true);
+        }
+        replace(pods_api, &updated).await?;
+        // Re-list next cycle before acting on adoption/release results.
+        return Ok(true);
+    }
+    Ok(false)
+}
+/// # Errors
+fn new_pod(rs: &Value, meta: &Value, template: &Value) -> Result<Pod, Error> {
+    let name = text(&rs["metadata"], "name")?;
+    let mut metadata = meta.clone();
+    metadata["generateName"] = format!("{}-", &name[..name.len().min(54)]).into();
+    metadata["namespace"] = rs["metadata"]["namespace"].clone();
+    metadata["ownerReferences"] = json!([owner(rs)]);
+    Ok(serde_json::from_value(
+        json!({"metadata":metadata,"spec":template["spec"]}),
+    )?)
+}
+/// # Errors
+async fn create_one_pod(
+    api: &Api<ReplicaSet>,
+    pods_api: &Api<Pod>,
+    rs: &Value,
+    pods: &mut Vec<Value>,
+    meta: &Value,
+) -> Result<bool, Error> {
+    if !live(api, rs).await? {
+        return Ok(false);
+    }
+    create_pod_now(pods_api, rs, pods, meta).await?;
+    Ok(true)
+}
+/// # Errors
+async fn create_pod_now(
+    pods_api: &Api<Pod>,
+    rs: &Value,
+    pods: &mut Vec<Value>,
+    meta: &Value,
+) -> Result<(), Error> {
+    let pod = new_pod(rs, meta, &rs["spec"]["template"])?;
+    let created = pods_api.create(&PostParams::default(), &pod).await?;
+    pods.push(serde_json::to_value(created)?);
+    Ok(())
+}
+/// # Errors
+async fn create_missing_pods(
+    api: &Api<ReplicaSet>,
+    pods_api: &Api<Pod>,
+    rs: &Value,
+    pods: &mut Vec<Value>,
+    desired: usize,
+    meta: &Value,
+) -> Result<(), Error> {
+    let selected = pods.iter().filter(|p| owned(p, rs) && active(p)).count();
+    let count = desired.saturating_sub(selected).min(BURST);
+    for _ in 0..count {
+        if !create_one_pod(api, pods_api, rs, pods, meta).await? {
+            break;
+        }
+    }
+    Ok(())
+}
+fn deletion_key(p: &Value) -> (bool, bool, std::cmp::Reverse<String>, String) {
+    (
+        ready(p),
+        p["spec"]["nodeName"]
+            .as_str()
+            .is_some_and(|s| !s.is_empty()),
+        std::cmp::Reverse(
+            p["metadata"]["creationTimestamp"]
+                .as_str()
+                .unwrap_or("")
+                .to_owned(),
+        ),
+        p["metadata"]["uid"].as_str().unwrap_or("").to_owned(),
+    )
+}
+fn excess_pods(rs: &Value, pods: &[Value], desired: usize) -> Vec<Value> {
+    let mut selected: Vec<_> = pods
+        .iter()
+        .filter(|p| owned(p, rs) && active(p))
+        .cloned()
+        .collect();
+    selected.sort_by_key(deletion_key);
+    let count = selected.len().saturating_sub(desired).min(BURST);
+    selected.into_iter().take(count).collect()
+}
+/// # Errors
+async fn delete_excess_one(
+    api: &Api<ReplicaSet>,
+    pods_api: &Api<Pod>,
+    rs: &Value,
+    pod: &Value,
+) -> Result<bool, Error> {
+    if !live(api, rs).await? {
+        return Ok(false);
+    }
+    delete(pods_api, pod).await?;
+    Ok(true)
+}
+/// # Errors
+async fn delete_excess_pods(
+    api: &Api<ReplicaSet>,
+    pods_api: &Api<Pod>,
+    rs: &Value,
+    pods: &mut Vec<Value>,
+    desired: usize,
+) -> Result<(), Error> {
+    for pod in excess_pods(rs, pods, desired) {
+        if !delete_excess_one(api, pods_api, rs, &pod).await? {
+            break;
+        }
+    }
+    *pods = list(pods_api).await?;
+    Ok(())
+}
+/// # Errors
+/// # Errors
+fn prepare_sync(rs: &Value) -> Result<(usize, Value), Error> {
+    let desired = replicas(rs)? as usize;
+    minimum_ready(rs)?;
+    let meta = template_metadata(&rs["spec"]["template"])?;
+    Ok((desired, meta))
+}
+/// # Errors
+async fn adjust_replicas(
+    api: &Api<ReplicaSet>,
+    pods_api: &Api<Pod>,
+    rs: &Value,
+    pods: &mut Vec<Value>,
+    desired: usize,
+    meta: &Value,
+) -> Result<(), Error> {
+    let selected = pods.iter().filter(|p| owned(p, rs) && active(p)).count();
+    if selected < desired {
+        create_missing_pods(api, pods_api, rs, pods, desired, meta).await?;
+    } else if selected > desired {
+        delete_excess_pods(api, pods_api, rs, pods, desired).await?;
+    }
+    Ok(())
 }
 async fn sync(
     api: &Api<ReplicaSet>,
@@ -68,77 +274,246 @@ async fn sync(
     rs: &Value,
     pods: &mut Vec<Value>,
 ) -> Result<(), Error> {
-    let desired = replicas(rs)? as usize;
-    minimum_ready(rs)?;
-    let template = &rs["spec"]["template"];
-    let meta = template_metadata(template)?;
-    // Claim matching orphans and release our mismatches with CAS; never steal another controller's Pod.
-    for p in pods.iter_mut().filter(|p| active(p)) {
-        let matches = matches(&rs["spec"]["selector"], &p["metadata"]["labels"]);
-        let ours = owned(p, rs);
-        let orphan = !values(&p["metadata"]["ownerReferences"]).any(|o| o["controller"] == true);
-        if (ours && !matches) || (orphan && matches) {
-            if !live(api, rs).await? {
-                return Ok(());
-            }
-            let mut refs = p["metadata"]["ownerReferences"]
-                .as_array()
-                .cloned()
-                .unwrap_or_default();
-            refs.retain(|o| o["uid"] != rs["metadata"]["uid"]);
-            if orphan && matches {
-                refs.push(owner(rs));
-            }
-            p["metadata"]["ownerReferences"] = refs.into();
-            replace(pods_api, p).await?;
-            // Re-list next cycle before acting on adoption/release results.
-            return Ok(());
-        }
+    let (desired, meta) = prepare_sync(rs)?;
+    if reconcile_pod_ownership(api, pods_api, rs, pods).await? {
+        return Ok(());
     }
-    let mut selected: Vec<_> = pods
-        .iter()
-        .filter(|p| owned(p, rs) && active(p))
-        .cloned()
-        .collect();
-    if selected.len() < desired {
-        for _ in 0..(desired - selected.len()).min(BURST) {
-            if !live(api, rs).await? {
-                break;
-            }
-            let mut metadata = meta.clone();
-            let name = text(&rs["metadata"], "name")?;
-            metadata["generateName"] = format!("{}-", &name[..name.len().min(54)]).into();
-            metadata["namespace"] = rs["metadata"]["namespace"].clone();
-            metadata["ownerReferences"] = json!([owner(rs)]);
-            let pod: Pod =
-                serde_json::from_value(json!({"metadata":metadata,"spec":template["spec"]}))?;
-            let created = pods_api.create(&PostParams::default(), &pod).await?;
-            pods.push(serde_json::to_value(created)?);
-        }
-    } else if selected.len() > desired {
-        selected.sort_by_key(|p| {
-            (
-                ready(p),
-                p["spec"]["nodeName"]
-                    .as_str()
-                    .is_some_and(|s| !s.is_empty()),
-                std::cmp::Reverse(
-                    p["metadata"]["creationTimestamp"]
-                        .as_str()
-                        .unwrap_or("")
-                        .to_owned(),
-                ),
-                p["metadata"]["uid"].as_str().unwrap_or("").to_owned(),
-            )
-        });
-        for pod in selected.iter().take((selected.len() - desired).min(BURST)) {
-            if !live(api, rs).await? {
-                break;
-            }
-            delete(pods_api, pod).await?;
-            // Status is refreshed from API below; conflicts cannot count as deletion.
-        }
-        *pods = list(pods_api).await?;
+    adjust_replicas(api, pods_api, rs, pods, desired, &meta).await
+}
+
+#[cfg(test)]
+mod api_tests {
+    use super::*;
+    use crate::test_support::{list, set_path, MockApi};
+    use serde_json::{json, Value};
+
+    fn replicaset(replicas: i64) -> Value {
+        json!({
+            "apiVersion":"apps/v1","kind":"ReplicaSet",
+            "metadata":{"name":"web","namespace":"default","uid":"rs-uid","resourceVersion":"1","generation":1,"labels":{"app":"web"}},
+            "spec":{"replicas":replicas,"selector":{"matchLabels":{"app":"web"}},"template":{"metadata":{"labels":{"app":"web"}},"spec":{"containers":[]}}}
+        })
     }
-    Ok(())
+    fn pod(name: &str, owner: bool) -> Value {
+        let owners = if owner {
+            json!([{"apiVersion":"apps/v1","kind":"ReplicaSet","name":"web","uid":"rs-uid","controller":true}])
+        } else {
+            json!([])
+        };
+        json!({
+            "apiVersion":"v1","kind":"Pod",
+            "metadata":{"name":name,"namespace":"default","uid":format!("{name}-uid"),"resourceVersion":"1","labels":{"app":"web"},"ownerReferences":owners,"creationTimestamp":"2026-01-01T00:00:00Z"},
+            "spec":{"nodeName":"worker"},
+            "status":{"phase":"Running","conditions":[{"type":"Ready","status":"True","lastTransitionTime":"2020-01-01T00:00:00Z"}]}
+        })
+    }
+    #[test]
+    /// # Panics
+    fn ownership_status_and_new_pod_helpers_cover_branches() {
+        let rs = replicaset(1);
+        let orphan = pod("orphan", false);
+        assert!(orphan_pod(&orphan));
+        let changed = ownership_change(&rs, &orphan).unwrap();
+        assert_eq!(
+            changed
+                .get("metadata")
+                .unwrap_or(&Value::Null)
+                .get("ownerReferences")
+                .unwrap_or(&Value::Null)
+                .get(0)
+                .unwrap_or(&Value::Null)
+                .get("uid")
+                .unwrap_or(&Value::Null),
+            "rs-uid"
+        );
+        let mut mismatch = pod("mismatch", true);
+        set_path(&mut mismatch, "/metadata/labels", json!({"app":"other"}));
+        let changed = ownership_change(&rs, &mismatch).unwrap();
+        assert!(changed
+            .get("metadata")
+            .unwrap_or(&Value::Null)
+            .get("ownerReferences")
+            .unwrap_or(&Value::Null)
+            .as_array()
+            .unwrap()
+            .is_empty());
+        let mut foreign = pod("other", true);
+        set_path(&mut foreign, "/metadata/labels", json!({"app":"other"}));
+        set_path(
+            &mut foreign,
+            "/metadata/ownerReferences/0/uid",
+            json!("other-uid"),
+        );
+        assert!(ownership_change(&rs, &foreign).is_none());
+        let mut selected = vec![&orphan];
+        let status = replicaset_status(&rs, &selected, 0);
+        assert_eq!(status.get("replicas").unwrap_or(&Value::Null), 1);
+        assert_eq!(status.get("readyReplicas").unwrap_or(&Value::Null), 1);
+        assert_eq!(status.get("availableReplicas").unwrap_or(&Value::Null), 1);
+        selected.clear();
+        let status = replicaset_status(&rs, &selected, 0);
+        assert_eq!(status.get("replicas").unwrap_or(&Value::Null), 0);
+        assert!(deletion_key(&orphan).0);
+        assert!(deletion_key(&orphan).1);
+        let meta = json!({});
+        let created = new_pod(
+            &rs,
+            &meta,
+            rs.get("spec")
+                .unwrap_or(&Value::Null)
+                .get("template")
+                .unwrap_or(&Value::Null),
+        )
+        .unwrap();
+        assert_eq!(created.metadata.generate_name.as_deref(), Some("web-"));
+        assert!(
+            failure_status(&rs, &Error::Invalid("boom"))
+                .get(0)
+                .unwrap_or(&Value::Null)
+                .get("message")
+                .unwrap_or(&Value::Null)
+                == "boom"
+        );
+    }
+    #[tokio::test]
+    /// # Panics
+    async fn replicaset_once_creates_missing_pods_and_rejects_missing_set() {
+        let api = MockApi::start().await;
+        let rs = replicaset(1);
+        api.route(
+            "GET",
+            "/apis/apps/v1/namespaces/default/replicasets/web",
+            200,
+            rs.clone(),
+        );
+        api.route(
+            "GET",
+            "/api/v1/namespaces/default/pods",
+            200,
+            list(vec![], "1"),
+        );
+        api.route(
+            "POST",
+            "/api/v1/namespaces/default/pods",
+            201,
+            pod("created", true),
+        );
+        api.route(
+            "PUT",
+            "/apis/apps/v1/namespaces/default/replicasets/web/status",
+            200,
+            rs.clone(),
+        );
+        replicaset_once(api.client.clone(), "default", "web")
+            .await
+            .unwrap();
+        let requests = api.requests();
+        assert!(requests
+            .iter()
+            .any(|(method, path, _)| method == "POST" && path.ends_with("/pods")));
+        assert!(requests
+            .iter()
+            .any(|(method, path, _)| method == "PUT" && path.ends_with("/replicasets/web/status")));
+        let missing = MockApi::start().await;
+        replicaset_once(missing.client, "default", "web")
+            .await
+            .unwrap();
+    }
+    #[tokio::test]
+    /// # Panics
+    async fn replicaset_once_claims_orphans_and_deletes_excess_pods() {
+        let api = MockApi::start().await;
+        let rs = replicaset(0);
+        let orphan = pod("orphan", false);
+        api.route(
+            "GET",
+            "/apis/apps/v1/namespaces/default/replicasets/web",
+            200,
+            rs.clone(),
+        );
+        api.route(
+            "GET",
+            "/api/v1/namespaces/default/pods",
+            200,
+            list(vec![orphan.clone()], "1"),
+        );
+        api.route(
+            "PUT",
+            "/api/v1/namespaces/default/pods/orphan",
+            200,
+            orphan.clone(),
+        );
+        api.route(
+            "PUT",
+            "/apis/apps/v1/namespaces/default/replicasets/web/status",
+            200,
+            rs.clone(),
+        );
+        replicaset_once(api.client.clone(), "default", "web")
+            .await
+            .unwrap();
+        assert!(api
+            .requests()
+            .iter()
+            .any(|(method, path, _)| method == "PUT" && path.ends_with("/pods/orphan")));
+
+        let api = MockApi::start().await;
+        let excess = pod("excess", true);
+        api.route(
+            "GET",
+            "/apis/apps/v1/namespaces/default/replicasets/web",
+            200,
+            rs.clone(),
+        );
+        api.route(
+            "GET",
+            "/api/v1/namespaces/default/pods",
+            200,
+            list(vec![excess.clone()], "1"),
+        );
+        api.route(
+            "DELETE",
+            "/api/v1/namespaces/default/pods/excess",
+            200,
+            json!({"kind":"Status","status":"Success","code":200}),
+        );
+        api.route(
+            "PUT",
+            "/apis/apps/v1/namespaces/default/replicasets/web/status",
+            200,
+            rs.clone(),
+        );
+        replicaset_once(api.client, "default", "web").await.unwrap();
+    }
+    #[tokio::test]
+    /// # Panics
+    async fn replicaset_once_reports_failure_status_when_pod_create_fails() {
+        let api = MockApi::start().await;
+        let rs = replicaset(1);
+        api.route(
+            "GET",
+            "/apis/apps/v1/namespaces/default/replicasets/web",
+            200,
+            rs.clone(),
+        );
+        api.route(
+            "GET",
+            "/api/v1/namespaces/default/pods",
+            200,
+            list(vec![], "1"),
+        );
+        api.route(
+            "PUT",
+            "/apis/apps/v1/namespaces/default/replicasets/web/status",
+            200,
+            rs,
+        );
+        assert!(replicaset_once(api.client.clone(), "default", "web")
+            .await
+            .is_err());
+        assert!(api
+            .requests()
+            .iter()
+            .any(|(method, path, _)| method == "PUT" && path.ends_with("/replicasets/web/status")));
+    }
 }

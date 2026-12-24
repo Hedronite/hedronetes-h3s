@@ -1,9 +1,11 @@
 //! ServiceLB: assigns the local node's address to LoadBalancer Services, the
 //! way k3s does it in-tree. No cloud provider, no external binary.
 use crate::Error;
+use futures_util::StreamExt;
 use k8s_openapi::api::core::v1::{Node, Service};
 use kube::{
     api::{Api, ListParams, Patch, PatchParams},
+    runtime::{watcher, WatchStreamExt},
     Client, Resource, ResourceExt,
 };
 use serde_json::json;
@@ -35,23 +37,43 @@ fn node_address(node: &Node) -> Option<String> {
         .iter()
         .find_map(|address| (address.type_ == "InternalIP").then(|| address.address.clone()))
 }
+fn selected_address(nodes: &[Node], node_name: Option<&str>) -> Option<String> {
+    nodes
+        .iter()
+        .filter(|node| node_name.is_none_or(|name| node.name_any() == name))
+        .find_map(node_address)
+}
+fn service_patch(service: &Service, address: &str) -> serde_json::Value {
+    json!({
+        "apiVersion": "v1",
+        "kind": "Service",
+        "metadata": {"resourceVersion": service.resource_version()},
+        "spec": {"type": "LoadBalancer"},
+        "status": {"loadBalancer": {"ingress": [{"ip": address}]}}
+    })
+}
+/// # Errors
+async fn assign_address(
+    services: &Api<Service>,
+    service: &Service,
+    address: &str,
+) -> Result<(), Error> {
+    let namespace = service.namespace().unwrap_or_default();
+    Api::<Service>::namespaced(services.clone().into_client(), &namespace)
+        .patch_status(
+            &service.name_any(),
+            &PatchParams::default(),
+            &Patch::Merge(service_patch(service, address)),
+        )
+        .await?;
+    Ok(())
+}
 
+/// # Errors
 pub async fn servicelb_once(client: Client, node_name: Option<String>) -> Result<(), Error> {
     let nodes = Api::<Node>::all(client.clone());
-    let mut address: Option<String> = None;
-    for node in nodes.list(&ListParams::default()).await?.items {
-        if node_name
-            .as_deref()
-            .is_some_and(|name| node.name_any() != name)
-        {
-            continue;
-        }
-        if let Some(ip) = node_address(&node) {
-            address = Some(ip);
-            break;
-        }
-    }
-    let Some(address) = address else {
+    let node_items = nodes.list(&ListParams::default()).await?.items;
+    let Some(address) = selected_address(&node_items, node_name.as_deref()) else {
         // A cluster whose nodes carry no InternalIP has no address to hand
         // out yet; a later tick will.
         return Ok(());
@@ -61,35 +83,39 @@ pub async fn servicelb_once(client: Client, node_name: Option<String>) -> Result
         if service.meta().deletion_timestamp.is_some() || !needs_address(&service) {
             continue;
         }
-        let patch = Patch::Merge(json!({
-            "apiVersion": "v1",
-            "kind": "Service",
-            "metadata": {"resourceVersion": service.resource_version()},
-            "spec": {"type": "LoadBalancer"},
-            "status": {"loadBalancer": {"ingress": [{"ip": address}]}}
-        }));
-        let namespace = service.namespace().unwrap_or_default();
-        Api::<Service>::namespaced(services.clone().into_client(), &namespace)
-            .patch_status(&service.name_any(), &PatchParams::default(), &patch)
-            .await?;
+        assign_address(&services, &service, &address).await?;
     }
     Ok(())
 }
 
+/// # Errors
 pub async fn run_servicelb(client: Client, node_name: Option<String>) -> Result<(), Error> {
-    let mut tick = tokio::time::interval(Duration::from_secs(2));
+    let mut services = Box::pin(
+        watcher(
+            Api::<Service>::all(client.clone()),
+            watcher::Config::default(),
+        )
+        .default_backoff(),
+    );
+    let mut nodes = Box::pin(
+        watcher(Api::<Node>::all(client.clone()), watcher::Config::default()).default_backoff(),
+    );
+    let mut tick = tokio::time::interval(Duration::from_secs(45));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
-        tick.tick().await;
-        match tokio::time::timeout(
+        tokio::select! {
+            _ = services.next() => {}
+            _ = nodes.next() => {}
+            _ = tick.tick() => {}
+        }
+        let outcome = tokio::time::timeout(
             Duration::from_secs(60),
             servicelb_once(client.clone(), node_name.clone()),
         )
         .await
-        {
-            Ok(Ok(())) => {}
-            Ok(Err(error)) => eprintln!("servicelb controller: {error}"),
-            Err(_) => eprintln!("servicelb controller: reconciliation timed out"),
+        .map_err(|_| Error::Invalid("servicelb reconciliation timed out"))?;
+        if let Err(error) = outcome {
+            eprintln!("servicelb controller: {error}");
         }
     }
 }
@@ -100,6 +126,7 @@ mod tests {
     use serde_json::{from_value, json};
 
     #[test]
+    /// # Panics
     fn only_undelegated_load_balancers_wait_for_an_address() {
         let waiting: Service =
             from_value(json!({"metadata": {"name": "lb"}, "spec": {"type": "LoadBalancer"}}))
@@ -122,5 +149,88 @@ mod tests {
             from_value(json!({"metadata": {"name": "web"}, "spec": {"type": "ClusterIP"}}))
                 .unwrap();
         assert!(!needs_address(&cluster_ip));
+    }
+
+    #[test]
+    /// # Panics
+    fn node_address_selection_filters_names_and_prefers_internal_ip() {
+        let first: Node = from_value(json!({
+            "metadata": {"name": "other"},
+            "status": {"addresses": [{"type": "InternalIP", "address": "192.0.2.10"}]}
+        }))
+        .unwrap();
+        let second: Node = from_value(json!({
+            "metadata": {"name": "worker"},
+            "status": {"addresses": [
+                {"type": "Hostname", "address": "worker"},
+                {"type": "ExternalIP", "address": "192.0.2.20"},
+                {"type": "InternalIP", "address": "192.0.2.30"}
+            ]}
+        }))
+        .unwrap();
+        let empty: Node = from_value(json!({"metadata": {"name": "empty"}})).unwrap();
+        let nodes = vec![empty, first, second];
+        assert_eq!(
+            selected_address(&nodes, Some("worker")),
+            Some("192.0.2.30".into())
+        );
+        assert_eq!(selected_address(&nodes, Some("missing")), None);
+        assert_eq!(selected_address(&nodes, None), Some("192.0.2.10".into()));
+    }
+
+    #[tokio::test]
+    /// # Panics
+    async fn servicelb_once_patches_waiting_services_and_skips_others() {
+        let api = crate::test_support::MockApi::start().await;
+        let node = json!({
+            "apiVersion":"v1","kind":"Node","metadata":{"name":"worker"},
+            "status":{"addresses":[{"type":"InternalIP","address":"192.0.2.30"}]}
+        });
+        api.route(
+            "GET",
+            "/api/v1/nodes",
+            200,
+            crate::test_support::list(vec![node], "1"),
+        );
+        api.route(
+            "GET",
+            "/api/v1/services",
+            200,
+            crate::test_support::list(
+                vec![
+                    json!({"apiVersion":"v1","kind":"Service","metadata":{"name":"lb","namespace":"default"},"spec":{"type":"LoadBalancer"}}),
+                    json!({"apiVersion":"v1","kind":"Service","metadata":{"name":"done","namespace":"default"},"spec":{"type":"LoadBalancer"},"status":{"loadBalancer":{"ingress":[{"ip":"192.0.2.1"}]}}}),
+                    json!({"apiVersion":"v1","kind":"Service","metadata":{"name":"deleting","namespace":"default","deletionTimestamp":"2026-01-01T00:00:00Z"},"spec":{"type":"LoadBalancer"}}),
+                ],
+                "1",
+            ),
+        );
+        api.route(
+            "PATCH",
+            "/api/v1/namespaces/default/services/lb/status",
+            200,
+            json!({"apiVersion":"v1","kind":"Service","metadata":{"name":"lb","namespace":"default"}}),
+        );
+        servicelb_once(api.client.clone(), Some("worker".into()))
+            .await
+            .unwrap();
+        let requests = api.requests();
+        assert!(requests.iter().any(|(method, path, _)| method == "PATCH"
+            && path == "/api/v1/namespaces/default/services/lb/status"));
+        assert!(!requests
+            .iter()
+            .any(|(_, path, _)| path.contains("/services/done/")));
+    }
+    /// # Panics
+    #[tokio::test]
+    async fn servicelb_once_skips_when_no_node_address_is_available() {
+        let empty = crate::test_support::MockApi::start().await;
+        empty.route(
+            "GET",
+            "/api/v1/nodes",
+            200,
+            crate::test_support::list(vec![], "1"),
+        );
+        servicelb_once(empty.client, None).await.unwrap();
     }
 }

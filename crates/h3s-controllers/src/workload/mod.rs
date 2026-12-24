@@ -8,12 +8,14 @@ pub use deployment::{deployment_once, run_deployment_controller};
 pub use endpoints::{
     endpoint_gc_once, endpoints_once, run_endpoint_controller, ENDPOINT_CONTROLLER_ID,
 };
+use futures_util::StreamExt;
 use k8s_openapi::api::{
     apps::v1::{Deployment, ReplicaSet},
     core::v1::Pod,
 };
 use kube::{
     api::{DeleteParams, ListParams, PostParams, Preconditions, PropagationPolicy},
+    runtime::{watcher, WatchStreamExt},
     Api, Client, Resource, ResourceExt,
 };
 pub use replicaset::{replicaset_once, run_replicaset_controller};
@@ -34,11 +36,13 @@ fn timestamp() -> String {
 fn values(v: &Value) -> impl Iterator<Item = &Value> {
     v.as_array().into_iter().flatten()
 }
+/// # Errors
 fn text<'a>(v: &'a Value, k: &str) -> Result<&'a str, Error> {
     v[k].as_str()
         .filter(|s| !s.is_empty())
         .ok_or(Error::Invalid("workload identity is incomplete"))
 }
+/// # Errors
 fn identity(v: &Value) -> Result<(&str, &str, &str), Error> {
     Ok((
         text(&v["metadata"], "namespace")?,
@@ -105,6 +109,7 @@ fn matches(selector: &Value, labels: &Value) -> bool {
             }
         })
 }
+/// # Errors
 fn replicas(v: &Value) -> Result<i64, Error> {
     v["spec"]["replicas"]
         .as_i64()
@@ -113,6 +118,7 @@ fn replicas(v: &Value) -> Result<i64, Error> {
             "replica count exceeds the current bounded controller range",
         ))
 }
+/// # Errors
 fn minimum_ready(v: &Value) -> Result<i64, Error> {
     v["spec"]["minReadySeconds"]
         .as_i64()
@@ -121,6 +127,7 @@ fn minimum_ready(v: &Value) -> Result<i64, Error> {
         .map(|n: u32| i64::from(n))
         .map_err(|_| Error::Invalid("invalid minReadySeconds"))
 }
+/// # Errors
 fn template_metadata(template: &Value) -> Result<Value, Error> {
     if template["metadata"].as_object().is_some_and(|m| {
         m.iter()
@@ -165,6 +172,7 @@ fn condition(old: &Value, spec: ConditionSpec<'_>) -> Value {
     }
     c
 }
+/// # Errors
 async fn list<K>(api: &Api<K>) -> Result<Vec<Value>, Error>
 where
     K: Clone + Debug + DeserializeOwned + Serialize,
@@ -186,6 +194,7 @@ where
         .map(|v| serde_json::to_value(v).map_err(Into::into))
         .collect()
 }
+/// # Errors
 async fn live<K>(api: &Api<K>, object: &Value) -> Result<bool, Error>
 where
     K: Clone + Debug + DeserializeOwned + Resource<DynamicType = ()>,
@@ -197,6 +206,7 @@ where
             && p.meta().generation == object["metadata"]["generation"].as_i64()
     }))
 }
+/// # Errors
 async fn status<K>(api: &Api<K>, object: &Value, desired: Value) -> Result<(), Error>
 where
     K: Clone + Debug + DeserializeOwned,
@@ -219,6 +229,7 @@ where
         Err(e) => Err(e.into()),
     }
 }
+/// # Errors
 async fn replace<K>(api: &Api<K>, object: &Value) -> Result<(), Error>
 where
     K: Clone + Debug + DeserializeOwned + Serialize,
@@ -232,6 +243,7 @@ where
     .await?;
     Ok(())
 }
+/// # Errors
 async fn delete<K>(api: &Api<K>, object: &Value) -> Result<bool, Error>
 where
     K: Clone + Debug + DeserializeOwned,
@@ -260,56 +272,247 @@ fn failure(error: &Error) -> String {
     }
 }
 
+/// # Errors
+async fn owner_exists(
+    client: &Client,
+    kind: &str,
+    namespace: &str,
+    name: &str,
+    uid: &str,
+) -> Result<bool, Error> {
+    let found = if kind == "Deployment" {
+        Api::<Deployment>::namespaced(client.clone(), namespace)
+            .get_opt(name)
+            .await?
+            .and_then(|object| object.uid())
+    } else {
+        Api::<ReplicaSet>::namespaced(client.clone(), namespace)
+            .get_opt(name)
+            .await?
+            .and_then(|object| object.uid())
+    };
+    Ok(found.as_deref() == Some(uid))
+}
+/// # Errors
+async fn delete_orphan(
+    client: &Client,
+    object: &Value,
+    kind: &str,
+    namespace: &str,
+) -> Result<bool, Error> {
+    if kind == "Deployment" {
+        delete(
+            &Api::<ReplicaSet>::namespaced(client.clone(), namespace),
+            object,
+        )
+        .await
+    } else {
+        delete(&Api::<Pod>::namespaced(client.clone(), namespace), object).await
+    }
+}
+fn eligible_owner<'a>(object: &'a Value, kind: &str) -> Option<&'a Value> {
+    // Additional owner references require a general GC graph; preserve them.
+    if values(&object["metadata"]["ownerReferences"]).count() != 1 {
+        return None;
+    }
+    controller(object).filter(|owner| owner["apiVersion"] == "apps/v1" && owner["kind"] == kind)
+}
+/// # Errors
+async fn owner_missing(
+    client: &Client,
+    kind: &str,
+    namespace: &str,
+    owner: &Value,
+) -> Result<bool, Error> {
+    let name = text(owner, "name")?;
+    let uid = text(owner, "uid")?;
+    Ok(!owner_exists(client, kind, namespace, name, uid).await?)
+}
+/// # Errors
+async fn collect_orphan(client: &Client, object: &Value, kind: &str) -> Result<bool, Error> {
+    let Some(owner) = eligible_owner(object, kind) else {
+        return Ok(false);
+    };
+    let (namespace, _, _) = identity(object)?;
+    if !owner_missing(client, kind, namespace, owner).await? {
+        return Ok(false);
+    }
+    delete_orphan(client, object, kind, namespace).await
+}
 /// Only Pod -> ReplicaSet and ReplicaSet -> Deployment single-controller ownership.
 /// Re-read the actual owner; errors never authorize collection.
+/// # Errors
 pub async fn gc_once(client: Client) -> Result<usize, Error> {
     let sets = list(&Api::<ReplicaSet>::all(client.clone())).await?;
     let pods = list(&Api::<Pod>::all(client.clone())).await?;
     let mut deleted = 0;
     for (objects, kind) in [(&sets, "Deployment"), (&pods, "ReplicaSet")] {
         for object in objects {
-            // Additional owner references require a general GC graph; preserve them.
-            if values(&object["metadata"]["ownerReferences"]).count() != 1 {
-                continue;
-            }
-            let Some(owner) =
-                controller(object).filter(|o| o["apiVersion"] == "apps/v1" && o["kind"] == kind)
-            else {
-                continue;
-            };
-            let (ns, _, _) = identity(object)?;
-            let name = text(owner, "name")?;
-            let uid = text(owner, "uid")?;
-            let exists = if kind == "Deployment" {
-                Api::<Deployment>::namespaced(client.clone(), ns)
-                    .get_opt(name)
-                    .await?
-                    .is_some_and(|p| p.uid().as_deref() == Some(uid))
-            } else {
-                Api::<ReplicaSet>::namespaced(client.clone(), ns)
-                    .get_opt(name)
-                    .await?
-                    .is_some_and(|p| p.uid().as_deref() == Some(uid))
-            };
-            if !exists {
-                let removed = if kind == "Deployment" {
-                    delete(&Api::<ReplicaSet>::namespaced(client.clone(), ns), object).await?
-                } else {
-                    delete(&Api::<Pod>::namespaced(client.clone(), ns), object).await?
-                };
-                deleted += usize::from(removed);
-            }
+            deleted += usize::from(collect_orphan(&client, object, kind).await?);
         }
     }
     Ok(deleted)
 }
+/// # Errors
 pub async fn run_workload_gc(client: Client) -> Result<(), Error> {
+    let mut sets = Box::pin(
+        watcher(
+            Api::<ReplicaSet>::all(client.clone()),
+            watcher::Config::default(),
+        )
+        .default_backoff(),
+    );
+    let mut pods = Box::pin(
+        watcher(Api::<Pod>::all(client.clone()), watcher::Config::default()).default_backoff(),
+    );
+    let mut tick = tokio::time::interval(Duration::from_secs(45));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
-        match tokio::time::timeout(Duration::from_secs(60), gc_once(client.clone())).await {
-            Ok(Ok(_)) => {}
-            Ok(Err(e)) => eprintln!("workload GC: {}", failure(&e)),
-            Err(_) => eprintln!("workload GC: cycle deadline exceeded"),
-        };
-        tokio::time::sleep(Duration::from_secs(2)).await;
+        tokio::select! {
+            _ = sets.next() => {}
+            _ = pods.next() => {}
+            _ = tick.tick() => {}
+        }
+        let outcome = tokio::time::timeout(Duration::from_secs(60), gc_once(client.clone()))
+            .await
+            .map_err(|_| Error::Invalid("workload GC cycle timed out"))?;
+        if let Err(error) = outcome {
+            eprintln!("workload GC: {}", failure(&error));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_support::{list, MockApi};
+    use serde_json::{json, Value};
+
+    #[test]
+    /// # Panics
+    fn ownership_selection_and_status_helpers_cover_edges() {
+        let parent = json!({"apiVersion":"apps/v1","kind":"Deployment","metadata":{"name":"web","namespace":"default","uid":"d1"}});
+        let child = json!({
+            "apiVersion":"apps/v1","kind":"ReplicaSet",
+            "metadata":{"name":"web-1","namespace":"default","uid":"rs1","labels":{"app":"web"},"ownerReferences":[{"apiVersion":"apps/v1","kind":"Deployment","name":"web","uid":"d1","controller":true}]},
+            "spec":{"replicas":3},
+            "status":{"conditions":[{"type":"Ready","status":"True","lastTransitionTime":"2020-01-01T00:00:00Z"}]}
+        });
+        assert!(active(&child));
+        assert!(ready(&child));
+        assert!(available(&child, 1));
+        assert!(owned(&child, &parent));
+        assert_eq!(
+            controller(&child)
+                .unwrap()
+                .get("uid")
+                .unwrap_or(&Value::Null),
+            "d1"
+        );
+        let mut multiple = child;
+        multiple
+            .pointer_mut("/metadata/ownerReferences")
+            .unwrap()
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"controller":true}));
+        assert!(controller(&multiple).is_none());
+    }
+    #[test]
+    /// # Panics
+    fn selector_and_numeric_helpers_cover_edges() {
+        let selector = json!({"matchLabels":{"app":"web"},"matchExpressions":[
+            {"key":"tier","operator":"In","values":["front"]},
+            {"key":"missing","operator":"DoesNotExist"},
+            {"key":"present","operator":"Exists"},
+            {"key":"bad","operator":"In","values":[]}
+        ]});
+        let labels = json!({"app":"web","tier":"front","present":"yes"});
+        assert!(!matches(&selector, &labels));
+        let mut ok_selector = selector;
+        ok_selector
+            .pointer_mut("/matchExpressions")
+            .unwrap()
+            .as_array_mut()
+            .unwrap()
+            .pop();
+        assert!(matches(&ok_selector, &labels));
+        assert!(matches(
+            &json!({"matchExpressions":[{"key":"tier","operator":"NotIn","values":["back"]}]}),
+            &labels
+        ));
+        assert!(!matches(&json!({"operator":"Bad"}), &labels));
+        assert!(!matches(&json!({}), &labels));
+        let child = json!({"spec":{"replicas":3}});
+        assert_eq!(replicas(&child).unwrap(), 3);
+        assert!(replicas(&json!({"spec":{"replicas":-1}})).is_err());
+        assert_eq!(minimum_ready(&child).unwrap(), 0);
+        assert!(minimum_ready(&json!({"spec":{"minReadySeconds":-1}})).is_err());
+        assert!(template_metadata(&json!({"metadata":{"ownerReferences":[]}})).is_err());
+    }
+    #[test]
+    /// # Panics
+    fn condition_and_failure_helpers_cover_edges() {
+        let old = json!({"conditions":[{"type":"Available","status":"True","reason":"MinimumReplicasAvailable","lastTransitionTime":"2020-01-01T00:00:00Z"}]});
+        let condition = condition(
+            &old,
+            ConditionSpec {
+                kind: "Available",
+                status: "True",
+                reason: "MinimumReplicasAvailable",
+                message: "ok",
+                update: false,
+                deployment: true,
+            },
+        );
+        assert_eq!(
+            condition.get("lastTransitionTime").unwrap_or(&Value::Null),
+            "2020-01-01T00:00:00Z"
+        );
+        assert!(failure(&Error::Invalid("bad")).contains("bad"));
+    }
+
+    #[tokio::test]
+    /// # Panics
+    async fn gc_once_deletes_orphaned_sets_and_pods_and_preserves_others() {
+        let api = MockApi::start().await;
+        let orphan_set = json!({"apiVersion":"apps/v1","kind":"ReplicaSet","metadata":{"name":"orphan","namespace":"default","uid":"rs-orphan","resourceVersion":"1","ownerReferences":[{"apiVersion":"apps/v1","kind":"Deployment","name":"gone","uid":"d-gone","controller":true}]}});
+        let kept_set = json!({"apiVersion":"apps/v1","kind":"ReplicaSet","metadata":{"name":"kept","namespace":"default","uid":"rs-kept","resourceVersion":"2","ownerReferences":[{"apiVersion":"apps/v1","kind":"Deployment","name":"alive","uid":"d-alive","controller":true}]}});
+        let orphan_pod = json!({"apiVersion":"v1","kind":"Pod","metadata":{"name":"orphan-pod","namespace":"default","uid":"p-orphan","resourceVersion":"3","ownerReferences":[{"apiVersion":"apps/v1","kind":"ReplicaSet","name":"gone-set","uid":"rs-gone","controller":true}]}});
+        let kept_pod = json!({"apiVersion":"v1","kind":"Pod","metadata":{"name":"kept-pod","namespace":"default","uid":"p-kept","resourceVersion":"4","ownerReferences":[{"apiVersion":"apps/v1","kind":"ReplicaSet","name":"alive-set","uid":"rs-alive","controller":true},{"apiVersion":"v1","kind":"Secret","name":"extra","uid":"s1"}]}});
+        api.route(
+            "GET",
+            "/apis/apps/v1/replicasets",
+            200,
+            list(vec![orphan_set.clone(), kept_set], "5"),
+        );
+        api.route(
+            "GET",
+            "/api/v1/pods",
+            200,
+            list(vec![orphan_pod.clone(), kept_pod], "5"),
+        );
+        api.route("GET", "/apis/apps/v1/namespaces/default/deployments/alive", 200, json!({"apiVersion":"apps/v1","kind":"Deployment","metadata":{"name":"alive","uid":"d-alive"}}));
+        api.route("GET", "/apis/apps/v1/namespaces/default/replicasets/alive-set", 200, json!({"apiVersion":"apps/v1","kind":"ReplicaSet","metadata":{"name":"alive-set","uid":"rs-alive"}}));
+        api.route(
+            "DELETE",
+            "/apis/apps/v1/namespaces/default/replicasets/orphan",
+            200,
+            json!({"kind":"Status","status":"Success","code":200}),
+        );
+        api.route(
+            "DELETE",
+            "/api/v1/namespaces/default/pods/orphan-pod",
+            200,
+            json!({"kind":"Status","status":"Success","code":200}),
+        );
+        let removed = gc_once(api.client.clone()).await.unwrap();
+        assert_eq!(removed, 2);
+        let requests = api.requests();
+        assert!(requests.iter().any(|(method, path, _)| method == "DELETE"
+            && path == "/apis/apps/v1/namespaces/default/replicasets/orphan"));
+        assert!(requests.iter().any(|(method, path, _)| method == "DELETE"
+            && path == "/api/v1/namespaces/default/pods/orphan-pod"));
+        assert!(!requests.iter().any(|(_, path, _)| path.contains("kept")));
     }
 }
