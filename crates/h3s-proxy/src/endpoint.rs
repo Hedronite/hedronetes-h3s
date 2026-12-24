@@ -111,13 +111,8 @@ impl Endpoints {
         })
         .await
     }
-    /// Watch one resource on the currently active endpoint.
-    ///
-    /// # Errors
-    /// Returns watch transport, status or origin validation errors.
-    pub(crate) async fn changed(&self, client: &Client, path: &str, revision: &str) -> Result<()> {
-        let (_, url) = self.current();
-        api::changed(client, &url, path, revision).await
+    pub(crate) fn current_url(&self) -> Url {
+        self.current().1
     }
 }
 
@@ -142,6 +137,8 @@ mod tests {
         }
     }
 
+    /// # Panics
+    /// Panics when a fixture or assertion fails.
     fn client() -> Client {
         Client::builder()
             .no_proxy()
@@ -153,6 +150,8 @@ mod tests {
     /// # Panics
     /// Panics when endpoint pool validation accepts bad origins or rejects valid ones.
     #[test]
+    /// # Panics
+    /// Panics when a fixture or assertion fails.
     fn endpoint_pool_validates_nonempty_https_origins() {
         assert!(Endpoints::new(Vec::new()).is_err(), "empty pool rejected");
         assert!(
@@ -182,6 +181,8 @@ mod tests {
     /// # Panics
     /// Panics when direct success/failure recording does not move the active endpoint.
     #[test]
+    /// # Panics
+    /// Panics when a fixture or assertion fails.
     fn endpoint_pool_success_and_failure_move_active_endpoint() {
         let pool = Endpoints::new(vec![
             url("https://a.example:6443/"),
@@ -213,6 +214,8 @@ mod tests {
     /// # Panics
     /// Panics when failover does not stick on success or retry transient failures.
     #[tokio::test]
+    /// # Panics
+    /// Panics when a fixture or assertion fails.
     async fn failover_retries_5xx_and_sticks_to_successful_endpoint() {
         let pool = Endpoints::new(vec![
             url("https://a.example:6443/"),
@@ -254,6 +257,8 @@ mod tests {
     /// # Panics
     /// Panics when failover treats client errors as retryable or mishandles an empty pool.
     #[tokio::test]
+    /// # Panics
+    /// Panics when a fixture or assertion fails.
     async fn failover_stops_on_client_error_and_reports_empty_pool() {
         let pool = Endpoints::new(vec![
             url("https://a.example:6443/"),
@@ -292,6 +297,8 @@ mod tests {
     /// # Panics
     /// Panics when failover does not report an empty endpoint pool cleanly.
     #[tokio::test]
+    /// # Panics
+    /// Panics when a fixture or assertion fails.
     async fn failover_reports_empty_endpoint_pool() {
         let mut empty = Endpoints::new(vec![url("https://a.example:6443/")]);
         assert!(empty.is_ok(), "empty fixture: {:?}", empty.as_ref().err());
@@ -307,6 +314,8 @@ mod tests {
     /// # Panics
     /// Panics when retry classification mislabels transport or status errors.
     #[tokio::test]
+    /// # Panics
+    /// Panics when a fixture or assertion fails.
     async fn retryable_error_classifies_transport_and_status_errors() {
         assert!(
             !retryable_error(&Error::Invalid("x")),
@@ -328,6 +337,8 @@ mod tests {
     /// # Panics
     /// Panics when snapshot or watch wrappers do not fail cleanly on an unavailable endpoint.
     #[tokio::test]
+    /// # Panics
+    /// Panics when a fixture or assertion fails.
     async fn snapshot_and_changed_surface_unavailable_endpoint_errors() {
         let pool = Endpoints::new(vec![url("https://127.0.0.1:1/")]);
         assert!(pool.is_ok(), "fixture pool: {:?}", pool.as_ref().err());
@@ -341,12 +352,27 @@ mod tests {
             "unavailable snapshot fails: {:?}",
             snapshot.as_ref().err().map(ToString::to_string)
         );
-        let changed = pool.changed(&client, "api/v1/services", "1").await;
+        let (tx, _rx) = tokio::sync::mpsc::channel(1);
+        let changed = api::watch(
+            &client,
+            &pool.current_url(),
+            "api/v1/services",
+            "1".to_owned(),
+            tx,
+        )
+        .await;
         assert!(changed.is_err(), "unavailable watch fails: {changed:?}");
+        assert_eq!(
+            pool.current_url().host_str(),
+            Some("127.0.0.1"),
+            "active URL remains available"
+        );
     }
     /// # Panics
     /// Panics when proxy run returns immediately instead of staying active.
     #[tokio::test]
+    /// # Panics
+    /// Panics when a fixture or assertion fails.
     async fn proxy_run_stays_active_while_endpoint_is_unavailable() {
         let dir = tempfile::tempdir();
         assert!(dir.is_ok(), "tempdir: {:?}", dir.as_ref().err());
