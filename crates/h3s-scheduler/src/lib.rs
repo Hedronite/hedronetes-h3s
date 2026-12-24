@@ -779,17 +779,17 @@ mod metric_tests {
         assert!(forward_pod(watcher::Event::InitApply(pod.clone()), &tx).await);
         assert!(forward_pod(watcher::Event::Delete(pod.clone()), &tx).await);
         assert!(matches!(
-            rx.recv().await,
-            Some(Wake::Pod { uid, pending: true }) if uid == "pod-1"
+            rx.try_recv(),
+            Ok(Wake::Pod { uid, pending: true }) if uid == "pod-1"
         ));
         assert!(matches!(
-            rx.recv().await,
-            Some(Wake::Pod { uid, pending: false }) if uid == "pod-1"
+            rx.try_recv(),
+            Ok(Wake::Pod { uid, pending: false }) if uid == "pod-1"
         ));
         assert!(forward_change(watcher::Event::<KubePod>::Init, &tx, Wake::Nodes).await);
         assert!(forward_change(watcher::Event::<KubePod>::InitDone, &tx, Wake::Nodes).await);
         assert!(forward_change(watcher::Event::Apply(KubePod::default()), &tx, Wake::Nodes).await);
-        assert!(matches!(rx.recv().await, Some(Wake::Nodes)));
+        assert!(matches!(rx.try_recv(), Ok(Wake::Nodes)));
         drop(rx);
         assert!(!forward_pod(watcher::Event::InitApply(pod), &tx).await);
         assert!(
@@ -927,6 +927,25 @@ mod metric_tests {
                     {
                         let payload: Value =
                             serde_json::from_str(body).unwrap_or_else(|_| json!({}));
+                        if let Some(status) = payload
+                            .pointer("/metadata/labels/status")
+                            .and_then(Value::as_str)
+                        {
+                            if status != "200" {
+                                let (code, reason, message) = match status {
+                                    "404" => ("404 Not Found", "NotFound", "missing"),
+                                    "409" => ("409 Conflict", "AlreadyExists", "changed"),
+                                    _ => ("500 Internal Server Error", "InternalError", "failed"),
+                                };
+                                let body = format!(
+                                    r#"{{"kind":"Status","status":"Failure","code":{},"reason":"{reason}","message":"{message}"}}"#,
+                                    &code[..3]
+                                );
+                                let response = format!("HTTP/1.1 {code}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len());
+                                drop(stream.write_all(response.as_bytes()).await);
+                                return;
+                            }
+                        }
                         *pod.lock().unwrap() = payload.clone();
                         payload
                     } else {
@@ -990,6 +1009,21 @@ mod metric_tests {
             "spec":{"containers":[{"name":"web","resources":{"limits":{"cpu":"500m","memory":"64Mi"}}}]}
         })
     }
+    fn pending_pod_with_status(status: &str) -> Value {
+        json!({
+            "apiVersion":"v1","kind":"Pod",
+            "metadata":{"name":"worker","namespace":"default","uid":"pod-1","resourceVersion":"1","labels":{"status":status}},
+            "spec":{"containers":[{"name":"web","resources":{"limits":{"cpu":"500m","memory":"64Mi"}}}]}
+        })
+    }
+    fn pending_pod_with_other_condition() -> Value {
+        json!({
+            "apiVersion":"v1","kind":"Pod",
+            "metadata":{"name":"worker","namespace":"default","uid":"pod-1","resourceVersion":"1"},
+            "spec":{"containers":[{"name":"web","resources":{"limits":{"cpu":"500m","memory":"64Mi"}}}]},
+            "status":{"conditions":[{"type":"Ready","status":"True"}]}
+        })
+    }
 
     #[tokio::test]
     /// # Panics
@@ -1030,7 +1064,7 @@ mod metric_tests {
         assert_eq!(pod["status"]["conditions"][0]["reason"], "Unschedulable");
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     /// # Panics
     /// Panics when a fixture assumption or assertion fails.
     async fn run_binds_initial_pending_pod_from_watch_reflectors() {
@@ -1097,12 +1131,14 @@ mod metric_tests {
         let mut pending = Pending::default();
         let (tx, mut rx) = mpsc::channel(4);
         let mut tick = tokio::time::interval(Duration::from_secs(60));
-        assert!(
-            wait_for_wake(&mut tick, &mut rx, &store, &mut pending)
-                .await
-                .unwrap(),
-            "initial interval tick triggers resync"
-        );
+        let first = tokio::time::timeout(
+            Duration::from_secs(1),
+            wait_for_wake(&mut tick, &mut rx, &store, &mut pending),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(first, "initial interval tick triggers resync");
         tx.send(Wake::Pod {
             uid: "queued".into(),
             pending: true,
@@ -1110,18 +1146,112 @@ mod metric_tests {
         .await
         .unwrap();
         tx.send(Wake::Nodes).await.unwrap();
-        assert!(
-            !wait_for_wake(&mut tick, &mut rx, &store, &mut pending)
-                .await
-                .unwrap(),
-            "queued wake drains events"
-        );
+        let second = tokio::time::timeout(
+            Duration::from_secs(1),
+            wait_for_wake(&mut tick, &mut rx, &store, &mut pending),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(!second, "queued wake drains events");
         assert!(pending.drain().contains("queued"));
         drop(tx);
-        assert!(matches!(
-            wait_for_wake(&mut tick, &mut rx, &store, &mut pending).await,
-            Err(Error::Snapshot)
-        ));
+        let closed = tokio::time::timeout(
+            Duration::from_secs(1),
+            wait_for_wake(&mut tick, &mut rx, &store, &mut pending),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(closed, Err(Error::Snapshot)));
         enqueue_resync(&store, &mut pending);
+    }
+    #[test]
+    /// # Panics
+    fn mark_bound_updates_local_node_placement_and_condition_helpers_cover_edges() {
+        let mut objects = vec![json!({"metadata":{"name":"worker"},"spec":{}})];
+        mark_bound(&mut objects, 0, "node-a");
+        assert_eq!(objects[0]["spec"]["nodeName"], "node-a");
+        mark_bound(&mut objects, 99, "ignored");
+        assert!(condition_message(true).contains("bound"));
+        assert!(condition_message(false).contains("no placement"));
+        let conditions = vec![
+            json!({"type":"PodScheduled","status":"True","reason":"Scheduled","lastTransitionTime":"2020-01-01T00:00:00Z"}),
+            json!({"type":"PodScheduled","status":"False","reason":"Unschedulable","lastTransitionTime":"2021-01-01T00:00:00Z"}),
+        ];
+        assert_eq!(
+            condition_transition(&conditions, "True", "now"),
+            "2020-01-01T00:00:00Z"
+        );
+        assert_eq!(
+            condition_transition(&conditions, "False", "now"),
+            "2021-01-01T00:00:00Z"
+        );
+        assert_eq!(condition_transition(&conditions, "Unknown", "now"), "now");
+        assert_eq!(condition_transition(&[], "True", "now"), "now");
+    }
+    #[tokio::test]
+    /// # Panics
+    async fn enqueue_resync_reads_pending_pods_from_reflector_store() {
+        use futures_util::StreamExt;
+        let (store, writer) = reflector::store::<KubePod>();
+        let pod: KubePod = serde_json::from_value(pending_pod_fixture()).unwrap();
+        let stream = reflector(
+            writer,
+            futures_util::stream::iter(vec![
+                Ok::<_, watcher::Error>(watcher::Event::Init),
+                Ok::<_, watcher::Error>(watcher::Event::InitApply(pod)),
+                Ok::<_, watcher::Error>(watcher::Event::InitDone),
+            ]),
+        );
+        let mut stream = std::pin::pin!(stream);
+        while stream.next().await.is_some() {}
+        let mut pending = Pending::default();
+        enqueue_resync(&store, &mut pending);
+        assert!(pending.drain().contains("pod-1"));
+    }
+    #[tokio::test]
+    /// # Panics
+    async fn save_condition_ignores_missing_or_conflicted_status_and_reports_server_error() {
+        for status in ["404", "409"] {
+            let api = fake_api(
+                pending_pod_with_status(status),
+                Some(node_fixture()),
+                Some(lease_fixture()),
+            )
+            .await;
+            assert_eq!(reconcile_once(api.client).await.unwrap(), 1);
+        }
+        let api = fake_api(
+            pending_pod_with_status("500"),
+            Some(node_fixture()),
+            Some(lease_fixture()),
+        )
+        .await;
+        assert!(reconcile_once(api.client).await.is_err());
+    }
+    #[tokio::test]
+    /// # Panics
+    async fn condition_writes_when_pod_only_has_unrelated_condition() {
+        let api = fake_api(pending_pod_with_other_condition(), None, None).await;
+        assert_eq!(reconcile_once(api.client).await.unwrap(), 0);
+        assert!(api
+            .requests
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|request| request == "PUT /api/v1/namespaces/default/pods/worker/status"));
+        let pod = api.pod.lock().unwrap().clone();
+        let conditions = pod
+            .pointer("/status/conditions")
+            .and_then(Value::as_array)
+            .unwrap();
+        assert_eq!(conditions.len(), 2);
+        assert!(conditions
+            .iter()
+            .any(|condition| condition.pointer("/type").and_then(Value::as_str) == Some("Ready")));
+        assert!(conditions.iter().any(|condition| condition
+            .pointer("/type")
+            .and_then(Value::as_str)
+            == Some("PodScheduled")));
     }
 }

@@ -760,4 +760,53 @@ mod tests {
             Ok("worker".to_owned())
         );
     }
+    #[test]
+    /// # Panics
+    fn requirement_operators_affinity_boundaries_and_taints_cover_mutations() {
+        assert!(unsupported_resource_shape(&json!({"initContainers":[{}]})));
+        assert!(unsupported_resource_shape(
+            &json!({"resources":{"cpu":"1"}})
+        ));
+        assert!(unsupported_resource_shape(&json!({"resourceClaims":[{}]})));
+        assert!(!unsupported_resource_shape(&json!({})));
+        assert!(exists_match(&[], Some("a")));
+        assert!(!exists_match(&[], None));
+        assert!(!exists_match(&["a"], Some("a")));
+        assert!(absent_match(&[], None));
+        assert!(!absent_match(&[], Some("a")));
+        assert!(!absent_match(&["a"], None));
+        assert!(!ordered("Gt", &["5"], Some("5")).unwrap());
+        assert!(!ordered("Lt", &["5"], Some("5")).unwrap());
+        assert!(ordered("Gt", &["4"], Some("5")).unwrap());
+        assert!(ordered("Lt", &["6"], Some("5")).unwrap());
+        let node = json!({"metadata":{"name":"n","labels":{"size":"4"}}});
+        let required = json!({"requiredDuringSchedulingIgnoredDuringExecution":{"nodeSelectorTerms":[{"matchExpressions":[{"key":"size","operator":"Gt","values":["9"]}]}]}});
+        assert!(!required_affinity_ok(&required, &node));
+        assert!(required_affinity_ok(&json!({}), &node));
+        let pod_tol =
+            json!({"spec":{"tolerations":[{"key":"k","operator":"Exists","effect":"NoSchedule"}]}});
+        let no_sched = json!({"spec":{"taints":[{"key":"k","effect":"NoSchedule"}]}});
+        assert_eq!(taint_penalty(&pod_tol, &no_sched), Some(0));
+        assert_eq!(
+            taint_penalty(
+                &json!({"spec":{}}),
+                &json!({"spec":{"taints":[{"key":"k","effect":"NoExecute"}]}})
+            ),
+            None
+        );
+        assert_eq!(
+            taint_penalty(
+                &json!({"spec":{}}),
+                &json!({"spec":{"taints":[{"key":"x","effect":"PreferNoSchedule"}]}})
+            ),
+            Some(1)
+        );
+        assert_eq!(
+            taint_penalty(
+                &json!({"spec":{"tolerations":[{"key":"x","operator":"Exists","effect":"PreferNoSchedule"}]}}),
+                &json!({"spec":{"taints":[{"key":"x","effect":"PreferNoSchedule"}]}})
+            ),
+            Some(0)
+        );
+    }
 }
