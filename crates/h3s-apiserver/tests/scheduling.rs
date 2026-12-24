@@ -1,5 +1,7 @@
 mod common;
 use common::Server;
+use k8s_openapi::api::core::v1::Pod as KubePod;
+use kube::{api::PostParams, Api};
 use serde_json::{json, Value};
 async fn client(s: &Server) -> kube::Client {
     let id = s
@@ -166,7 +168,60 @@ async fn scoped_scheduler_binds_reserves_recovers_and_preserves_foreign_work() {
     }
 }
 
+async fn admin_client(s: &Server) -> kube::Client {
+    let config = s.pki.kubeconfig(&s.endpoint(), s.pki.admin()).unwrap();
+    h3s_controllers::client_from_kubeconfig(&config)
+        .await
+        .unwrap()
+}
+fn latency_pod_value(name: &str) -> Value {
+    json!({"apiVersion":"v1","kind":"Pod","metadata":{"name":name},"spec":{"automountServiceAccountToken":false,"securityContext":{"runAsNonRoot":true,"runAsUser":65534,"seccompProfile":{"type":"RuntimeDefault"}},"containers":[{"name":"web","image":"example.invalid/web:v1","resources":{"limits":{"cpu":"700m","memory":"64Mi"}},"securityContext":{"allowPrivilegeEscalation":false,"capabilities":{"drop":["ALL"]}}}]}})
+}
+async fn create_latency_pod(pods_api: &Api<KubePod>, name: &str) {
+    let pod: KubePod = serde_json::from_value(latency_pod_value(name)).unwrap();
+    pods_api.create(&PostParams::default(), &pod).await.unwrap();
+}
+async fn wait_bound_api(pods_api: &Api<KubePod>, name: &str) {
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        let bound = pods_api
+            .get_opt(name)
+            .await
+            .ok()
+            .flatten()
+            .and_then(|pod| pod.spec)
+            .and_then(|spec| spec.node_name)
+            .as_deref()
+            == Some("worker");
+        if bound {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "pod {name} was not bound within deadline"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+}
+async fn schedule_latency(s: &Server) -> Vec<std::time::Duration> {
+    let config = s.pki.kubeconfig(&s.endpoint(), s.pki.admin()).unwrap();
+    let admin = h3s_controllers::client_from_kubeconfig(&config)
+        .await
+        .unwrap();
+    let pods_api = Api::<KubePod>::namespaced(admin, "default");
+    let mut latencies = Vec::new();
+    for index in 0..5 {
+        let name = format!("latency-{index}");
+        let started = std::time::Instant::now();
+        create_latency_pod(&pods_api, &name).await;
+        wait_bound_api(&pods_api, &name).await;
+        latencies.push(started.elapsed());
+    }
+    latencies
+}
 #[tokio::test]
+/// # Panics
+/// Panics when the fixture server or latency assertion fails.
 async fn event_driven_scheduler_binds_created_pods_under_100ms_p50() {
     let dir = tempfile::tempdir().unwrap();
     let s = Server::start(dir.path()).await;
@@ -197,18 +252,16 @@ async fn event_driven_scheduler_binds_created_pods_under_100ms_p50() {
     assert_eq!(code, 201, "{lease}");
     let c = client(&s).await;
     let run = tokio::spawn(h3s_scheduler::run(c));
-    pod(&s, "warmup", json!({})).await;
-    wait_bound(&s, "warmup").await;
-    let mut latencies = Vec::new();
-    for index in 0..5 {
-        let name = format!("latency-{index}");
-        let started = std::time::Instant::now();
-        pod(&s, &name, json!({})).await;
-        wait_bound(&s, &name).await;
-        latencies.push(started.elapsed());
-    }
+    let admin = admin_client(&s).await;
+    let pods_api = Api::<KubePod>::namespaced(admin, "default");
+    create_latency_pod(&pods_api, "warmup").await;
+    wait_bound_api(&pods_api, "warmup").await;
+    let mut latencies = schedule_latency(&s).await;
     latencies.sort();
-    let p50 = latencies[latencies.len() / 2];
+    let p50 = latencies
+        .get(latencies.len() / 2)
+        .copied()
+        .unwrap_or_default();
     assert!(p50 < std::time::Duration::from_millis(100), "p50={p50:?}");
     run.abort();
     drop(run.await);
