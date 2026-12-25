@@ -808,6 +808,17 @@ impl Agent {
             }
         }
     }
+    fn active_endpoint(&self) -> Option<Url> {
+        let index = self
+            .selector
+            .lock()
+            .map(|selector| selector.active())
+            .unwrap_or(0);
+        self.endpoints
+            .get(index)
+            .or_else(|| self.endpoints.first())
+            .cloned()
+    }
     fn ensure_watch(
         &self,
         revision: &str,
@@ -817,7 +828,7 @@ impl Agent {
         if task.is_some() {
             return;
         }
-        if let Some(endpoint) = self.endpoints.first().cloned() {
+        if let Some(endpoint) = self.active_endpoint() {
             let client = self.client.clone();
             let node = self.name.clone();
             let sender = tx.clone();
@@ -851,6 +862,7 @@ impl Agent {
                     if relist {
                         queue.clear();
                         abort_watch(task);
+                        tokio::time::sleep(Duration::from_millis(100)).await;
                         return;
                     }
                     apply_watch_queue(runtime, self, queue).await;
@@ -1485,11 +1497,81 @@ mod tests {
         .await;
         assert!(pending.is_err(), "watch session stays live after an event");
         tx.send(watch::Message::Relist).await.expect("send relist");
+        let started = Instant::now();
         let done = tokio::time::timeout(
             Duration::from_secs(1),
             agent.watch_session(&runtime, &mut rx, &mut queue, &mut task, &mut tick),
         )
         .await;
         assert!(done.is_ok(), "relist ends the watch session");
+        assert!(
+            started.elapsed() >= Duration::from_millis(90),
+            "relist backs off before returning"
+        );
+    }
+
+    #[tokio::test]
+    /// # Panics
+    /// Panics if active_endpoint or ensure_watch ignores sticky selector failover.
+    async fn active_endpoint_and_ensure_watch_follow_sticky_failover() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let http_client = Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .expect("http client");
+        let mut agent = test_agent(dir.path(), None, http_client).expect("agent");
+        assert!(agent.active_endpoint().is_none(), "empty endpoints -> None");
+
+        let primary = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind primary");
+        let backup = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind backup");
+        let url0 = Url::parse(&format!(
+            "http://{}/",
+            primary.local_addr().expect("primary addr")
+        ))
+        .expect("url0");
+        let url1 = Url::parse(&format!(
+            "http://{}/",
+            backup.local_addr().expect("backup addr")
+        ))
+        .expect("url1");
+        agent.endpoints = vec![url0.clone(), url1.clone()];
+        agent.selector = Mutex::new(EndpointSelector::new(2));
+        assert_eq!(
+            agent.active_endpoint(),
+            Some(url0.clone()),
+            "initial primary"
+        );
+
+        agent.selector.lock().expect("selector").failure(0);
+        assert_eq!(
+            agent.active_endpoint(),
+            Some(url1.clone()),
+            "sticky failover to backup"
+        );
+
+        let (tx, _rx) = tokio::sync::mpsc::channel(8);
+        let mut task = None;
+        agent.ensure_watch("7", &tx, &mut task);
+        let accepted = tokio::time::timeout(Duration::from_secs(2), backup.accept())
+            .await
+            .expect("backup accept timeout")
+            .expect("backup accept");
+        drop(accepted);
+        let primary_hit = tokio::time::timeout(Duration::from_millis(50), primary.accept()).await;
+        assert!(primary_hit.is_err(), "dead primary must not be dialed");
+        abort_watch(&mut task);
+
+        agent.selector = Mutex::new(EndpointSelector::new(4));
+        agent.selector.lock().expect("selector").success(3);
+        assert_eq!(
+            agent.active_endpoint(),
+            Some(url0),
+            "out-of-range active index falls back to first endpoint"
+        );
     }
 }
