@@ -247,9 +247,9 @@ fn decode_data_value(value: &Value, secret: bool) -> Result<Vec<u8>> {
         .as_str()
         .ok_or_else(|| invalid("invalid referenced data"))?;
     if secret {
-        STANDARD
-            .decode(text)
-            .map_err(|_| invalid("invalid secret encoding"))
+        STANDARD.decode(text).map_err(|error| {
+            crate::Error::Io(std::io::Error::new(std::io::ErrorKind::InvalidData, error))
+        })
     } else {
         Ok(text.as_bytes().to_vec())
     }
@@ -259,9 +259,9 @@ fn decode_binary_entry(value: &Value) -> Result<Vec<u8>> {
     let text = value
         .as_str()
         .ok_or_else(|| invalid("invalid binary data"))?;
-    STANDARD
-        .decode(text)
-        .map_err(|_| invalid("invalid binary encoding"))
+    STANDARD.decode(text).map_err(|error| {
+        crate::Error::Io(std::io::Error::new(std::io::ErrorKind::InvalidData, error))
+    })
 }
 /// # Errors
 fn insert_binary_data(v: &Value, out: &mut BTreeMap<String, Vec<u8>>) -> Result<()> {

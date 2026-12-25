@@ -336,7 +336,7 @@ fn read_ca_pem(ca_file_path: &Path) -> Result<String> {
 /// # Errors
 fn create_enrollment(endpoint: &Url, node_name: &str, ca: &str, path: &Path) -> Result<Enrollment> {
     let (private_key_pem, csr_pem) = h3s_certs::node_key_and_csr()?;
-    let password = random_secret().map_err(|_| invalid("secure random source unavailable"))?;
+    let password = random_secret().map_err(|error| Error::Io(std::io::Error::other(error)))?;
     let value = Enrollment {
         version: 1,
         _server: endpoint.to_string(),
@@ -365,7 +365,8 @@ fn load_or_create_enrollment(
         return create_enrollment(endpoint, node_name, ca, path);
     }
     let bytes = private::read(path, MAX_CA_BYTES_U64)?;
-    serde_json::from_slice(&bytes).map_err(|_| invalid("corrupt agent identity file"))
+    serde_json::from_slice(&bytes)
+        .map_err(|error| Error::Io(std::io::Error::new(std::io::ErrorKind::InvalidData, error)))
 }
 /// # Errors
 fn validate_enrollment(enrollment: &Enrollment, node_name: &str, ca: &str) -> Result<()> {
@@ -409,8 +410,8 @@ fn decode_join_cert(code: u16, value: Value) -> Result<String> {
     if !matches!(code, 200 | 201) {
         return Err(Error::Status(code));
     }
-    let response: JoinResponse =
-        serde_json::from_value(value).map_err(|_| invalid("invalid enrollment response"))?;
+    let response: JoinResponse = serde_json::from_value(value)
+        .map_err(|error| Error::Io(std::io::Error::new(std::io::ErrorKind::InvalidData, error)))?;
     Ok(response.certificate_pem)
 }
 /// # Panics
@@ -969,7 +970,7 @@ impl Agent {
             Ok(())
         })
         .await
-        .map_err(|_| Error::Configuration("initial node registration timed out"))?
+        .map_err(|error| Error::Io(std::io::Error::new(std::io::ErrorKind::TimedOut, error)))?
     }
     /// # Errors
     async fn bind_kubelet_listener(
