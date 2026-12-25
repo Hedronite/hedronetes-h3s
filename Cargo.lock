@@ -1171,6 +1171,7 @@ dependencies = [
  "tempfile",
  "thiserror",
  "tokio",
+ "tokio-rustls",
 ]
 
 [[package]]
@@ -1178,9 +1179,11 @@ name = "h3s-scheduler"
 version = "0.14.0"
 dependencies = [
  "chrono",
+ "futures-util",
  "h3s-api",
  "k8s-openapi",
  "kube",
+ "serde",
  "serde_json",
  "thiserror",
  "tokio",

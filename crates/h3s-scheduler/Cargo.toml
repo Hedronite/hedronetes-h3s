@@ -12,7 +12,9 @@ rust-version.workspace = true
 kube.workspace = true
 k8s-openapi.workspace = true
 tokio.workspace = true
+futures-util = "0.3"
 h3s-api = { path = "../h3s-api", version = "0.14.0" }
+serde = "1"
 serde_json = "1"
 chrono = { version = "0.4", default-features = false, features = ["std"] }
 thiserror = "2"

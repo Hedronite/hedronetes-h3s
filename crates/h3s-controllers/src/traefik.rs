@@ -2,12 +2,14 @@
 //! upstream binary or image: every reconciliation lists Ingresses and
 //! Services, then the listener proxies a matching HTTP request to its Service.
 use crate::Error;
+use futures_util::StreamExt;
 use k8s_openapi::api::{
     core::v1::Service,
     networking::v1::{Ingress, IngressBackend},
 };
 use kube::{
     api::{Api, ListParams},
+    runtime::{watcher, WatchStreamExt},
     Client,
 };
 use std::{
@@ -43,6 +45,23 @@ struct Table {
     addresses: HashMap<(String, String), String>,
     ports: HashMap<(String, String), Vec<(String, u16)>>,
 }
+
+/// # Errors
+fn resolve_port(ports: Option<&Vec<(String, u16)>>, port: &PortRef) -> Result<u16, String> {
+    match port {
+        PortRef::Number(number) => Ok(*number),
+        PortRef::Name(wanted) => ports
+            .and_then(|ports| {
+                ports
+                    .iter()
+                    .find(|(name, _)| name == wanted)
+                    .map(|(_, number)| *number)
+            })
+            .ok_or_else(|| status_line(503, "Service Unavailable", "backend port not published")),
+    }
+}
+
+type BackendTarget = (String, u16);
 
 /// Route table shared by a polling reconciler and every HTTP connection.
 #[derive(Clone, Default)]
@@ -102,24 +121,11 @@ impl Gateway {
             .cloned()
     }
 
-    fn endpoint(&self, route: &Route) -> Result<(String, u16), String> {
+    /// # Errors
+    fn endpoint(&self, route: &Route) -> Result<BackendTarget, String> {
         let table = self.table();
         let key = (route.namespace.clone(), route.service.clone());
-        let port = match &route.port {
-            PortRef::Number(number) => *number,
-            PortRef::Name(wanted) => table
-                .ports
-                .get(&key)
-                .and_then(|ports| {
-                    ports
-                        .iter()
-                        .find(|(name, _)| name == wanted)
-                        .map(|(_, port)| *port)
-                })
-                .ok_or_else(|| {
-                    status_line(503, "Service Unavailable", "backend port not published")
-                })?,
-        };
+        let port = resolve_port(table.ports.get(&key), &route.port)?;
         let address = table
             .addresses
             .get(&key)
@@ -201,6 +207,7 @@ fn status_line(status: u16, reason: &str, message: &str) -> String {
     )
 }
 
+/// # Errors
 async fn request_head(stream: &mut TcpStream) -> Result<(String, String, String), String> {
     let mut bytes = Vec::new();
     let mut byte = [0u8; 1];
@@ -241,51 +248,88 @@ async fn request_head(stream: &mut TcpStream) -> Result<(String, String, String)
     Ok((method.to_owned(), path, host))
 }
 
+async fn write_raw(stream: &mut TcpStream, response: &str) {
+    let _write = stream.write_all(response.as_bytes()).await;
+}
+async fn write_status(stream: &mut TcpStream, status: u16, reason: &str, message: &str) {
+    write_raw(stream, &status_line(status, reason, message)).await;
+}
+/// # Errors
+async fn forward(
+    stream: &mut TcpStream,
+    method: &str,
+    path: &str,
+    address: &str,
+) -> std::io::Result<()> {
+    let mut backend = TcpStream::connect(address).await?;
+    backend
+        .write_all(
+            format!("{method} {path} HTTP/1.0\r\nhost: {address}\r\nconnection: close\r\n\r\n")
+                .as_bytes(),
+        )
+        .await?;
+    backend.flush().await?;
+    backend.shutdown().await?;
+    tokio::io::copy(&mut backend, stream).await?;
+    Ok(())
+}
+async fn proxy_to(stream: &mut TcpStream, method: &str, path: &str, address: &str) {
+    let outcome = tokio::time::timeout(
+        Duration::from_secs(30),
+        forward(stream, method, path, address),
+    )
+    .await;
+    match outcome {
+        Ok(Ok(())) => {}
+        Ok(Err(error)) => {
+            write_status(
+                stream,
+                502,
+                "Bad Gateway",
+                &format!("backend {address}: {error}"),
+            )
+            .await;
+        }
+        Err(_) => {
+            write_status(
+                stream,
+                502,
+                "Bad Gateway",
+                &format!("backend {address} timed out"),
+            )
+            .await;
+        }
+    }
+}
+async fn route_request(
+    stream: &mut TcpStream,
+    gateway: &Gateway,
+    method: &str,
+    path: &str,
+    host: &str,
+) {
+    let Some(route) = gateway.select(host, path) else {
+        write_status(stream, 404, "Not Found", "no such host on this gateway").await;
+        return;
+    };
+    match gateway.endpoint(&route) {
+        Ok((ip, port)) => proxy_to(stream, method, path, &format!("{ip}:{port}")).await,
+        Err(response) => write_raw(stream, &response).await,
+    }
+}
 /// Route one request and proxy it to its backend Service's cluster IP.
 pub async fn serve(mut stream: TcpStream, gateway: Gateway) {
     let (method, path, host) = match request_head(&mut stream).await {
         Ok(head) => head,
         Err(response) => {
-            let _ = stream.write_all(response.as_bytes()).await;
+            write_raw(&mut stream, &response).await;
             return;
         }
     };
-    let response = match gateway.select(&host, &path) {
-        None => status_line(404, "Not Found", "no such host on this gateway"),
-        Some(route) => match gateway.endpoint(&route) {
-            Err(response) => response,
-            Ok((ip, port)) => {
-                let address = format!("{ip}:{port}");
-                let exchange = async {
-                    let mut backend = TcpStream::connect(&address).await?;
-                    backend
-                        .write_all(
-                            format!(
-                                "{method} {path} HTTP/1.0\r\nhost: {address}\r\nconnection: close\r\n\r\n"
-                            )
-                            .as_bytes(),
-                        )
-                        .await?;
-                    backend.flush().await?;
-                    backend.shutdown().await?;
-                    tokio::io::copy(&mut backend, &mut stream).await?;
-                    Ok::<(), std::io::Error>(())
-                };
-                match tokio::time::timeout(Duration::from_secs(30), exchange).await {
-                    Ok(Ok(())) => return,
-                    Ok(Err(error)) => {
-                        status_line(502, "Bad Gateway", &format!("backend {address}: {error}"))
-                    }
-                    Err(_) => {
-                        status_line(502, "Bad Gateway", &format!("backend {address} timed out"))
-                    }
-                }
-            }
-        },
-    };
-    let _ = stream.write_all(response.as_bytes()).await;
+    route_request(&mut stream, &gateway, &method, &path, &host).await;
 }
 
+/// # Errors
 async fn reconcile(
     gateway: &Gateway,
     ingresses: &Api<Ingress>,
@@ -296,32 +340,53 @@ async fn reconcile(
     gateway.rebuild(&ingresses.items, &services.items);
     Ok(())
 }
+async fn reconcile_report(gateway: &Gateway, ingresses: &Api<Ingress>, services: &Api<Service>) {
+    if let Err(error) = reconcile(gateway, ingresses, services).await {
+        eprintln!("traefik controller: {error}");
+    }
+}
+async fn accept_client(listener: &TcpListener, gateway: &Gateway) {
+    match listener.accept().await {
+        Ok((stream, _)) => {
+            let gateway = gateway.clone();
+            tokio::spawn(async move { serve(stream, gateway).await });
+        }
+        Err(error) => eprintln!("traefik accept failed: {error}"),
+    }
+}
 
-/// Reconciles Ingresses and Services every second and accepts matching HTTP
-/// requests. Cancellation drops the listener with the server process.
+/// Reconciles Ingresses and Services from watches with a slow safety resync and
+/// accepts matching HTTP requests. Cancellation drops the listener with the server process.
+/// # Errors
 pub async fn run_traefik(client: Client, listener: TcpListener) -> Result<(), Error> {
     let gateway = Gateway::new();
     let ingresses = Api::<Ingress>::all(client.clone());
-    let services = Api::<Service>::all(client);
-    let mut tick = tokio::time::interval(Duration::from_secs(1));
+    let services = Api::<Service>::all(client.clone());
+    let mut ingress_watch = Box::pin(
+        watcher(
+            Api::<Ingress>::all(client.clone()),
+            watcher::Config::default(),
+        )
+        .default_backoff(),
+    );
+    let mut service_watch = Box::pin(
+        watcher(
+            Api::<Service>::all(client.clone()),
+            watcher::Config::default(),
+        )
+        .default_backoff(),
+    );
+    let mut tick = tokio::time::interval(Duration::from_secs(45));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
-        tokio::select! {
-            _ = tick.tick() => {
-                match reconcile(&gateway, &ingresses, &services).await {
-                    Ok(()) => {}
-                    Err(error) => eprintln!("traefik controller: {error}"),
-                }
-            }
-            accepted = listener.accept() => {
-                match accepted {
-                    Ok((stream, _)) => {
-                        let gateway = gateway.clone();
-                        tokio::spawn(async move { serve(stream, gateway).await });
-                    }
-                    Err(error) => eprintln!("traefik accept failed: {error}"),
-                }
-            }
+        let reconcile_now = tokio::select! {
+            _ = ingress_watch.next() => true,
+            _ = service_watch.next() => true,
+            _ = tick.tick() => true,
+            _ = accept_client(&listener, &gateway) => false,
+        };
+        if reconcile_now {
+            reconcile_report(&gateway, &ingresses, &services).await;
         }
     }
 }
@@ -333,6 +398,7 @@ mod tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     #[test]
+    /// # Panics
     fn routes_prefer_exact_host_then_longest_path_then_default_backend() {
         let ingress: Ingress = from_value(json!({
             "metadata": {"name": "web", "namespace": "default"},
@@ -364,6 +430,7 @@ mod tests {
     }
 
     #[tokio::test]
+    /// # Panics
     async fn matched_requests_reach_backend_and_unmatched_return_404() {
         let origin = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = origin.local_addr().unwrap().port();
@@ -405,5 +472,235 @@ mod tests {
         assert!(response.starts_with("HTTP/1.0 200"), "{response}");
         assert!(response.ends_with("from"), "{response}");
         served.await.unwrap();
+    }
+
+    #[test]
+    /// # Panics
+    fn endpoint_reports_missing_ports_addresses_and_zero_port() {
+        let gateway = Gateway::new();
+        let no_port: Service = from_value(json!({
+            "metadata": {"name": "no-port", "namespace": "default"},
+            "spec": {"clusterIP": "10.43.0.10", "ports": []}
+        }))
+        .unwrap();
+        let zero: Service = from_value(json!({
+            "metadata": {"name": "zero", "namespace": "default"},
+            "spec": {"clusterIP": "10.43.0.10", "ports": [{"port": 0, "name": "http"}]}
+        }))
+        .unwrap();
+        gateway.rebuild(&[], &[no_port, zero]);
+        let named = Route {
+            host: String::new(),
+            path: "/".into(),
+            namespace: "default".into(),
+            service: "no-port".into(),
+            port: PortRef::Name("http".into()),
+        };
+        assert!(gateway.endpoint(&named).unwrap_err().contains("503"));
+        let missing = Route {
+            service: "missing".into(),
+            port: PortRef::Number(80),
+            ..named.clone()
+        };
+        assert!(gateway.endpoint(&missing).unwrap_err().contains("503"));
+        let zero_route = Route {
+            service: "zero".into(),
+            port: PortRef::Name("http".into()),
+            ..named
+        };
+        assert!(gateway.endpoint(&zero_route).unwrap_err().contains("503"));
+    }
+
+    #[tokio::test]
+    /// # Panics
+    async fn serve_reports_bad_requests_unmatched_routes_and_unreachable_backends() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let gateway = Gateway::new();
+        let served = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            serve(stream, gateway).await;
+        });
+        let mut client = TcpStream::connect(address).await.unwrap();
+        client
+            .write_all(b"GET / HTTP/1.1\r\nhost: missing\r\n\r\n")
+            .await
+            .unwrap();
+        let mut response = String::new();
+        client.read_to_string(&mut response).await.unwrap();
+        assert!(response.starts_with("HTTP/1.1 404"), "{response}");
+        served.await.unwrap();
+
+        let gateway = Gateway::new();
+        let ingress: Ingress = from_value(json!({
+            "metadata": {"name": "web", "namespace": "default"},
+            "spec": {"rules": [{"host": "app.example", "http": {"paths": [
+                {"path": "/", "pathType": "Prefix", "backend": {"service": {"name": "down", "port": {"number": 1}}}}
+            ]}}]}
+        }))
+        .unwrap();
+        let service: Service = from_value(json!({
+            "metadata": {"name": "down", "namespace": "default"},
+            "spec": {"clusterIP": "127.0.0.1", "ports": [{"port": 1}]}
+        }))
+        .unwrap();
+        gateway.rebuild(&[ingress], &[service]);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let served = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            serve(stream, gateway).await;
+        });
+        let mut client = TcpStream::connect(address).await.unwrap();
+        client
+            .write_all(b"GET / HTTP/1.1\r\nhost: app.example\r\n\r\n")
+            .await
+            .unwrap();
+        let mut response = String::new();
+        client.read_to_string(&mut response).await.unwrap();
+        assert!(response.starts_with("HTTP/1.1 502"), "{response}");
+        served.await.unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let served = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            serve(stream, Gateway::new()).await;
+        });
+        let mut client = TcpStream::connect(address).await.unwrap();
+        client.write_all(b"BAD\r\n\r\n").await.unwrap();
+        let mut response = String::new();
+        client.read_to_string(&mut response).await.unwrap();
+        assert!(response.starts_with("HTTP/1.1 400"), "{response}");
+        served.await.unwrap();
+    }
+
+    #[tokio::test]
+    /// # Panics
+    async fn reconcile_rebuilds_gateway_and_accept_client_accepts_connections() {
+        let api = crate::test_support::MockApi::start().await;
+        api.route(
+            "GET",
+            "/apis/networking.k8s.io/v1/ingresses",
+            200,
+            crate::test_support::list(
+                vec![json!({
+                    "metadata":{"name":"web","namespace":"default"},
+                    "spec":{"rules":[{"host":"app.example","http":{"paths":[
+                        {"path":"/","pathType":"Prefix","backend":{"service":{"name":"echo","port":{"number":80}}}}
+                    ]}}]}
+                })],
+                "1",
+            ),
+        );
+        api.route(
+            "GET",
+            "/api/v1/services",
+            200,
+            crate::test_support::list(
+                vec![json!({
+                    "metadata":{"name":"echo","namespace":"default"},
+                    "spec":{"clusterIP":"10.43.0.20","ports":[{"port":80}]}
+                })],
+                "1",
+            ),
+        );
+        let gateway = Gateway::new();
+        let ingresses = Api::<Ingress>::all(api.client.clone());
+        let services = Api::<Service>::all(api.client.clone());
+        reconcile(&gateway, &ingresses, &services).await.unwrap();
+        assert_eq!(gateway.select("app.example", "/").unwrap().service, "echo");
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let client = TcpStream::connect(address);
+        let (connected, _) = tokio::join!(client, accept_client(&listener, &gateway));
+        assert!(connected.is_ok());
+    }
+}
+
+#[cfg(test)]
+mod mutation_tests {
+    use super::*;
+    use crate::test_support::{list, MockApi};
+    use serde_json::json;
+
+    #[test]
+    /// # Panics
+    fn port_resolution_rejects_unknown_named_ports() {
+        let ports = vec![("other".into(), 8080u16)];
+        assert_eq!(
+            resolve_port(Some(&ports), &PortRef::Name("http".into())),
+            Err(status_line(
+                503,
+                "Service Unavailable",
+                "backend port not published"
+            ))
+        );
+        assert_eq!(
+            resolve_port(Some(&ports), &PortRef::Name("other".into())),
+            Ok(8080)
+        );
+    }
+
+    #[tokio::test]
+    /// # Panics
+    async fn reconcile_report_rebuilds_routes_and_accept_client_serves_http() {
+        let api = MockApi::start().await;
+        api.route(
+            "GET",
+            "/apis/networking.k8s.io/v1/ingresses",
+            200,
+            list(
+                vec![json!({"metadata":{"name":"web","namespace":"default"},"spec":{"rules":[{"host":"app.example","http":{"paths":[{"path":"/","pathType":"Prefix","backend":{"service":{"name":"echo","port":{"number":80}}}}]}}]}})],
+                "1",
+            ),
+        );
+        api.route(
+            "GET",
+            "/api/v1/services",
+            200,
+            list(
+                vec![json!({"metadata":{"name":"echo","namespace":"default"},"spec":{"clusterIP":"10.43.0.20","ports":[{"port":80}]}})],
+                "1",
+            ),
+        );
+        let gateway = Gateway::new();
+        let ingresses = Api::<Ingress>::all(api.client.clone());
+        let services = Api::<Service>::all(api.client.clone());
+        reconcile_report(&gateway, &ingresses, &services).await;
+        assert_eq!(gateway.select("app.example", "/").unwrap().service, "echo");
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let accept_gateway = Gateway::new();
+        let accept = tokio::spawn(async move {
+            accept_client(&listener, &accept_gateway).await;
+        });
+        let mut client = TcpStream::connect(address).await.unwrap();
+        client
+            .write_all(b"GET / HTTP/1.1\r\nhost: missing\r\n\r\n")
+            .await
+            .unwrap();
+        let mut buffer = vec![0u8; 256];
+        let read = tokio::time::timeout(Duration::from_secs(1), client.read(&mut buffer))
+            .await
+            .unwrap()
+            .unwrap();
+        let response = String::from_utf8_lossy(buffer.get(..read).unwrap_or_default()).into_owned();
+        assert!(response.starts_with("HTTP/1.1 404"), "{response}");
+        accept.abort();
+        drop(accept.await);
+    }
+
+    #[tokio::test]
+    /// # Panics
+    async fn traefik_controller_stays_pending_until_cancelled() {
+        let api = MockApi::start().await;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut task = tokio::spawn(run_traefik(api.client.clone(), listener));
+        let outcome = tokio::time::timeout(Duration::from_millis(80), &mut task).await;
+        assert!(outcome.is_err(), "traefik loop returned early");
+        task.abort();
+        drop(task.await);
     }
 }

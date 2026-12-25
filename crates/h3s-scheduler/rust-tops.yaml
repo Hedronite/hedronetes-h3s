@@ -13,7 +13,11 @@ agent:
 crate:
   class: "library-util"
   edition: "2021"
-  hot_paths: []
+  hot_paths:
+    - "lib::reconcile_tick"
+    - "lib::ordered_candidates"
+    - "placement::pending"
+    - "placement::select"
   msrv: "1.88"
   name: "h3s-scheduler"
   unsafe_policy: "forbid"
