@@ -44,3 +44,46 @@ impl std::fmt::Display for Token {
         f.write_str("[redacted token]")
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// # Panics
+    /// Panics when generated secrets, digests, validators, or redacted tokens drift.
+    #[test]
+    fn random_secret_digest_and_matches_behave_as_expected() {
+        let secret = random_secret().expect("entropy source works");
+        assert!(valid_password(&secret), "generated secret is 64 hex chars");
+        assert!(valid_token(&secret), "generated secret is a valid token");
+        let expected = digest(&secret);
+        assert!(matches(&expected, &secret), "matching secret succeeds");
+        assert!(!matches(&expected, "wrong"), "mismatched secret fails");
+    }
+
+    /// # Panics
+    /// Panics when token/password validators or redaction formatting drift.
+    #[test]
+    fn validators_and_token_redaction_enforce_boundaries() {
+        assert!(!valid_token(&"a".repeat(31)), "too short token rejected");
+        assert!(!valid_token(&"a".repeat(257)), "too long token rejected");
+        assert!(
+            !valid_token(&format!("{} ", "a".repeat(32))),
+            "space in token rejected"
+        );
+        assert!(valid_token(&"a".repeat(32)), "32-byte graphic token valid");
+        assert!(
+            valid_token(&"a".repeat(256)),
+            "256-byte graphic token valid"
+        );
+        assert!(!valid_password(&"a".repeat(63)), "short password rejected");
+        assert!(
+            !valid_password(&format!("{}z", "a".repeat(63))),
+            "non-hex password rejected"
+        );
+        let parsed: Token = "super-secret-value".parse().expect("infallible parse");
+        assert_eq!(parsed.expose(), "super-secret-value", "expose returns raw");
+        assert_eq!(format!("{parsed:?}"), "[redacted token]", "debug redacted");
+        assert_eq!(format!("{parsed}"), "[redacted token]", "display redacted");
+    }
+}
