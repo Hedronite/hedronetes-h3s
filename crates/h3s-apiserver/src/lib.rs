@@ -373,10 +373,6 @@ async fn handle(
         Err(e) => e.into_response(),
     }
 }
-/// # Errors
-/// Returns an error when the operation or validation fails.
-/// Health and join are open; everything else authenticates first and is then
-/// either a non-resource URL or a resource request.
 enum H3sRoute {
     Serving,
     Renew,
@@ -406,6 +402,10 @@ async fn run_h3s_route(
     }
 }
 
+/// # Errors
+/// Returns an error when the operation or validation fails.
+/// Health and join are open; everything else authenticates first and is then
+/// either a non-resource URL or a resource request.
 async fn dispatch(api: &Api, peer: Peer, request: Request<Body>) -> Result<Response> {
     let path = http::path(request.uri())?;
     if let Some(response) = http::health(request.method().as_str(), &path) {
