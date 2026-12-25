@@ -302,6 +302,404 @@ fn runtime_for(config: &Config, dir: &Path) -> Result<Option<Arc<runtime::Runtim
 ///
 /// # Errors
 /// Returns kubeconfig, credential, directory lock, TLS client or runtime errors.
+/// # Errors
+fn validate_connect_config(config: &Config) -> Result<()> {
+    validate_service_proxy(config)?;
+    validate_node_identity(config)?;
+    validate_token_audience(config)?;
+    node::validate_labels(&config.node_labels)?;
+    Ok(())
+}
+/// # Errors
+fn open_regular_ca_file(ca_file_path: &Path) -> Result<fs::File> {
+    let ca_file = fs::File::open(ca_file_path)?;
+    if !ca_file.metadata()?.is_file() {
+        return Err(invalid("CA must be a regular file"));
+    }
+    Ok(ca_file)
+}
+const MAX_CA_BYTES: usize = 1_048_576; // 1 MiB
+const MAX_CA_BYTES_U64: u64 = 1_048_576;
+const MAX_CA_READ: u64 = 1_048_577;
+/// # Errors
+fn read_ca_pem(ca_file_path: &Path) -> Result<String> {
+    let ca_file = open_regular_ca_file(ca_file_path)?;
+    let mut ca = String::new();
+    ca_file.take(MAX_CA_READ).read_to_string(&mut ca)?;
+    if ca.len() > MAX_CA_BYTES {
+        return Err(invalid("CA file exceeds limit"));
+    }
+    Ok(ca)
+}
+/// # Panics
+/// Panics only if enrollment serialization fails.
+/// # Errors
+fn create_enrollment(endpoint: &Url, node_name: &str, ca: &str, path: &Path) -> Result<Enrollment> {
+    let (private_key_pem, csr_pem) = h3s_certs::node_key_and_csr()?;
+    let password = random_secret().map_err(|error| Error::Io(std::io::Error::other(error)))?;
+    let value = Enrollment {
+        version: 1,
+        _server: endpoint.to_string(),
+        node_name: node_name.to_owned(),
+        ca_pem: ca.to_owned(),
+        private_key_pem,
+        csr_pem,
+        password,
+        certificate_pem: None,
+    };
+    private::write(
+        path,
+        &serde_json::to_vec(&value).expect("enrollment serialization"),
+        false,
+    )?;
+    Ok(value)
+}
+/// # Errors
+fn load_or_create_enrollment(
+    path: &Path,
+    endpoint: &Url,
+    node_name: &str,
+    ca: &str,
+) -> Result<Enrollment> {
+    if !path.try_exists()? {
+        return create_enrollment(endpoint, node_name, ca, path);
+    }
+    let bytes = private::read(path, MAX_CA_BYTES_U64)?;
+    serde_json::from_slice(&bytes)
+        .map_err(|error| Error::Io(std::io::Error::new(std::io::ErrorKind::InvalidData, error)))
+}
+/// # Errors
+fn validate_enrollment(enrollment: &Enrollment, node_name: &str, ca: &str) -> Result<()> {
+    let ok = enrollment.version == 1
+        && enrollment.node_name == node_name
+        && enrollment.ca_pem == ca
+        && valid_password(&enrollment.password);
+    if !ok {
+        return Err(invalid(
+            "agent identity belongs to a different CA or node, or has an unsupported format",
+        ));
+    }
+    Ok(())
+}
+/// # Errors
+async fn send_join_request(
+    anonymous: Client,
+    endpoint: Option<&Url>,
+    token: &str,
+    request: JoinRequest,
+) -> Result<(u16, Value)> {
+    let Some(endpoint) = endpoint else {
+        return Err(invalid("missing server endpoint"));
+    };
+    let Ok(url) = endpoint.join("v1-h3s/join") else {
+        return Err(invalid("invalid join path"));
+    };
+    match anonymous
+        .post(url)
+        .bearer_auth(token)
+        .json(&request)
+        .send()
+        .await
+    {
+        Ok(response) => body(response).await,
+        Err(error) => Err(Error::Transport(error)),
+    }
+}
+/// # Errors
+fn decode_join_cert(code: u16, value: Value) -> Result<String> {
+    if !matches!(code, 200 | 201) {
+        return Err(Error::Status(code));
+    }
+    let response: JoinResponse = serde_json::from_value(value)
+        .map_err(|error| Error::Io(std::io::Error::new(std::io::ErrorKind::InvalidData, error)))?;
+    Ok(response.certificate_pem)
+}
+/// # Panics
+/// Panics only if enrollment serialization fails.
+/// # Errors
+fn save_joined_cert(
+    code: u16,
+    value: Value,
+    ca: &str,
+    node_name: &str,
+    path: &Path,
+    enrollment: &mut Enrollment,
+) -> Result<()> {
+    let cert_pem = decode_join_cert(code, value)?;
+    let identity = Identity::from_pem(cert_pem.clone(), enrollment.private_key_pem.clone())?;
+    h3s_certs::node_client_config(ca, &identity, node_name)?;
+    enrollment.certificate_pem = Some(cert_pem);
+    private::write(
+        path,
+        &serde_json::to_vec(enrollment).expect("enrollment serialization"),
+        true,
+    )?;
+    Ok(())
+}
+struct EnrollState {
+    endpoints: Endpoints,
+    selector: Mutex<EndpointSelector>,
+    ca: String,
+    dir: PathBuf,
+    lock: fs::File,
+    enrollment: Enrollment,
+}
+/// # Errors
+fn require_join_token(config: &Config) -> Result<String> {
+    config
+        .token
+        .as_deref()
+        .filter(|v| valid_token(v))
+        .map(str::to_owned)
+        .ok_or_else(|| invalid("initial enrollment requires a valid join token"))
+}
+/// # Errors
+async fn enroll_with_server(
+    config: &Config,
+    ca_cert: reqwest::Certificate,
+    path: &Path,
+    state: &mut EnrollState,
+) -> Result<()> {
+    let token = require_join_token(config)?;
+    let anonymous = builder().tls_certs_only([ca_cert]).build()?;
+    let (code, value) = failover_request(&state.selector, true, |index| {
+        let endpoint = state.endpoints.urls().get(index);
+        let request = JoinRequest {
+            node_name: config.node_name.clone(),
+            password: state.enrollment.password.clone(),
+            csr_pem: state.enrollment.csr_pem.clone(),
+        };
+        send_join_request(anonymous.clone(), endpoint, &token, request)
+    })
+    .await?;
+    save_joined_cert(
+        code,
+        value,
+        &state.ca,
+        &config.node_name,
+        path,
+        &mut state.enrollment,
+    )
+}
+/// # Errors
+fn build_agent_tls(
+    ca: &str,
+    cert_pem: String,
+    key_pem: String,
+    node_name: &str,
+) -> Result<(rustls::ClientConfig, Client)> {
+    let identity = Identity::from_pem(cert_pem, key_pem)?;
+    let tls = h3s_certs::node_client_config(ca, &identity, node_name)?;
+    let client = builder().tls_backend_preconfigured(tls.clone()).build()?;
+    Ok((tls, client))
+}
+/// # Panics
+/// Panics only if called before enrollment persisted a certificate.
+/// # Errors
+fn build_h3s_agent(config: Config, state: EnrollState) -> Result<Agent> {
+    let cert_pem = state
+        .enrollment
+        .certificate_pem
+        .expect("enrolled certificate");
+    let (tls, client) = build_agent_tls(
+        &state.ca,
+        cert_pem,
+        state.enrollment.private_key_pem,
+        &config.node_name,
+    )?;
+    let tunnel_urls = state.endpoints.tunnel_urls()?;
+    Ok(Agent {
+        runtime: runtime_for(&config, &state.dir)?,
+        ready: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        service_proxy_nft: config.service_proxy_nft,
+        proxy_ready: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        _lock: state.lock,
+        client,
+        endpoints: state.endpoints.urls().to_vec(),
+        selector: state.selector,
+        name: config.node_name,
+        ip: config.node_ip,
+        tunnel_tls: Arc::new(tls),
+        tunnel_urls,
+        ca_pem: state.ca,
+        agent_dir: state.dir,
+        kubelet_port: std::sync::atomic::AtomicU16::new(config.kubelet_port),
+        join_mode: JoinMode::H3s,
+        node_labels: config.node_labels,
+        token_audience: config.token_audience,
+        capacity_cache: capacity::Cache::default(),
+        input_cache: Mutex::new(HashMap::new()),
+        token_cache: Mutex::new(HashMap::new()),
+    })
+}
+/// # Errors
+fn load_ca_and_cert(ca_file: &Path) -> Result<(String, reqwest::Certificate)> {
+    let ca = read_ca_pem(ca_file)?;
+    let ca_cert = reqwest::Certificate::from_pem(ca.as_bytes())?;
+    Ok((ca, ca_cert))
+}
+/// # Errors
+fn prepare_identity(dir: &Path, endpoint: &Url, node_name: &str, ca: &str) -> Result<Enrollment> {
+    let path = dir.join("identity.json");
+    let enrollment = load_or_create_enrollment(&path, endpoint, node_name, ca)?;
+    validate_enrollment(&enrollment, node_name, ca)?;
+    Ok(enrollment)
+}
+/// # Errors
+fn open_enroll_state(config: &Config) -> Result<(EnrollState, reqwest::Certificate)> {
+    let endpoints = Endpoints::parse(&config.servers)?;
+    let (ca, ca_cert) = load_ca_and_cert(&config.ca_file)?;
+    let (dir, lock) = open_agent_dir(&config.data_dir)?;
+    let enrollment = prepare_identity(&dir, endpoints.primary(), &config.node_name, &ca)?;
+    let selector = Mutex::new(EndpointSelector::new(endpoints.urls().len()));
+    Ok((
+        EnrollState {
+            endpoints,
+            selector,
+            ca,
+            dir,
+            lock,
+            enrollment,
+        },
+        ca_cert,
+    ))
+}
+/// # Errors
+async fn ensure_enrolled(
+    config: &Config,
+    ca_cert: reqwest::Certificate,
+    state: &mut EnrollState,
+) -> Result<()> {
+    if state.enrollment.certificate_pem.is_some() {
+        return Ok(());
+    }
+    let path = state.dir.join("identity.json");
+    enroll_with_server(config, ca_cert, &path, state).await
+}
+/// # Errors
+async fn connect_h3s(config: Config) -> Result<Agent> {
+    let (mut state, ca_cert) = open_enroll_state(&config)?;
+    ensure_enrolled(&config, ca_cert, &mut state).await?;
+    build_h3s_agent(config, state)
+}
+struct Readiness {
+    status: &'static str,
+    reason: &'static str,
+    message: &'static str,
+}
+fn classify_readiness(ready: bool, proxy_unready: bool) -> Readiness {
+    if ready {
+        Readiness {
+            status: "True",
+            reason: "KubeletReady",
+            message: "native CRI runtime and configured networking are ready",
+        }
+    } else if proxy_unready {
+        Readiness {
+            status: "False",
+            reason: "ServiceProxyNotReady",
+            message: "native Service proxy has not installed valid rules",
+        }
+    } else {
+        Readiness {
+            status: "False",
+            reason: "RuntimeNotReady",
+            message: "CRI runtime is absent or not ready",
+        }
+    }
+}
+fn find_ready_transition(node: &Value, readiness: &Readiness, time: &str) -> String {
+    node.pointer("/status/conditions")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .find(|v| {
+            v.get("type").and_then(Value::as_str) == Some("Ready")
+                && v.get("status").and_then(Value::as_str) == Some(readiness.status)
+                && v.get("reason").and_then(Value::as_str) == Some(readiness.reason)
+        })
+        .and_then(|v| v.get("lastTransitionTime").and_then(Value::as_str))
+        .unwrap_or(time)
+        .to_owned()
+}
+fn other_node_conditions(node: &Value) -> Vec<Value> {
+    // Flannel owns NetworkUnavailable. Preserve conditions reported by
+    // other components while replacing only this agent's Ready condition.
+    node.pointer("/status/conditions")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter(|condition| condition.get("type").and_then(Value::as_str) != Some("Ready"))
+        .cloned()
+        .collect()
+}
+fn build_node_status(
+    node: &Value,
+    name: &str,
+    ip: IpAddr,
+    readiness: &Readiness,
+    capacity: Option<(Value, Value)>,
+    port: u16,
+) -> Value {
+    let time = now();
+    let transition = find_ready_transition(node, readiness, &time);
+    let mut conditions = vec![json!({
+        "type": "Ready",
+        "status": readiness.status,
+        "reason": readiness.reason,
+        "message": readiness.message,
+        "lastHeartbeatTime": time,
+        "lastTransitionTime": transition,
+    })];
+    conditions.extend(other_node_conditions(node));
+    let mut status = json!({
+        "addresses": [{"type": "InternalIP", "address": ip.to_string()}, {"type": "Hostname", "address": name}],
+        "conditions": conditions,
+        "nodeInfo": node::node_info(),
+    });
+    apply_capacity_and_port(&mut status, capacity, port);
+    status
+}
+fn apply_capacity_and_port(status: &mut Value, capacity: Option<(Value, Value)>, port: u16) {
+    if let Some(map) = status.as_object_mut() {
+        if let Some((cap, alloc)) = capacity {
+            map.insert("capacity".into(), cap);
+            map.insert("allocatable".into(), alloc);
+        }
+        if port != 0 {
+            map.insert(
+                "daemonEndpoints".into(),
+                json!({"kubeletEndpoint": {"Port": port}}),
+            );
+        }
+    }
+}
+fn apply_lease_fields(lease: &mut Value, name: &str, node_uid: &Value) {
+    // The Node may have been deleted and recreated while its old Lease survived.
+    if let Some(meta) = lease.get_mut("metadata").and_then(Value::as_object_mut) {
+        meta.insert(
+            "ownerReferences".into(),
+            json!([{"apiVersion": "v1", "kind": "Node", "name": name, "uid": node_uid}]),
+        );
+    }
+    if let Some(obj) = lease.as_object_mut() {
+        obj.insert(
+            "spec".into(),
+            json!({"holderIdentity": name, "leaseDurationSeconds": 40, "renewTime": now()}),
+        );
+    }
+}
+fn lease_write_params(create: bool, lease_path: &str) -> (Method, &str, u16) {
+    if create {
+        (
+            Method::POST,
+            "apis/coordination.k8s.io/v1/namespaces/kube-node-lease/leases",
+            201,
+        )
+    } else {
+        (Method::PUT, lease_path, 200)
+    }
+}
 async fn connect_kubeconfig(config: Config) -> Result<Agent> {
     let path = config
         .kubeconfig
@@ -346,148 +744,11 @@ impl Agent {
     /// # Panics
     /// Panics only if a just-enrolled certificate is absent from the persisted state.
     pub async fn connect(config: Config) -> Result<Self> {
-        validate_service_proxy(&config)?;
-        validate_node_identity(&config)?;
-        validate_token_audience(&config)?;
-        node::validate_labels(&config.node_labels)?;
+        validate_connect_config(&config)?;
         if config.join_mode == JoinMode::Kubeconfig {
             return connect_kubeconfig(config).await;
         }
-        let endpoints = Endpoints::parse(&config.servers)?;
-        let endpoint = endpoints.primary();
-        let ca_file = fs::File::open(&config.ca_file)?;
-        if !ca_file.metadata()?.is_file() {
-            return Err(invalid("CA must be a regular file"));
-        }
-        let mut ca = String::new();
-        ca_file.take(1024 * 1024 + 1).read_to_string(&mut ca)?;
-        if ca.len() > 1024 * 1024 {
-            return Err(invalid("CA file exceeds limit"));
-        }
-        let ca_cert = reqwest::Certificate::from_pem(ca.as_bytes())?;
-        let (dir, lock) = open_agent_dir(&config.data_dir)?;
-        let path = dir.join("identity.json");
-        let mut enrollment: Enrollment = if path.try_exists()? {
-            serde_json::from_slice(&private::read(&path, 1024 * 1024)?)
-                .map_err(|_| invalid("corrupt agent identity file"))?
-        } else {
-            let (private_key_pem, csr_pem) = h3s_certs::node_key_and_csr()?;
-            let value = Enrollment {
-                version: 1,
-                _server: endpoint.to_string(),
-                node_name: config.node_name.clone(),
-                ca_pem: ca.clone(),
-                private_key_pem,
-                csr_pem,
-                password: random_secret()
-                    .map_err(|_| invalid("secure random source unavailable"))?,
-                certificate_pem: None,
-            };
-            private::write(
-                &path,
-                &serde_json::to_vec(&value).expect("enrollment serialization"),
-                false,
-            )?;
-            value
-        };
-        if enrollment.version != 1
-            || enrollment.node_name != config.node_name
-            || enrollment.ca_pem != ca
-            || !valid_password(&enrollment.password)
-        {
-            return Err(invalid(
-                "agent identity belongs to a different CA or node, or has an unsupported format",
-            ));
-        }
-        let selector = Mutex::new(EndpointSelector::new(endpoints.urls().len()));
-        if enrollment.certificate_pem.is_none() {
-            let token = config
-                .token
-                .as_deref()
-                .filter(|v| valid_token(v))
-                .ok_or_else(|| invalid("initial enrollment requires a valid join token"))?;
-            let anonymous = builder().tls_certs_only([ca_cert]).build()?;
-            let token = token.to_owned();
-            let node_name = config.node_name.clone();
-            let password = enrollment.password.clone();
-            let csr_pem = enrollment.csr_pem.clone();
-            let joined = failover_request(&selector, true, |index| {
-                let anonymous = anonymous.clone();
-                let endpoint = endpoints.urls().get(index).cloned();
-                let token = token.clone();
-                let request = JoinRequest {
-                    node_name: node_name.clone(),
-                    password: password.clone(),
-                    csr_pem: csr_pem.clone(),
-                };
-                async move {
-                    let Some(endpoint) = endpoint else {
-                        return Err(invalid("missing server endpoint"));
-                    };
-                    let Ok(url) = endpoint.join("v1-h3s/join") else {
-                        return Err(invalid("invalid join path"));
-                    };
-                    match anonymous
-                        .post(url)
-                        .bearer_auth(token)
-                        .json(&request)
-                        .send()
-                        .await
-                    {
-                        Ok(response) => body(response).await,
-                        Err(error) => Err(Error::Transport(error)),
-                    }
-                }
-            })
-            .await?;
-            let (code, value) = joined;
-            if !matches!(code, 200 | 201) {
-                return Err(Error::Status(code));
-            }
-            let response: JoinResponse = serde_json::from_value(value)
-                .map_err(|_| invalid("invalid enrollment response"))?;
-            let identity = Identity::from_pem(
-                response.certificate_pem.clone(),
-                enrollment.private_key_pem.clone(),
-            )?;
-            h3s_certs::node_client_config(&ca, &identity, &config.node_name)?;
-            enrollment.certificate_pem = Some(response.certificate_pem);
-            private::write(
-                &path,
-                &serde_json::to_vec(&enrollment).expect("enrollment serialization"),
-                true,
-            )?;
-        }
-        let identity = Identity::from_pem(
-            enrollment.certificate_pem.expect("enrolled certificate"),
-            enrollment.private_key_pem,
-        )?;
-        let tls = h3s_certs::node_client_config(&ca, &identity, &config.node_name)?;
-        let client = builder().tls_backend_preconfigured(tls.clone()).build()?;
-        let tunnel_urls = endpoints.tunnel_urls()?;
-        Ok(Self {
-            runtime: runtime_for(&config, &dir)?,
-            ready: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-            service_proxy_nft: config.service_proxy_nft,
-            proxy_ready: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-            _lock: lock,
-            client,
-            endpoints: endpoints.urls().to_vec(),
-            selector,
-            name: config.node_name,
-            ip: config.node_ip,
-            tunnel_tls: Arc::new(tls),
-            tunnel_urls,
-            ca_pem: ca,
-            agent_dir: dir,
-            kubelet_port: std::sync::atomic::AtomicU16::new(config.kubelet_port),
-            join_mode: JoinMode::H3s,
-            node_labels: config.node_labels,
-            token_audience: config.token_audience,
-            capacity_cache: capacity::Cache::default(),
-            input_cache: Mutex::new(HashMap::new()),
-            token_cache: Mutex::new(HashMap::new()),
-        })
+        connect_h3s(config).await
     }
 
     pub(crate) fn cached_input(
@@ -579,74 +840,56 @@ impl Agent {
         self.request_with(method, path, value, retry).await
     }
     /// Register and report observed CRI health; heartbeats are independent of Pod pulls.
-    pub async fn reconcile(&self) -> Result<()> {
-        let runtime_ready = match &self.runtime {
+    async fn runtime_healthy(&self) -> bool {
+        match &self.runtime {
             Some(runtime) => runtime.healthy().await,
             None => false,
-        };
+        }
+    }
+    async fn observe_readiness(&self) -> Readiness {
+        let runtime_ready = self.runtime_healthy().await;
         let proxy_ready = self.service_proxy_nft.is_none()
             || self.proxy_ready.load(std::sync::atomic::Ordering::Relaxed);
         let ready = runtime_ready && proxy_ready;
         self.ready
             .store(ready, std::sync::atomic::Ordering::Relaxed);
-        let ready_text = if ready { "True" } else { "False" };
-        let reason = if ready {
-            "KubeletReady"
-        } else if runtime_ready && !proxy_ready {
-            "ServiceProxyNotReady"
-        } else {
-            "RuntimeNotReady"
-        };
-        let path = format!("api/v1/nodes/{}", self.name);
-        let (code, mut node) = self.request(Method::GET, &path, None).await?;
-        if code == 404 {
-            let created = self
-                .request(
-                    Method::POST,
-                    "api/v1/nodes",
-                    Some(node::creation_body(&self.name, &self.node_labels)),
-                )
-                .await?;
-            if created.0 != 201 {
-                return Err(Error::Status(created.0));
-            }
-            node = created.1;
-        } else if code != 200 {
-            return Err(Error::Status(code));
+        classify_readiness(ready, runtime_ready && !proxy_ready)
+    }
+    /// # Errors
+    async fn create_node(&self) -> Result<Value> {
+        let (created_code, created) = self
+            .request(
+                Method::POST,
+                "api/v1/nodes",
+                Some(node::creation_body(&self.name, &self.node_labels)),
+            )
+            .await?;
+        if created_code != 201 {
+            return Err(Error::Status(created_code));
         }
-        let time = now();
-        let transition = node["status"]["conditions"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .find(|v| v["type"] == "Ready" && v["status"] == ready_text && v["reason"] == reason)
-            .and_then(|v| v["lastTransitionTime"].as_str())
-            .unwrap_or(&time)
-            .to_owned();
-        // Flannel owns NetworkUnavailable. Preserve conditions reported by
-        // other components while replacing only this agent's Ready condition.
-        let other_conditions: Vec<_> = node["status"]["conditions"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter(|condition| condition["type"] != "Ready")
-            .cloned()
-            .collect();
-        node["status"] = json!({"addresses":[{"type":"InternalIP","address":self.ip.to_string()},{"type":"Hostname","address":self.name}],
-            "conditions":[{"type":"Ready","status":ready_text,"reason":reason,"message":if ready{"native CRI runtime and configured networking are ready"}else if runtime_ready && !proxy_ready{"native Service proxy has not installed valid rules"}else{"CRI runtime is absent or not ready"},
-                "lastHeartbeatTime":time,"lastTransitionTime":transition}],
-            "nodeInfo": node::node_info()});
-        node["status"]["conditions"]
-            .as_array_mut()
-            .expect("condition array")
-            .extend(other_conditions);
-        if let Some((capacity, allocatable)) = self.capacity_cache.observe().await {
-            node["status"]["capacity"] = capacity;
-            node["status"]["allocatable"] = allocatable;
+        Ok(created)
+    }
+    /// # Errors
+    async fn get_or_create_node(&self, path: &str) -> Result<Value> {
+        let (code, node) = self.request(Method::GET, path, None).await?;
+        match code {
+            200 => Ok(node),
+            404 => self.create_node().await,
+            other => Err(Error::Status(other)),
         }
+    }
+    /// # Errors
+    async fn update_node_status(
+        &self,
+        path: &str,
+        mut node: Value,
+        readiness: &Readiness,
+    ) -> Result<Value> {
+        let capacity = self.capacity_cache.observe().await;
         let port = self.kubelet_port.load(std::sync::atomic::Ordering::Relaxed);
-        if port != 0 {
-            node["status"]["daemonEndpoints"] = json!({"kubeletEndpoint":{"Port":port}});
+        let status = build_node_status(&node, &self.name, self.ip, readiness, capacity, port);
+        if let Some(map) = node.as_object_mut() {
+            map.insert("status".into(), status);
         }
         let (code, updated) = self
             .request(Method::PUT, &format!("{path}/status"), Some(node))
@@ -654,71 +897,85 @@ impl Agent {
         if code != 200 {
             return Err(Error::Status(code));
         }
+        Ok(updated)
+    }
+    /// # Errors
+    async fn fetch_or_init_lease(&self, lease_path: &str) -> Result<(bool, Value)> {
+        let (code, lease) = self.request(Method::GET, lease_path, None).await?;
+        if code == 200 {
+            return Ok((false, lease));
+        }
+        if code != 404 {
+            return Err(Error::Status(code));
+        }
+        Ok((
+            true,
+            json!({
+                "apiVersion": "coordination.k8s.io/v1",
+                "kind": "Lease",
+                "metadata": {"name": self.name, "namespace": "kube-node-lease"}
+            }),
+        ))
+    }
+    /// # Errors
+    async fn renew_lease(&self, node_uid: &Value) -> Result<()> {
         let lease_path = format!(
             "apis/coordination.k8s.io/v1/namespaces/kube-node-lease/leases/{}",
             self.name
         );
-        let (code, mut lease) = self.request(Method::GET, &lease_path, None).await?;
-        let create = code == 404;
-        if !create && code != 200 {
-            return Err(Error::Status(code));
-        }
-        if create {
-            lease = json!({"apiVersion":"coordination.k8s.io/v1","kind":"Lease","metadata":{"name":self.name,"namespace":"kube-node-lease",
-            }});
-        }
-        // The Node may have been deleted and recreated while its old Lease survived.
-        lease["metadata"]["ownerReferences"] = json!([{
-            "apiVersion":"v1","kind":"Node","name":self.name,"uid":updated["metadata"]["uid"]
-        }]);
-        lease["spec"] =
-            json!({"holderIdentity":self.name,"leaseDurationSeconds":40,"renewTime":now()});
-        let target = if create {
-            "apis/coordination.k8s.io/v1/namespaces/kube-node-lease/leases"
-        } else {
-            &lease_path
-        };
-        let (code, _) = self
-            .request(
-                if create { Method::POST } else { Method::PUT },
-                target,
-                Some(lease),
-            )
-            .await?;
-        if code != if create { 201 } else { 200 } {
+        let (create, mut lease) = self.fetch_or_init_lease(&lease_path).await?;
+        apply_lease_fields(&mut lease, &self.name, node_uid);
+        let (method, target, expected) = lease_write_params(create, &lease_path);
+        let (code, _) = self.request(method, target, Some(lease)).await?;
+        if code != expected {
             return Err(Error::Status(code));
         }
         Ok(())
+    }
+    /// Register and report observed CRI health; heartbeats are independent of Pod pulls.
+    ///
+    /// # Errors
+    /// Returns API status or transport failures.
+    pub async fn reconcile(&self) -> Result<()> {
+        let readiness = self.observe_readiness().await;
+        let path = format!("api/v1/nodes/{}", self.name);
+        let node = self.get_or_create_node(&path).await?;
+        let updated = self.update_node_status(&path, node, &readiness).await?;
+        self.renew_lease(updated.pointer("/metadata/uid").unwrap_or(&Value::Null))
+            .await
     }
     /// Register and run the selected join mode's steady loops.
     ///
     /// # Errors
     /// Returns registration, serving-certificate, listener or proxy failures.
-    pub async fn run(&self) -> Result<()> {
+    /// # Errors
+    async fn reconcile_once_or_retry(&self) -> Result<bool> {
+        match self.reconcile().await {
+            Ok(()) => Ok(true),
+            Err(error @ (Error::Status(409 | 429 | 500..=599) | Error::Transport(_))) => {
+                eprintln!("h3s initial node registration: {error}; retrying");
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                Ok(false)
+            }
+            Err(error) => Err(error),
+        }
+    }
+    /// # Errors
+    async fn wait_initial_reconcile(&self) -> Result<()> {
         // Node CIDR allocation and network status updates can win a revision
         // race during initial registration. Retry the entire read/modify/write
         // operation with fresh state, just as the steady heartbeat loop does.
-        // Bound startup and preserve immediate failure for invalid credentials
-        // or configuration, rather than taking down an embedded control plane
-        // for an ordinary optimistic-concurrency conflict.
         tokio::time::timeout(Duration::from_secs(30), async {
-            loop {
-                match self.reconcile().await {
-                    Ok(()) => return Ok(()),
-                    Err(error @ (Error::Status(409 | 429 | 500..=599) | Error::Transport(_))) => {
-                        eprintln!("h3s initial node registration: {error}; retrying");
-                        tokio::time::sleep(Duration::from_millis(200)).await;
-                    }
-                    Err(error) => return Err(error),
-                }
-            }
+            while !self.reconcile_once_or_retry().await? {}
+            Ok(())
         })
         .await
-        .map_err(|_| Error::Configuration("initial node registration timed out"))??;
-        if self.join_mode == JoinMode::Kubeconfig {
-            return self.run_kubeconfig().await;
-        }
-        let tls = service::configuration(self).await?;
+        .map_err(|error| Error::Io(std::io::Error::new(std::io::ErrorKind::TimedOut, error)))?
+    }
+    /// # Errors
+    async fn bind_kubelet_listener(
+        &self,
+    ) -> Result<(tokio::net::TcpListener, std::net::SocketAddr)> {
         let listener = tokio::net::TcpListener::bind((
             std::net::Ipv4Addr::LOCALHOST,
             self.kubelet_port.load(std::sync::atomic::Ordering::Relaxed),
@@ -730,6 +987,15 @@ impl Agent {
         eprintln!(
             "h3s kubelet listening on https://{target}; readiness follows configured CRI health"
         );
+        Ok((listener, target))
+    }
+    /// # Errors
+    async fn serve_h3s(
+        &self,
+        listener: tokio::net::TcpListener,
+        tls: rustls::ServerConfig,
+        target: std::net::SocketAddr,
+    ) -> Result<()> {
         let serving = service::serve(
             listener,
             tls,
@@ -747,13 +1013,26 @@ impl Agent {
         // Network stalls on heartbeats must not stop polling the tunnel, and
         // a tunnel outage must not stop direct authenticated Node/Lease updates.
         tokio::select! {
-            _=tokio::signal::ctrl_c()=>Ok(()),
-            result=serving=>result,
-            _=heartbeats=>Ok(()),
-            _=tunnel=>Ok(()),
-            _=workloads=>Ok(()),
-            result=proxy=>result,
+            _ = tokio::signal::ctrl_c() => Ok(()),
+            result = serving => result,
+            _ = heartbeats => Ok(()),
+            _ = tunnel => Ok(()),
+            _ = workloads => Ok(()),
+            result = proxy => result,
         }
+    }
+    /// Register and run the selected join mode's steady loops.
+    ///
+    /// # Errors
+    /// Returns registration, serving-certificate, listener or proxy failures.
+    pub async fn run(&self) -> Result<()> {
+        self.wait_initial_reconcile().await?;
+        if self.join_mode == JoinMode::Kubeconfig {
+            return self.run_kubeconfig().await;
+        }
+        let tls = service::configuration(self).await?;
+        let (listener, target) = self.bind_kubelet_listener().await?;
+        self.serve_h3s(listener, tls, target).await
     }
     /// Stock Kubernetes / GKE mode: no serving cert, loopback kubelet or tunnel.
     ///
@@ -1565,5 +1844,555 @@ mod tests {
         let hit = tokio::time::timeout(Duration::from_millis(50), primary.accept()).await;
         assert!(hit.is_err(), "dead primary must not be dialed");
         abort_watch(&mut task);
+    }
+    /// # Panics
+    fn test_pki_and_ca(dir: &Path) -> (h3s_certs::ClusterPki, PathBuf) {
+        let pki_dir = dir.join("pki");
+        private::directory(&pki_dir).expect("pki dir");
+        let pki =
+            h3s_certs::ClusterPki::open_or_create(&pki_dir, &["localhost".into()]).expect("pki");
+        let ca_path = dir.join("ca.pem");
+        fs::write(&ca_path, pki.ca_pem()).expect("write ca");
+        (pki, ca_path)
+    }
+
+    fn h3s_test_config(data_dir: PathBuf, ca_file: PathBuf) -> Config {
+        Config {
+            servers: vec!["https://127.0.0.1:6443".into()],
+            ca_file,
+            data_dir,
+            token: None,
+            node_name: "w1".into(),
+            node_ip: IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+            kubelet_port: 0,
+            runtime_endpoint: None,
+            default_runtime_handler: "runc".into(),
+            service_proxy_nft: None,
+            cluster_dns: None,
+            join_mode: JoinMode::H3s,
+            kubeconfig: None,
+            node_labels: BTreeMap::new(),
+            token_audience: None,
+        }
+    }
+
+    /// # Panics
+    #[test]
+    fn ca_enrollment_and_readiness_helpers_cover_errors() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        assert!(read_ca_pem(&dir.path().join("missing")).is_err());
+        assert!(read_ca_pem(dir.path()).is_err());
+        let (pki, ca_path) = test_pki_and_ca(dir.path());
+        assert_eq!(read_ca_pem(&ca_path).expect("read ca"), pki.ca_pem());
+        let id_path = dir.path().join("pki/identity.json");
+        let url = Url::parse("https://127.0.0.1:6443").expect("url");
+        let en = load_or_create_enrollment(&id_path, &url, "w1", pki.ca_pem()).expect("create");
+        let again = load_or_create_enrollment(&id_path, &url, "w1", pki.ca_pem()).expect("load");
+        assert_eq!(en.node_name, again.node_name);
+        validate_enrollment(&again, "w1", pki.ca_pem()).expect("valid");
+        assert!(validate_enrollment(&again, "other", pki.ca_pem()).is_err());
+        assert!(validate_enrollment(&again, "w1", "wrong-ca").is_err());
+        fs::write(&id_path, b"not-json").expect("corrupt");
+        assert!(load_or_create_enrollment(&id_path, &url, "w1", pki.ca_pem()).is_err());
+        assert_eq!(
+            classify_readiness(false, true).reason,
+            "ServiceProxyNotReady"
+        );
+        assert_eq!(classify_readiness(true, false).reason, "KubeletReady");
+        assert_eq!(classify_readiness(false, false).reason, "RuntimeNotReady");
+    }
+
+    /// # Panics
+    #[test]
+    fn save_joined_cert_and_agent_builder_work() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (pki, ca_path) = test_pki_and_ca(dir.path());
+        let cfg = h3s_test_config(dir.path().join("data"), ca_path);
+        let (mut state, _ca_cert) = open_enroll_state(&cfg).expect("open");
+        let cert = pki
+            .sign_node_csr("w1", &state.enrollment.csr_pem)
+            .expect("sign");
+        let id_path = state.dir.join("identity.json");
+        assert!(save_joined_cert(
+            500,
+            json!({}),
+            &state.ca,
+            "w1",
+            &id_path,
+            &mut state.enrollment
+        )
+        .is_err());
+        assert!(save_joined_cert(
+            200,
+            json!({}),
+            &state.ca,
+            "w1",
+            &id_path,
+            &mut state.enrollment
+        )
+        .is_err());
+        save_joined_cert(
+            200,
+            json!({"certificate_pem": cert}),
+            &state.ca,
+            "w1",
+            &id_path,
+            &mut state.enrollment,
+        )
+        .expect("save");
+        let agent = build_h3s_agent(cfg, state).expect("build");
+        assert_eq!(agent.join_mode, JoinMode::H3s);
+        let mut status = json!({});
+        apply_capacity_and_port(
+            &mut status,
+            Some((json!({"cpu": "1"}), json!({"cpu": "1"}))),
+            10250,
+        );
+        assert_eq!(
+            status.pointer("/daemonEndpoints/kubeletEndpoint/Port"),
+            Some(&json!(10250))
+        );
+        assert_eq!(status.pointer("/capacity/cpu"), Some(&json!("1")));
+    }
+
+    /// # Panics
+    #[tokio::test]
+    async fn connect_h3s_enroll_and_listener_helpers_behave() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (pki, ca_path) = test_pki_and_ca(dir.path());
+        let mut cfg = h3s_test_config(dir.path().join("data"), ca_path);
+        assert!(require_join_token(&cfg).is_err());
+        let (mut state, ca_cert) = open_enroll_state(&cfg).expect("open");
+        assert!(ensure_enrolled(&cfg, ca_cert, &mut state).await.is_err());
+        cfg.token = Some("a".repeat(48));
+        assert_eq!(require_join_token(&cfg).expect("tok").len(), 48);
+        let anon = builder().build().expect("client");
+        let req = JoinRequest {
+            node_name: "w1".into(),
+            password: "p".into(),
+            csr_pem: "c".into(),
+        };
+        assert!(send_join_request(anon, None, "t", req).await.is_err());
+        let cert = pki
+            .sign_node_csr("w1", &state.enrollment.csr_pem)
+            .expect("sign");
+        let id_path = state.dir.join("identity.json");
+        save_joined_cert(
+            200,
+            json!({"certificate_pem": cert}),
+            &state.ca,
+            "w1",
+            &id_path,
+            &mut state.enrollment,
+        )
+        .expect("save");
+        drop(state.lock);
+        let agent = connect_h3s(cfg).await.expect("cached connect");
+        assert_eq!(agent.name, "w1");
+        let (_listener, target) = agent.bind_kubelet_listener().await.expect("bind");
+        assert_ne!(target.port(), 0);
+        assert_eq!(
+            agent
+                .kubelet_port
+                .load(std::sync::atomic::Ordering::Relaxed),
+            target.port()
+        );
+    }
+
+    async fn mock_reconcile_reply(stream: &mut tokio::net::TcpStream) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mut buf = [0u8; 4096];
+        let n = stream.read(&mut buf).await.unwrap_or(0);
+        let req = String::from_utf8_lossy(buf.get(..n).unwrap_or(&[]));
+        let mut parts = req.split_whitespace();
+        let method = parts.next().unwrap_or("");
+        let path = parts.next().unwrap_or("");
+        let (code, body) = match (method, path) {
+            ("GET", p) if p.contains("/nodes/") => (404, r#"{}"#),
+            ("POST", p) if p.ends_with("/nodes") => (201, r#"{"metadata":{"uid":"n1"}}"#),
+            ("PUT", p) if p.ends_with("/status") => (200, r#"{"metadata":{"uid":"n1"}}"#),
+            ("GET", p) if p.contains("/leases/") => (404, r#"{}"#),
+            ("POST", p) if p.ends_with("/leases") => (201, r#"{}"#),
+            _ => (404, r#"{}"#),
+        };
+        let resp = format!(
+            "HTTP/1.1 {code} OK
+content-type: application/json
+content-length: {}
+connection: close
+
+{body}",
+            body.len()
+        );
+        drop(stream.write_all(resp.as_bytes()).await);
+    }
+
+    /// # Panics
+    #[tokio::test]
+    async fn reconcile_and_wait_initial_reconcile_create_node_and_lease() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let srv = tokio::spawn(async move {
+            while let Ok((mut s, _)) = listener.accept().await {
+                mock_reconcile_reply(&mut s).await;
+            }
+        });
+        let dir = tempfile::tempdir().expect("tempdir");
+        let client = reqwest::Client::builder().build().expect("client");
+        let url = format!("http://{addr}");
+        let agent = test_agent(dir.path(), Some(&url), client).expect("agent");
+        agent.wait_initial_reconcile().await.expect("reconcile");
+        assert!(agent.create_node().await.is_ok());
+        assert!(agent.renew_lease(&json!("n1")).await.is_ok());
+        srv.abort();
+    }
+    /// # Panics
+    #[tokio::test]
+    async fn enroll_with_server_reports_transport_error_on_closed_port() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (_pki, ca_path) = test_pki_and_ca(dir.path());
+        let closed = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let port = closed.local_addr().expect("addr").port();
+        drop(closed);
+        let mut cfg = h3s_test_config(dir.path().join("data"), ca_path);
+        cfg.servers = vec![format!("https://127.0.0.1:{port}")];
+        cfg.token = Some("b".repeat(48));
+        let (mut state, ca_cert) = open_enroll_state(&cfg).expect("open");
+        let id_path = state.dir.join("identity.json");
+        assert!(enroll_with_server(&cfg, ca_cert, &id_path, &mut state)
+            .await
+            .is_err());
+    }
+    /// # Panics
+    #[test]
+    fn connect_config_ca_limit_and_status_helpers_hold() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (_pki, ca_path) = test_pki_and_ca(dir.path());
+        let mut bad_cfg = h3s_test_config(dir.path().join("data"), ca_path);
+        bad_cfg.node_name.clear();
+        assert!(validate_connect_config(&bad_cfg).is_err());
+        let exact = dir.path().join("exact.pem");
+        fs::write(&exact, vec![b'a'; MAX_CA_BYTES]).expect("write exact");
+        assert_eq!(read_ca_pem(&exact).expect("exact ok").len(), MAX_CA_BYTES);
+        let over = dir.path().join("over.pem");
+        fs::write(&over, vec![b'a'; MAX_CA_BYTES + 1]).expect("write over");
+        assert!(read_ca_pem(&over).is_err());
+        let mut lease = json!({"metadata": {"name": "w1"}});
+        apply_lease_fields(&mut lease, "w1", &json!("uid-1"));
+        assert_eq!(
+            lease.pointer("/metadata/ownerReferences/0/uid"),
+            Some(&json!("uid-1"))
+        );
+        assert_eq!(lease.pointer("/spec/holderIdentity"), Some(&json!("w1")));
+    }
+
+    /// # Panics
+    #[test]
+    fn ready_transition_and_other_conditions_preserve_expected_fields() {
+        let r = classify_readiness(true, false);
+        let matching = json!({"status": {"conditions": [
+            {"type": "Ready", "status": "True", "reason": "KubeletReady", "lastTransitionTime": "t0"},
+            {"type": "NetworkUnavailable", "status": "False"}
+        ]}});
+        assert_eq!(find_ready_transition(&matching, &r, "now"), "t0");
+        let wrong_type = json!({"status": {"conditions": [
+            {"type": "Other", "status": "True", "reason": "KubeletReady", "lastTransitionTime": "t0"}
+        ]}});
+        assert_eq!(find_ready_transition(&wrong_type, &r, "now"), "now");
+        let wrong_status = json!({"status": {"conditions": [
+            {"type": "Ready", "status": "False", "reason": "KubeletReady", "lastTransitionTime": "t0"}
+        ]}});
+        assert_eq!(find_ready_transition(&wrong_status, &r, "now"), "now");
+        let wrong_reason = json!({"status": {"conditions": [
+            {"type": "Ready", "status": "True", "reason": "Other", "lastTransitionTime": "t0"}
+        ]}});
+        assert_eq!(find_ready_transition(&wrong_reason, &r, "now"), "now");
+        let others = other_node_conditions(&matching);
+        assert_eq!(others.len(), 1);
+        assert_eq!(
+            others.first().and_then(|v| v.get("type")),
+            Some(&json!("NetworkUnavailable"))
+        );
+    }
+
+    struct ReadyCri;
+    #[tonic::async_trait]
+    impl h3s_cri::v1::runtime_service_server::RuntimeService for ReadyCri {
+        async fn version(
+            &self,
+            _: tonic::Request<h3s_cri::v1::VersionRequest>,
+        ) -> std::result::Result<tonic::Response<h3s_cri::v1::VersionResponse>, tonic::Status>
+        {
+            Ok(tonic::Response::new(h3s_cri::v1::VersionResponse {
+                runtime_api_version: "v1".into(),
+                ..Default::default()
+            }))
+        }
+        async fn run_pod_sandbox(
+            &self,
+            _: tonic::Request<h3s_cri::v1::RunPodSandboxRequest>,
+        ) -> std::result::Result<tonic::Response<h3s_cri::v1::RunPodSandboxResponse>, tonic::Status>
+        {
+            Err(tonic::Status::unimplemented(""))
+        }
+        async fn stop_pod_sandbox(
+            &self,
+            _: tonic::Request<h3s_cri::v1::StopPodSandboxRequest>,
+        ) -> std::result::Result<tonic::Response<h3s_cri::v1::StopPodSandboxResponse>, tonic::Status>
+        {
+            Err(tonic::Status::unimplemented(""))
+        }
+        async fn remove_pod_sandbox(
+            &self,
+            _: tonic::Request<h3s_cri::v1::RemovePodSandboxRequest>,
+        ) -> std::result::Result<
+            tonic::Response<h3s_cri::v1::RemovePodSandboxResponse>,
+            tonic::Status,
+        > {
+            Err(tonic::Status::unimplemented(""))
+        }
+        async fn pod_sandbox_status(
+            &self,
+            _: tonic::Request<h3s_cri::v1::PodSandboxStatusRequest>,
+        ) -> std::result::Result<
+            tonic::Response<h3s_cri::v1::PodSandboxStatusResponse>,
+            tonic::Status,
+        > {
+            Err(tonic::Status::unimplemented(""))
+        }
+        async fn list_pod_sandbox(
+            &self,
+            _: tonic::Request<h3s_cri::v1::ListPodSandboxRequest>,
+        ) -> std::result::Result<tonic::Response<h3s_cri::v1::ListPodSandboxResponse>, tonic::Status>
+        {
+            Err(tonic::Status::unimplemented(""))
+        }
+        async fn create_container(
+            &self,
+            _: tonic::Request<h3s_cri::v1::CreateContainerRequest>,
+        ) -> std::result::Result<tonic::Response<h3s_cri::v1::CreateContainerResponse>, tonic::Status>
+        {
+            Err(tonic::Status::unimplemented(""))
+        }
+        async fn start_container(
+            &self,
+            _: tonic::Request<h3s_cri::v1::StartContainerRequest>,
+        ) -> std::result::Result<tonic::Response<h3s_cri::v1::StartContainerResponse>, tonic::Status>
+        {
+            Err(tonic::Status::unimplemented(""))
+        }
+        async fn stop_container(
+            &self,
+            _: tonic::Request<h3s_cri::v1::StopContainerRequest>,
+        ) -> std::result::Result<tonic::Response<h3s_cri::v1::StopContainerResponse>, tonic::Status>
+        {
+            Err(tonic::Status::unimplemented(""))
+        }
+        async fn remove_container(
+            &self,
+            _: tonic::Request<h3s_cri::v1::RemoveContainerRequest>,
+        ) -> std::result::Result<tonic::Response<h3s_cri::v1::RemoveContainerResponse>, tonic::Status>
+        {
+            Err(tonic::Status::unimplemented(""))
+        }
+        async fn list_containers(
+            &self,
+            _: tonic::Request<h3s_cri::v1::ListContainersRequest>,
+        ) -> std::result::Result<tonic::Response<h3s_cri::v1::ListContainersResponse>, tonic::Status>
+        {
+            Err(tonic::Status::unimplemented(""))
+        }
+        async fn container_status(
+            &self,
+            _: tonic::Request<h3s_cri::v1::ContainerStatusRequest>,
+        ) -> std::result::Result<tonic::Response<h3s_cri::v1::ContainerStatusResponse>, tonic::Status>
+        {
+            Err(tonic::Status::unimplemented(""))
+        }
+        async fn update_container_resources(
+            &self,
+            _: tonic::Request<h3s_cri::v1::UpdateContainerResourcesRequest>,
+        ) -> std::result::Result<
+            tonic::Response<h3s_cri::v1::UpdateContainerResourcesResponse>,
+            tonic::Status,
+        > {
+            Err(tonic::Status::unimplemented(""))
+        }
+        async fn reopen_container_log(
+            &self,
+            _: tonic::Request<h3s_cri::v1::ReopenContainerLogRequest>,
+        ) -> std::result::Result<
+            tonic::Response<h3s_cri::v1::ReopenContainerLogResponse>,
+            tonic::Status,
+        > {
+            Err(tonic::Status::unimplemented(""))
+        }
+        async fn exec_sync(
+            &self,
+            _: tonic::Request<h3s_cri::v1::ExecSyncRequest>,
+        ) -> std::result::Result<tonic::Response<h3s_cri::v1::ExecSyncResponse>, tonic::Status>
+        {
+            Err(tonic::Status::unimplemented(""))
+        }
+        async fn exec(
+            &self,
+            _: tonic::Request<h3s_cri::v1::ExecRequest>,
+        ) -> std::result::Result<tonic::Response<h3s_cri::v1::ExecResponse>, tonic::Status>
+        {
+            Err(tonic::Status::unimplemented(""))
+        }
+        async fn attach(
+            &self,
+            _: tonic::Request<h3s_cri::v1::AttachRequest>,
+        ) -> std::result::Result<tonic::Response<h3s_cri::v1::AttachResponse>, tonic::Status>
+        {
+            Err(tonic::Status::unimplemented(""))
+        }
+        async fn port_forward(
+            &self,
+            _: tonic::Request<h3s_cri::v1::PortForwardRequest>,
+        ) -> std::result::Result<tonic::Response<h3s_cri::v1::PortForwardResponse>, tonic::Status>
+        {
+            Err(tonic::Status::unimplemented(""))
+        }
+        async fn container_stats(
+            &self,
+            _: tonic::Request<h3s_cri::v1::ContainerStatsRequest>,
+        ) -> std::result::Result<tonic::Response<h3s_cri::v1::ContainerStatsResponse>, tonic::Status>
+        {
+            Err(tonic::Status::unimplemented(""))
+        }
+        async fn list_container_stats(
+            &self,
+            _: tonic::Request<h3s_cri::v1::ListContainerStatsRequest>,
+        ) -> std::result::Result<
+            tonic::Response<h3s_cri::v1::ListContainerStatsResponse>,
+            tonic::Status,
+        > {
+            Err(tonic::Status::unimplemented(""))
+        }
+        async fn pod_sandbox_stats(
+            &self,
+            _: tonic::Request<h3s_cri::v1::PodSandboxStatsRequest>,
+        ) -> std::result::Result<tonic::Response<h3s_cri::v1::PodSandboxStatsResponse>, tonic::Status>
+        {
+            Err(tonic::Status::unimplemented(""))
+        }
+        async fn list_pod_sandbox_stats(
+            &self,
+            _: tonic::Request<h3s_cri::v1::ListPodSandboxStatsRequest>,
+        ) -> std::result::Result<
+            tonic::Response<h3s_cri::v1::ListPodSandboxStatsResponse>,
+            tonic::Status,
+        > {
+            Err(tonic::Status::unimplemented(""))
+        }
+        async fn update_runtime_config(
+            &self,
+            _: tonic::Request<h3s_cri::v1::UpdateRuntimeConfigRequest>,
+        ) -> std::result::Result<
+            tonic::Response<h3s_cri::v1::UpdateRuntimeConfigResponse>,
+            tonic::Status,
+        > {
+            Err(tonic::Status::unimplemented(""))
+        }
+        async fn status(
+            &self,
+            _: tonic::Request<h3s_cri::v1::StatusRequest>,
+        ) -> std::result::Result<tonic::Response<h3s_cri::v1::StatusResponse>, tonic::Status>
+        {
+            Ok(tonic::Response::new(h3s_cri::v1::StatusResponse {
+                status: Some(h3s_cri::v1::RuntimeStatus {
+                    conditions: vec![
+                        h3s_cri::v1::RuntimeCondition {
+                            r#type: "RuntimeReady".into(),
+                            status: true,
+                            ..Default::default()
+                        },
+                        h3s_cri::v1::RuntimeCondition {
+                            r#type: "NetworkReady".into(),
+                            status: true,
+                            ..Default::default()
+                        },
+                    ],
+                }),
+                ..Default::default()
+            }))
+        }
+        async fn checkpoint_container(
+            &self,
+            _: tonic::Request<h3s_cri::v1::CheckpointContainerRequest>,
+        ) -> std::result::Result<
+            tonic::Response<h3s_cri::v1::CheckpointContainerResponse>,
+            tonic::Status,
+        > {
+            Err(tonic::Status::unimplemented(""))
+        }
+        async fn list_metric_descriptors(
+            &self,
+            _: tonic::Request<h3s_cri::v1::ListMetricDescriptorsRequest>,
+        ) -> std::result::Result<
+            tonic::Response<h3s_cri::v1::ListMetricDescriptorsResponse>,
+            tonic::Status,
+        > {
+            Err(tonic::Status::unimplemented(""))
+        }
+        async fn list_pod_sandbox_metrics(
+            &self,
+            _: tonic::Request<h3s_cri::v1::ListPodSandboxMetricsRequest>,
+        ) -> std::result::Result<
+            tonic::Response<h3s_cri::v1::ListPodSandboxMetricsResponse>,
+            tonic::Status,
+        > {
+            Err(tonic::Status::unimplemented(""))
+        }
+        async fn runtime_config(
+            &self,
+            _: tonic::Request<h3s_cri::v1::RuntimeConfigRequest>,
+        ) -> std::result::Result<tonic::Response<h3s_cri::v1::RuntimeConfigResponse>, tonic::Status>
+        {
+            Err(tonic::Status::unimplemented(""))
+        }
+    }
+
+    /// # Panics
+    #[tokio::test]
+    async fn observe_readiness_and_serve_h3s_cover_all_branches() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let sock = dir.path().join("cri.sock");
+        let uds = tokio::net::UnixListener::bind(&sock).expect("uds");
+        let stream = tokio_stream::wrappers::UnixListenerStream::new(uds);
+        let srv = tokio::spawn(
+            tonic::transport::Server::builder()
+                .add_service(
+                    h3s_cri::v1::runtime_service_server::RuntimeServiceServer::new(ReadyCri),
+                )
+                .serve_with_incoming(stream),
+        );
+        let (pki, _ca) = test_pki_and_ca(dir.path());
+        let mut agent = test_agent(dir.path(), None, client().expect("client")).expect("agent");
+        agent.service_proxy_nft = Some(PathBuf::from("/nonexistent"));
+        agent.tunnel_urls = vec!["https://127.0.0.1:9".into()];
+        assert!(!agent.runtime_healthy().await);
+        assert_eq!(agent.observe_readiness().await.reason, "RuntimeNotReady");
+        let (listener, target) = agent.bind_kubelet_listener().await.expect("bind");
+        let tls = pki.server_config().expect("tls");
+        assert!(agent.serve_h3s(listener, tls, target).await.is_err());
+        let ep = format!("unix://{}", sock.display());
+        agent.runtime = Some(Arc::new(
+            runtime::Runtime::new(ep, dir.path().join("pki"), None, "runc".into()).expect("rt"),
+        ));
+        assert!(agent.runtime_healthy().await);
+        assert_eq!(
+            agent.observe_readiness().await.reason,
+            "ServiceProxyNotReady"
+        );
+        agent.service_proxy_nft = None;
+        assert_eq!(agent.observe_readiness().await.reason, "KubeletReady");
+        srv.abort();
     }
 }

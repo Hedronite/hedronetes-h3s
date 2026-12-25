@@ -241,35 +241,59 @@ pub(super) async fn token(
     agent.store_token(key, token.clone());
     Ok(token)
 }
-fn decode_data(v: &Value, secret: bool, binary: bool) -> Result<BTreeMap<String, Vec<u8>>> {
-    let mut out = BTreeMap::new();
-    for (key, value) in v["data"].as_object().into_iter().flatten() {
-        let value = value
-            .as_str()
-            .ok_or_else(|| invalid("invalid referenced data"))?;
-        let bytes = if secret {
-            STANDARD
-                .decode(value)
-                .map_err(|_| invalid("invalid secret encoding"))?
-        } else {
-            value.as_bytes().to_vec()
-        };
-        out.insert(key.clone(), bytes);
+/// # Errors
+fn decode_data_value(value: &Value, secret: bool) -> Result<Vec<u8>> {
+    let text = value
+        .as_str()
+        .ok_or_else(|| invalid("invalid referenced data"))?;
+    if secret {
+        STANDARD.decode(text).map_err(|error| {
+            crate::Error::Io(std::io::Error::new(std::io::ErrorKind::InvalidData, error))
+        })
+    } else {
+        Ok(text.as_bytes().to_vec())
     }
-    if binary && !secret {
-        for (key, value) in v["binaryData"].as_object().into_iter().flatten() {
-            let bytes = STANDARD
-                .decode(
-                    value
-                        .as_str()
-                        .ok_or_else(|| invalid("invalid binary data"))?,
-                )
-                .map_err(|_| invalid("invalid binary encoding"))?;
-            if out.insert(key.clone(), bytes).is_some() {
-                return Err(invalid("duplicate ConfigMap data key"));
-            }
+}
+/// # Errors
+fn decode_binary_entry(value: &Value) -> Result<Vec<u8>> {
+    let text = value
+        .as_str()
+        .ok_or_else(|| invalid("invalid binary data"))?;
+    STANDARD.decode(text).map_err(|error| {
+        crate::Error::Io(std::io::Error::new(std::io::ErrorKind::InvalidData, error))
+    })
+}
+/// # Errors
+fn insert_binary_data(v: &Value, out: &mut BTreeMap<String, Vec<u8>>) -> Result<()> {
+    for (key, value) in v.at("binaryData").as_object().into_iter().flatten() {
+        if out
+            .insert(key.clone(), decode_binary_entry(value)?)
+            .is_some()
+        {
+            return Err(invalid("duplicate ConfigMap data key"));
         }
     }
+    Ok(())
+}
+/// # Errors
+fn maybe_insert_binary_data(
+    v: &Value,
+    secret: bool,
+    binary: bool,
+    out: &mut BTreeMap<String, Vec<u8>>,
+) -> Result<()> {
+    if binary && !secret {
+        return insert_binary_data(v, out);
+    }
+    Ok(())
+}
+/// # Errors
+fn decode_data(v: &Value, secret: bool, binary: bool) -> Result<BTreeMap<String, Vec<u8>>> {
+    let mut out = BTreeMap::new();
+    for (key, value) in v.at("data").as_object().into_iter().flatten() {
+        out.insert(key.clone(), decode_data_value(value, secret)?);
+    }
+    maybe_insert_binary_data(v, secret, binary, &mut out)?;
     Ok(out)
 }
 fn env_name(s: &str) -> bool {
@@ -536,41 +560,49 @@ pub async fn env(agent: &Agent, p: &Value, c: &Value) -> Result<Vec<KeyValue>> {
         .map(|(key, value)| KeyValue { key, value })
         .collect())
 }
+fn read_var_name(chars: &mut std::iter::Peekable<impl Iterator<Item = char>>) -> (String, bool) {
+    let mut name = String::new();
+    for c in chars.by_ref() {
+        if c == ')' {
+            return (name, true);
+        }
+        name.push(c);
+    }
+    (name, false)
+}
+fn format_expanded_var(name: &str, closed: bool, vars: &BTreeMap<String, String>) -> String {
+    if !closed {
+        return format!("$({name}");
+    }
+    vars.get(name)
+        .cloned()
+        .unwrap_or_else(|| format!("$({name})"))
+}
+fn expand_dollar(
+    chars: &mut std::iter::Peekable<impl Iterator<Item = char>>,
+    vars: &BTreeMap<String, String>,
+) -> String {
+    match chars.peek() {
+        Some('$') => {
+            chars.next();
+            "$".into()
+        }
+        Some('(') => {
+            chars.next();
+            let (name, closed) = read_var_name(chars);
+            format_expanded_var(&name, closed, vars)
+        }
+        _ => "$".into(),
+    }
+}
 pub fn expand(value: &str, vars: &BTreeMap<String, String>) -> String {
     let mut out = String::new();
     let mut chars = value.chars().peekable();
     while let Some(c) = chars.next() {
-        if c != '$' {
+        if c == '$' {
+            out.push_str(&expand_dollar(&mut chars, vars));
+        } else {
             out.push(c);
-            continue;
-        }
-        match chars.peek() {
-            Some('$') => {
-                chars.next();
-                out.push('$');
-            }
-            Some('(') => {
-                chars.next();
-                let mut name = String::new();
-                let mut closed = false;
-                for c in chars.by_ref() {
-                    if c == ')' {
-                        closed = true;
-                        break;
-                    }
-                    name.push(c);
-                }
-                if closed {
-                    if let Some(v) = vars.get(&name) {
-                        out.push_str(v);
-                    } else {
-                        out.push_str(&format!("$({name})"));
-                    }
-                } else {
-                    out.push_str(&format!("$({name}"));
-                }
-            }
-            _ => out.push('$'),
         }
     }
     out
