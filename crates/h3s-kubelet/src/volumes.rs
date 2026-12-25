@@ -19,7 +19,14 @@ use std::{
 };
 
 const LIMIT: usize = 1024 * 1024;
+const TREE_BUDGET: usize = 1_114_112; // LIMIT (1 MiB) + 64 KiB metadata margin
 const GENERATION: &str = "..h3s-";
+/// The ServiceAccount directory every container with automount reaches.
+const SERVICE_ACCOUNT_VOLUME: &str = "kube-api-access";
+const SERVICE_ACCOUNT_PATH: &str = "/var/run/secrets/kubernetes.io/serviceaccount";
+/// Bound tokens are reminted well before the API stops accepting them.
+const TOKEN_REFRESH: std::time::Duration = std::time::Duration::from_secs(2400);
+
 #[derive(PartialEq, Eq)]
 struct File {
     bytes: Vec<u8>,
@@ -34,6 +41,26 @@ struct Source<'a> {
     optional: bool,
     mode: u32,
 }
+struct ClaimVolume {
+    name: String,
+    claim: String,
+    sub_path: Option<String>,
+}
+struct ItemRef {
+    name: String,
+    files: Payload,
+}
+struct PrepareSpec<'a> {
+    sources: Vec<Source<'a>>,
+    claims: Vec<ClaimVolume>,
+    automount: bool,
+}
+struct PreparedPod {
+    prepared: Vec<ItemRef>,
+    account: Option<Payload>,
+    claim_paths: Vec<PathBuf>,
+}
+
 fn array(v: &Value) -> Result<&[Value]> {
     if v.is_null() {
         Ok(&[])
@@ -106,50 +133,181 @@ fn sources(p: &Value) -> Result<Vec<Source<'_>>> {
     }
     Ok(out)
 }
-fn payload(source: &Source<'_>, mut data: BTreeMap<String, Vec<u8>>) -> Result<Payload> {
-    let mut out = Payload::new();
-    let items = array(&source.spec["items"])?;
-    if items.is_empty() {
-        for (name, bytes) in data {
-            out.insert(
-                name,
-                File {
-                    bytes,
-                    mode: source.mode,
-                },
-            );
-        }
-    } else {
-        for item in items {
-            // A key may intentionally be projected at more than one path.
-            match data.get_mut(pod::text(item, "key")?) {
-                Some(bytes) => {
-                    out.insert(
-                        pod::text(item, "path")?.into(),
-                        File {
-                            bytes: bytes.clone(),
-                            mode: mode(&item["mode"], source.mode)?,
-                        },
-                    );
-                }
-                None if source.optional => {}
-                None => return Err(invalid("required projected key is missing")),
-            }
-        }
+fn insert_all_keys(data: BTreeMap<String, Vec<u8>>, default_mode: u32, out: &mut Payload) {
+    for (name, bytes) in data {
+        out.insert(
+            name,
+            File {
+                bytes,
+                mode: default_mode,
+            },
+        );
     }
+}
+/// # Errors
+///
+/// Returns an error if the item path or file mode is invalid.
+fn build_selected_file(item: &Value, bytes: &[u8], default_mode: u32) -> Result<(String, File)> {
+    let path = pod::text(item, "path")?.into();
+    let file_mode = mode(item.get("mode").unwrap_or(&Value::Null), default_mode)?;
+    Ok((
+        path,
+        File {
+            bytes: bytes.to_vec(),
+            mode: file_mode,
+        },
+    ))
+}
+/// # Errors
+///
+/// Returns an error if an item is missing required fields, a non-optional key
+/// is absent, or a mode is invalid.
+fn missing_key_result(optional: bool) -> Result<()> {
+    if optional {
+        Ok(())
+    } else {
+        Err(invalid("required projected key is missing"))
+    }
+}
+/// # Errors
+fn insert_selected_item(
+    item: &Value,
+    source: &Source<'_>,
+    data: &BTreeMap<String, Vec<u8>>,
+    out: &mut Payload,
+) -> Result<()> {
+    // A key may intentionally be projected at more than one path.
+    let key = pod::text(item, "key")?;
+    let Some(bytes) = data.get(key) else {
+        return missing_key_result(source.optional);
+    };
+    let (path, file) = build_selected_file(item, bytes, source.mode)?;
+    out.insert(path, file);
+    Ok(())
+}
+/// # Errors
+///
+/// Returns an error if paths conflict or the payload exceeds file or byte limits.
+fn validate_payload(out: &Payload) -> Result<()> {
     paths(out.keys().map(String::as_str))?;
-    if out.len() > 1024
-        || out
-            .values()
-            .try_fold(0usize, |n, f| n.checked_add(f.bytes.len()))
-            .is_none_or(|n| n > LIMIT)
-    {
+    let total = out
+        .values()
+        .try_fold(0usize, |n, f| n.checked_add(f.bytes.len()));
+    if out.len() > 1024 || total.is_none_or(|n| n > LIMIT) {
         return Err(invalid("projected volume exceeds size or file limit"));
     }
+    Ok(())
+}
+/// # Errors
+fn payload(source: &Source<'_>, data: BTreeMap<String, Vec<u8>>) -> Result<Payload> {
+    let mut out = Payload::new();
+    let items = array(source.spec.get("items").unwrap_or(&Value::Null))?;
+    if items.is_empty() {
+        insert_all_keys(data, source.mode, &mut out);
+    } else {
+        for item in items {
+            insert_selected_item(item, source, &data, &mut out)?;
+        }
+    }
+    validate_payload(&out)?;
     Ok(out)
 }
 fn optional_field(v: &Value) -> bool {
     v.get("optional") == Some(&Value::Bool(true))
+}
+/// # Errors
+///
+/// Returns an error if token issuance fails or the token path is missing.
+async fn projected_token(
+    agent: &Agent,
+    p: &Value,
+    ns: &str,
+    token: &Value,
+) -> Result<(String, File)> {
+    let account = p
+        .pointer("/spec/serviceAccountName")
+        .and_then(Value::as_str)
+        .unwrap_or("default");
+    let issued = inputs::token(
+        agent,
+        ns,
+        account,
+        pod::text(&p["metadata"], "name")?,
+        pod::text(&p["metadata"], "uid")?,
+    )
+    .await?;
+    Ok((
+        pod::text(token, "path")?.to_owned(),
+        File {
+            bytes: issued.into_bytes(),
+            mode: 0o644,
+        },
+    ))
+}
+/// # Errors
+///
+/// Returns an error if ConfigMap input resolution or payload validation fails.
+async fn projected_config_map(
+    agent: &Agent,
+    ns: &str,
+    config: &Value,
+    scope: &str,
+) -> Result<Payload> {
+    let name = pod::text(config, "name")?;
+    let optional = optional_field(config);
+    let data = inputs::data(
+        agent,
+        inputs::DataSpec {
+            namespace: ns,
+            kind: "configmaps",
+            name,
+            scope,
+            optional,
+            binary: true,
+        },
+    )
+    .await?;
+    let projected = Source {
+        name: "",
+        object: name,
+        kind: "configmaps",
+        spec: config,
+        optional,
+        mode: mode(config.get("defaultMode").unwrap_or(&Value::Null), 0o644)?,
+    };
+    payload(&projected, data)
+}
+fn projected_downward_api(ns: &str) -> (String, File) {
+    (
+        "namespace".into(),
+        File {
+            bytes: ns.as_bytes().to_vec(),
+            mode: 0o644,
+        },
+    )
+}
+/// # Errors
+///
+/// Returns an error if the projected source is unsupported or fails to load.
+async fn projected_source(
+    agent: &Agent,
+    p: &Value,
+    ns: &str,
+    source: &Value,
+    scope: &str,
+) -> Result<Payload> {
+    if let Some(token) = source.get("serviceAccountToken").filter(|v| !v.is_null()) {
+        let (path, file) = projected_token(agent, p, ns, token).await?;
+        return Ok(Payload::from([(path, file)]));
+    }
+    if let Some(config) = source.get("configMap").filter(|v| !v.is_null()) {
+        return projected_config_map(agent, ns, config, scope).await;
+    }
+    if source.get("downwardAPI").is_some_and(|v| !v.is_null()) {
+        let (path, file) = projected_downward_api(ns);
+        return Ok(Payload::from([(path, file)]));
+    }
+    Err(invalid("unsupported projected volume source"))
 }
 /// A projected volume whose sources are the bound token, the cluster CA and the
 /// namespace the API injects for `automountServiceAccountToken`.
@@ -163,206 +321,275 @@ async fn projected_files(
 ) -> Result<Payload> {
     let mut files = Payload::new();
     for source in array(&volume["projected"]["sources"])? {
-        if !source["serviceAccountToken"].is_null() {
-            let token = &source["serviceAccountToken"];
-            let account = p["spec"]["serviceAccountName"]
-                .as_str()
-                .unwrap_or("default");
-            let issued = inputs::token(
-                agent,
-                ns,
-                account,
-                pod::text(&p["metadata"], "name")?,
-                pod::text(&p["metadata"], "uid")?,
-            )
-            .await?;
-            files.insert(
-                pod::text(token, "path")?.to_owned(),
-                File {
-                    bytes: issued.into_bytes(),
-                    mode: 0o644,
-                },
-            );
-        } else if !source["configMap"].is_null() {
-            let config = &source["configMap"];
-            let name = pod::text(config, "name")?;
-            let optional = optional_field(config);
-            let data = inputs::data(
-                agent,
-                inputs::DataSpec {
-                    namespace: ns,
-                    kind: "configmaps",
-                    name,
-                    scope,
-                    optional,
-                    binary: true,
-                },
-            )
-            .await?;
-            let projected = Source {
-                name: "",
-                object: name,
-                kind: "configmaps",
-                spec: config,
-                optional,
-                mode: mode(&config["defaultMode"], 0o644)?,
-            };
-            for (path, file) in payload(&projected, data)? {
-                files.insert(path, file);
-            }
-        } else if !source["downwardAPI"].is_null() {
-            files.insert(
-                "namespace".into(),
-                File {
-                    bytes: ns.as_bytes().to_vec(),
-                    mode: 0o644,
-                },
-            );
-        } else {
-            return Err(invalid("unsupported projected volume source"));
-        }
+        files.extend(projected_source(agent, p, ns, source, scope).await?);
     }
     Ok(files)
 }
-pub async fn prepare(agent: &Agent, p: &Value, pod_root: &Path) -> Result<()> {
-    let sources = sources(p)?;
-    let claims = claim_volumes(p)?;
-    let automount = p["spec"]["automountServiceAccountToken"] == true;
-    if sources.is_empty() && claims.is_empty() && !automount {
-        return Ok(());
-    }
-    let ns = pod::text(&p["metadata"], "namespace")?;
-    let scope = inputs::input_scope(p)?;
-    // Resolve all required inputs before mutating any mounted payload.
-    let mut prepared = vec![];
-    for source in &sources {
+/// # Errors
+///
+/// Returns an error if fetching or validating any ConfigMap/Secret source fails.
+async fn fetch_sources(
+    agent: &Agent,
+    sources: &[Source<'_>],
+    ns: &str,
+    scope: &str,
+) -> Result<Vec<ItemRef>> {
+    let mut out = vec![];
+    for source in sources {
         let data = inputs::data(
             agent,
             inputs::DataSpec {
                 namespace: ns,
                 kind: source.kind,
                 name: source.object,
-                scope: &scope,
+                scope,
                 optional: source.optional,
                 binary: true,
             },
         )
         .await?;
-        prepared.push((source.name.to_owned(), payload(source, data)?));
+        out.push(ItemRef {
+            name: source.name.to_owned(),
+            files: payload(source, data)?,
+        });
     }
+    Ok(out)
+}
+/// # Errors
+///
+/// Returns an error if any projected volume cannot be resolved.
+/// # Errors
+///
+/// Returns an error if the projected volume name is missing or source loading fails.
+async fn fetch_one_projected(
+    agent: &Agent,
+    p: &Value,
+    ns: &str,
+    volume: &Value,
+    scope: &str,
+) -> Result<Option<ItemRef>> {
+    if volume.get("projected").is_none_or(Value::is_null) {
+        return Ok(None);
+    }
+    let files = projected_files(agent, p, ns, volume, scope).await?;
+    Ok(Some(ItemRef {
+        name: pod::text(volume, "name")?.to_owned(),
+        files,
+    }))
+}
+/// # Errors
+async fn fetch_projected(agent: &Agent, p: &Value, ns: &str, scope: &str) -> Result<Vec<ItemRef>> {
+    let mut out = vec![];
     for volume in array(&p["spec"]["volumes"])? {
-        if volume["projected"].is_null() {
-            continue;
+        if let Some(item) = fetch_one_projected(agent, p, ns, volume, scope).await? {
+            out.push(item);
         }
-        let files = projected_files(agent, p, ns, volume, &scope).await?;
-        prepared.push((pod::text(volume, "name")?.to_owned(), files));
     }
-    let account = match automount {
-        true => Some(
-            account_files(
-                agent,
-                p,
-                pod_root,
-                ns,
-                pod::text(&p["metadata"], "name")?,
-                pod::text(&p["metadata"], "uid")?,
-            )
-            .await?,
-        ),
-        false => None,
-    };
-    // The provisioner names each claim's directory; the kubelet owns it here.
-    for (_, claim, _) in &claims {
-        let path = inputs::claim(agent, ns, claim, &scope).await?;
-        if path != claim_path(ns, claim) {
+    Ok(out)
+}
+/// # Errors
+///
+/// Returns an error if any claim path cannot be resolved or escapes the local-path root.
+async fn fetch_claims(
+    agent: &Agent,
+    claims: &[ClaimVolume],
+    ns: &str,
+    scope: &str,
+) -> Result<Vec<PathBuf>> {
+    let mut out = vec![];
+    for item in claims {
+        let path = inputs::claim(agent, ns, &item.claim, scope).await?;
+        if path != claim_path(ns, &item.claim) {
             return Err(invalid(
                 "only the local-path provisioner's own directory is mounted",
             ));
         }
-        real_directory_private(Path::new(&path))?;
+        out.push(PathBuf::from(path));
     }
-    let root = pod_root.join("volumes");
-    ram_mount(&root)?;
-    for (name, files) in prepared {
-        let dir = root.join(&name);
-        real_directory(&dir, 0o755)?;
-        project(&dir, &files)?;
+    Ok(out)
+}
+/// # Errors
+///
+/// Returns an error if creating or updating a projection directory fails.
+fn write_projection(root: &Path, name: &str, files: &Payload) -> Result<()> {
+    let dir = root.join(name);
+    real_directory(&dir, 0o755)?;
+    project(&dir, files)
+}
+/// # Errors
+///
+/// Returns an error if any prepared or ServiceAccount projection fails to write.
+fn write_all_projections(
+    root: &Path,
+    prepared: &[ItemRef],
+    account: Option<&Payload>,
+) -> Result<()> {
+    for item in prepared {
+        write_projection(root, &item.name, &item.files)?;
     }
     if let Some(files) = account {
-        let dir = root.join(SERVICE_ACCOUNT_VOLUME);
-        real_directory(&dir, 0o755)?;
-        project(&dir, &files)?;
+        write_projection(root, SERVICE_ACCOUNT_VOLUME, files)?;
     }
     Ok(())
 }
-/// The ServiceAccount directory every container with automount reaches.
-const SERVICE_ACCOUNT_VOLUME: &str = "kube-api-access";
-const SERVICE_ACCOUNT_PATH: &str = "/var/run/secrets/kubernetes.io/serviceaccount";
-/// Bound tokens are reminted well before the API stops accepting them.
-const TOKEN_REFRESH: std::time::Duration = std::time::Duration::from_secs(2400);
+/// # Errors
+///
+/// Returns an error if claim directory creation, tmpfs mounting, or projection fails.
+fn materialize_volumes(root: &Path, data: &PreparedPod) -> Result<()> {
+    for path in &data.claim_paths {
+        real_directory_private(path)?;
+    }
+    ram_mount(root)?;
+    write_all_projections(root, &data.prepared, data.account.as_ref())
+}
+/// # Errors
+///
+/// Returns an error if resolving ServiceAccount files fails when automount is enabled.
+async fn fetch_account(
+    agent: &Agent,
+    p: &Value,
+    pod_root: &Path,
+    ns: &str,
+    automount: bool,
+) -> Result<Option<Payload>> {
+    if !automount {
+        return Ok(None);
+    }
+    let name = pod::text(&p["metadata"], "name")?;
+    let uid = pod::text(&p["metadata"], "uid")?;
+    Ok(Some(
+        account_files(agent, p, pod_root, ns, name, uid).await?,
+    ))
+}
+/// # Errors
+///
+/// Returns an error if volume or claim specifications are malformed.
+fn parse_prepare_spec(p: &Value) -> Result<PrepareSpec<'_>> {
+    Ok(PrepareSpec {
+        sources: sources(p)?,
+        claims: claim_volumes(p)?,
+        automount: p.pointer("/spec/automountServiceAccountToken") == Some(&Value::Bool(true)),
+    })
+}
+fn spec_is_empty(spec: &PrepareSpec<'_>) -> bool {
+    spec.sources.is_empty() && spec.claims.is_empty() && !spec.automount
+}
+/// # Errors
+///
+/// Returns an error if any required Pod volume input fails to resolve.
+/// # Errors
+///
+/// Returns an error if any ConfigMap, Secret, or projected volume fails to load.
+async fn fetch_volume_items(
+    agent: &Agent,
+    p: &Value,
+    sources: &[Source<'_>],
+    ns: &str,
+    scope: &str,
+) -> Result<Vec<ItemRef>> {
+    let mut prepared = fetch_sources(agent, sources, ns, scope).await?;
+    prepared.extend(fetch_projected(agent, p, ns, scope).await?);
+    Ok(prepared)
+}
+/// # Errors
+///
+/// Returns an error if the pod namespace or input scope cannot be determined.
+fn pod_ns_and_scope(p: &Value) -> Result<(&str, String)> {
+    let ns = pod::text(&p["metadata"], "namespace")?;
+    let scope = inputs::input_scope(p)?;
+    Ok((ns, scope))
+}
+/// # Errors
+async fn fetch_prepared(
+    agent: &Agent,
+    p: &Value,
+    pod_root: &Path,
+    spec: &PrepareSpec<'_>,
+) -> Result<PreparedPod> {
+    let (ns, scope) = pod_ns_and_scope(p)?;
+    // Resolve all required inputs before mutating any mounted payload.
+    let prepared = fetch_volume_items(agent, p, &spec.sources, ns, &scope).await?;
+    let account = fetch_account(agent, p, pod_root, ns, spec.automount).await?;
+    let claim_paths = fetch_claims(agent, &spec.claims, ns, &scope).await?;
+    Ok(PreparedPod {
+        prepared,
+        account,
+        claim_paths,
+    })
+}
+/// # Errors
+///
+/// Returns an error if the blocking materialization task fails or panics.
+async fn run_materialize(root: PathBuf, data: PreparedPod) -> Result<()> {
+    tokio::task::spawn_blocking(move || materialize_volumes(&root, &data))
+        .await
+        .map_err(std::io::Error::other)?
+}
+/// # Errors
+pub async fn prepare(agent: &Agent, p: &Value, pod_root: &Path) -> Result<()> {
+    let spec = parse_prepare_spec(p)?;
+    if spec_is_empty(&spec) {
+        return Ok(());
+    }
+    let data = fetch_prepared(agent, p, pod_root, &spec).await?;
+    run_materialize(pod_root.join("volumes"), data).await
+}
 /// The directory the API's local-path provisioner hands this claim. `prepare`
 /// checks the bound volume publishes exactly this path before mounting it.
 fn claim_path(namespace: &str, claim: &str) -> String {
     format!("/var/lib/hedronetes/local-path/{namespace}_{claim}")
 }
 /// Node-local claim volumes: name, claim name, optional subPath.
-fn claim_volumes(p: &Value) -> Result<Vec<(String, String, Option<String>)>> {
+/// # Errors
+///
+/// Returns an error if a claim volume is missing its name or claim name.
+fn parse_claim_volume(v: &Value) -> Result<Option<ClaimVolume>> {
+    let Some(source) = v.get("persistentVolumeClaim").filter(|s| !s.is_null()) else {
+        return Ok(None);
+    };
+    Ok(Some(ClaimVolume {
+        name: pod::text(v, "name")?.to_owned(),
+        claim: pod::text(source, "claimName")?.to_owned(),
+        sub_path: source
+            .get("subPath")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned),
+    }))
+}
+/// # Errors
+fn claim_volumes(p: &Value) -> Result<Vec<ClaimVolume>> {
     let mut out = vec![];
     for v in array(&p["spec"]["volumes"])? {
-        if v["persistentVolumeClaim"].is_null() {
-            continue;
+        if let Some(item) = parse_claim_volume(v)? {
+            out.push(item);
         }
-        let source = &v["persistentVolumeClaim"];
-        out.push((
-            pod::text(v, "name")?.to_owned(),
-            pod::text(source, "claimName")?.to_owned(),
-            source["subPath"]
-                .as_str()
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned),
-        ));
     }
     Ok(out)
 }
-fn stale(path: &Path) -> bool {
-    match fs::metadata(path).and_then(|m| m.modified()) {
-        Ok(modified) => modified
-            .elapsed()
-            .map(|age| age >= TOKEN_REFRESH)
-            .unwrap_or(true),
-        Err(_) => true,
-    }
+fn is_expired(modified: std::time::SystemTime, max_age: std::time::Duration) -> bool {
+    modified.elapsed().map_or(true, |age| age >= max_age)
 }
-/// The projected ServiceAccount files: a bound token, the cluster CA and the
-/// namespace. A live projection is reused until it needs reminting.
-async fn account_files(
-    agent: &Agent,
-    p: &Value,
-    pod_root: &Path,
-    ns: &str,
-    name: &str,
-    uid: &str,
-) -> Result<Payload> {
-    let dir = pod_root.join("volumes").join(SERVICE_ACCOUNT_VOLUME);
-    let mut files = Payload::new();
-    let mut token = None;
-    if let Some(generation) = current(&dir)? {
-        let path = generation.join("token");
-        if !stale(&path) {
-            token = Some(fs::read(path)?);
-        }
-    }
-    let token = match token {
-        Some(bytes) => bytes,
-        None => {
-            let account = p["spec"]["serviceAccountName"]
-                .as_str()
-                .unwrap_or("default");
-            inputs::token(agent, ns, account, name, uid)
-                .await?
-                .into_bytes()
-        }
+fn stale(path: &Path) -> bool {
+    fs::metadata(path)
+        .and_then(|m| m.modified())
+        .map_or(true, |modified| is_expired(modified, TOKEN_REFRESH))
+}
+/// # Errors
+///
+/// Returns an error if reading the active generation link or token file fails.
+fn read_fresh_token(dir: &Path) -> Result<Option<Vec<u8>>> {
+    let Some(generation) = current(dir)? else {
+        return Ok(None);
     };
+    let path = generation.join("token");
+    if stale(&path) {
+        return Ok(None);
+    }
+    Ok(Some(fs::read(path)?))
+}
+fn build_account_payload(token: Vec<u8>, ca_pem: &str, ns: &str) -> Payload {
+    let mut files = Payload::new();
     files.insert(
         "token".into(),
         File {
@@ -373,7 +600,7 @@ async fn account_files(
     files.insert(
         "ca.crt".into(),
         File {
-            bytes: agent.ca_pem.clone().into_bytes(),
+            bytes: ca_pem.as_bytes().to_vec(),
             mode: 0o644,
         },
     );
@@ -384,80 +611,172 @@ async fn account_files(
             mode: 0o644,
         },
     );
-    Ok(files)
+    files
 }
-pub fn mounts(p: &Value, c: &Value, pod_root: &Path) -> Result<Vec<Mount>> {
-    let claims = claim_volumes(p)?;
-    let ns = pod::text(&p["metadata"], "namespace")?;
-    let mut mounts: Vec<Mount> = array(&c["volumeMounts"])?
+/// The projected ServiceAccount files: a bound token, the cluster CA and the
+/// namespace. A live projection is reused until it needs reminting.
+/// # Errors
+/// # Errors
+///
+/// Returns an error if minting a fresh ServiceAccount token fails.
+async fn mint_account_token(
+    agent: &Agent,
+    p: &Value,
+    ns: &str,
+    name: &str,
+    uid: &str,
+) -> Result<Vec<u8>> {
+    let account = p
+        .pointer("/spec/serviceAccountName")
+        .and_then(Value::as_str)
+        .unwrap_or("default");
+    Ok(inputs::token(agent, ns, account, name, uid)
+        .await?
+        .into_bytes())
+}
+/// # Errors
+async fn account_files(
+    agent: &Agent,
+    p: &Value,
+    pod_root: &Path,
+    ns: &str,
+    name: &str,
+    uid: &str,
+) -> Result<Payload> {
+    let dir = pod_root.join("volumes").join(SERVICE_ACCOUNT_VOLUME);
+    let cached = tokio::task::spawn_blocking(move || read_fresh_token(&dir))
+        .await
+        .map_err(std::io::Error::other)??;
+    let token = match cached {
+        Some(bytes) => bytes,
+        None => mint_account_token(agent, p, ns, name, uid).await?,
+    };
+    Ok(build_account_payload(token, &agent.ca_pem, ns))
+}
+/// # Errors
+///
+/// Returns an error if the path is not valid UTF-8.
+fn path_to_str(path: &Path) -> Result<String> {
+    path.to_str()
+        .map(str::to_owned)
+        .ok_or_else(|| invalid("non UTF-8 volume path"))
+}
+fn claim_host_path(ns: &str, claim: &str, sub_path: Option<&str>) -> PathBuf {
+    let mut host = PathBuf::from(claim_path(ns, claim));
+    if let Some(sub_path) = sub_path {
+        host.push(sub_path);
+    }
+    host
+}
+/// # Errors
+///
+/// Returns an error if required mount fields are missing or paths are non-UTF-8.
+fn mount_target(
+    m: &Value,
+    name: &str,
+    claims: &[ClaimVolume],
+    ns: &str,
+    pod_root: &Path,
+) -> (PathBuf, bool) {
+    match claims.iter().find(|item| item.name == name) {
+        Some(item) => (
+            claim_host_path(ns, &item.claim, item.sub_path.as_deref()),
+            m.get("readOnly") == Some(&Value::Bool(true)),
+        ),
+        None => (pod_root.join("volumes").join(name), true),
+    }
+}
+/// # Errors
+fn build_mount(m: &Value, claims: &[ClaimVolume], ns: &str, pod_root: &Path) -> Result<Mount> {
+    let name = pod::text(m, "name")?;
+    let (host, readonly) = mount_target(m, name, claims, ns, pod_root);
+    Ok(Mount {
+        container_path: pod::text(m, "mountPath")?.into(),
+        host_path: path_to_str(&host)?,
+        readonly,
+        ..Default::default()
+    })
+}
+/// # Errors
+///
+/// Returns an error if the synthesized ServiceAccount mount path is non-UTF-8.
+fn maybe_add_service_account_mount(
+    p: &Value,
+    pod_root: &Path,
+    mounts: &mut Vec<Mount>,
+) -> Result<()> {
+    let automount = p.pointer("/spec/automountServiceAccountToken") == Some(&Value::Bool(true));
+    let already_mounted = mounts
         .iter()
-        .map(|m| {
-            let name = pod::text(m, "name")?;
-            let (host, readonly) = match claims.iter().find(|(volume, _, _)| volume == name) {
-                Some((_, claim, sub_path)) => {
-                    let mut host = PathBuf::from(claim_path(ns, claim));
-                    if let Some(sub_path) = sub_path {
-                        host.push(sub_path);
-                    }
-                    (host, m["readOnly"] == true)
-                }
-                None => (pod_root.join("volumes").join(name), true),
-            };
-            Ok(Mount {
-                container_path: pod::text(m, "mountPath")?.into(),
-                host_path: host
-                    .to_str()
-                    .ok_or_else(|| invalid("non UTF-8 volume path"))?
-                    .into(),
-                readonly,
-                ..Default::default()
-            })
-        })
-        .collect::<Result<_>>()?;
-    // Every container reaches the bound token, CA and namespace at the
-    // documented path unless it already mounts something there.
-    if p["spec"]["automountServiceAccountToken"] == true
-        && !mounts
-            .iter()
-            .any(|m| m.container_path == SERVICE_ACCOUNT_PATH)
-    {
+        .any(|m| m.container_path == SERVICE_ACCOUNT_PATH);
+    if automount && !already_mounted {
         mounts.push(Mount {
             container_path: SERVICE_ACCOUNT_PATH.into(),
-            host_path: pod_root
-                .join("volumes")
-                .join(SERVICE_ACCOUNT_VOLUME)
-                .to_str()
-                .ok_or_else(|| invalid("non UTF-8 volume path"))?
-                .into(),
+            host_path: path_to_str(&pod_root.join("volumes").join(SERVICE_ACCOUNT_VOLUME))?,
             readonly: true,
             ..Default::default()
         });
     }
+    Ok(())
+}
+/// # Errors
+pub fn mounts(p: &Value, c: &Value, pod_root: &Path) -> Result<Vec<Mount>> {
+    let claims = claim_volumes(p)?;
+    let ns = pod::text(&p["metadata"], "namespace")?;
+    let mut mounts: Vec<Mount> = array(c.get("volumeMounts").unwrap_or(&Value::Null))?
+        .iter()
+        .map(|m| build_mount(m, &claims, ns, pod_root))
+        .collect::<Result<_>>()?;
+    // Every container reaches the bound token, CA and namespace at the
+    // documented path unless it already mounts something there.
+    maybe_add_service_account_mount(p, pod_root, &mut mounts)?;
     Ok(mounts)
+}
+/// # Errors
+///
+/// Returns an error if creating the missing directory fails.
+fn create_dir_entry(path: &Path, create_all: bool) -> Result<()> {
+    if create_all {
+        fs::create_dir_all(path)?;
+    } else {
+        fs::create_dir(path)?;
+    }
+    Ok(())
+}
+/// # Errors
+fn require_dir(meta: &fs::Metadata, err_msg: &'static str) -> Result<()> {
+    if meta.is_dir() {
+        Ok(())
+    } else {
+        Err(invalid(err_msg))
+    }
+}
+/// # Errors
+fn create_if_missing(path: &Path, err: std::io::Error, create_all: bool) -> Result<()> {
+    if err.kind() == std::io::ErrorKind::NotFound {
+        create_dir_entry(path, create_all)
+    } else {
+        Err(err.into())
+    }
+}
+/// # Errors
+fn ensure_dir_kind(path: &Path, create_all: bool, err_msg: &'static str) -> Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => require_dir(&meta, err_msg),
+        Err(err) => create_if_missing(path, err, create_all),
+    }
 }
 /// A claim directory is shared by every Pod on the node: 0777 like the upstream
 /// local-path helper, and never a symlink this process did not just create.
+/// # Errors
 fn real_directory_private(path: &Path) -> Result<()> {
-    match fs::symlink_metadata(path) {
-        Ok(m) if m.is_dir() => {}
-        Ok(_) => return Err(invalid("claim directory is not a real directory")),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            fs::create_dir_all(path)?;
-        }
-        Err(e) => return Err(e.into()),
-    }
+    ensure_dir_kind(path, true, "claim directory is not a real directory")?;
     fs::set_permissions(path, fs::Permissions::from_mode(0o777))?;
     Ok(())
 }
+/// # Errors
 fn real_directory(path: &Path, permissions: u32) -> Result<()> {
-    match fs::symlink_metadata(path) {
-        Ok(m) if m.is_dir() => {}
-        Ok(_) => return Err(invalid("projection directory is not a real directory")),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            fs::create_dir(path)?;
-        }
-        Err(e) => return Err(e.into()),
-    }
+    ensure_dir_kind(path, false, "projection directory is not a real directory")?;
     fs::set_permissions(path, fs::Permissions::from_mode(permissions))?;
     Ok(())
 }
@@ -479,48 +798,88 @@ fn current(dir: &Path) -> Result<Option<PathBuf>> {
         Err(e) => Err(e.into()),
     }
 }
+/// # Errors
+///
+/// Returns an error if opening, reading, or sizing a projected file fails.
+/// # Errors
+///
+/// Returns an error if opening or reading the projected file exceeds the remaining budget.
+/// # Errors
+///
+/// Returns an error if the file count or size exceeds the remaining budget.
+fn check_file_budget(meta_len: u64, file_count: usize, remaining: usize) -> Result<()> {
+    if meta_len > remaining as u64 || file_count >= 1024 {
+        return Err(invalid("oversized projection tree"));
+    }
+    Ok(())
+}
+/// # Errors
+///
+/// Returns an error if reading exceeds the remaining byte budget.
+fn read_bounded_bytes(file: &mut fs::File, remaining: &mut usize) -> Result<Vec<u8>> {
+    let mut bytes = vec![];
+    file.take(*remaining as u64 + 1).read_to_end(&mut bytes)?;
+    *remaining = remaining
+        .checked_sub(bytes.len())
+        .ok_or_else(|| invalid("oversized projection tree"))?;
+    Ok(bytes)
+}
+/// # Errors
+fn open_projected_bytes(path: &Path, file_count: usize, remaining: &mut usize) -> Result<File> {
+    let mut file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(path)?;
+    let meta = file.metadata()?;
+    check_file_budget(meta.len(), file_count, *remaining)?;
+    let bytes = read_bounded_bytes(&mut file, remaining)?;
+    Ok(File {
+        bytes,
+        mode: meta.permissions().mode() & 0o777,
+    })
+}
+/// # Errors
+fn read_projected_file(
+    root: &Path,
+    path: &Path,
+    out: &mut Payload,
+    remaining: &mut usize,
+) -> Result<()> {
+    let file = open_projected_bytes(path, out.len(), remaining)?;
+    let name = path
+        .strip_prefix(root)
+        .ok()
+        .and_then(Path::to_str)
+        .ok_or_else(|| invalid("invalid projection tree path"))?;
+    out.insert(name.into(), file);
+    Ok(())
+}
+/// # Errors
+///
+/// Returns an error if an entry is unexpected or exceeds tree traversal budgets.
+fn read_tree_entry(
+    root: &Path,
+    entry: &fs::DirEntry,
+    out: &mut Payload,
+    remaining: &mut usize,
+) -> Result<()> {
+    let kind = entry.file_type()?;
+    let path = entry.path();
+    if kind.is_dir() {
+        // Every directory consumes budget too, preventing unbounded traversal.
+        *remaining = remaining
+            .checked_sub(1)
+            .ok_or_else(|| invalid("oversized projection tree"))?;
+        read_tree(root, &path, out, remaining)
+    } else if kind.is_file() {
+        read_projected_file(root, &path, out, remaining)
+    } else {
+        Err(invalid("unexpected object in projection generation"))
+    }
+}
 fn read_tree(root: &Path, dir: &Path, out: &mut Payload, remaining: &mut usize) -> Result<()> {
     for entry in fs::read_dir(dir)? {
-        let entry = entry?;
-        let kind = entry.file_type()?;
-        let path = entry.path();
-        if kind.is_dir() {
-            // Every directory consumes budget too, preventing unbounded traversal.
-            *remaining = remaining
-                .checked_sub(1)
-                .ok_or_else(|| invalid("oversized projection tree"))?;
-            read_tree(root, &path, out, remaining)?;
-        } else if kind.is_file() {
-            let mut file = fs::OpenOptions::new()
-                .read(true)
-                .custom_flags(libc::O_NOFOLLOW)
-                .open(&path)?;
-            let meta = file.metadata()?;
-            if meta.len() > *remaining as u64 || out.len() >= 1024 {
-                return Err(invalid("oversized projection tree"));
-            }
-            let mut bytes = vec![];
-            (&mut file)
-                .take(*remaining as u64 + 1)
-                .read_to_end(&mut bytes)?;
-            *remaining = remaining
-                .checked_sub(bytes.len())
-                .ok_or_else(|| invalid("oversized projection tree"))?;
-            let name = path
-                .strip_prefix(root)
-                .ok()
-                .and_then(Path::to_str)
-                .ok_or_else(|| invalid("invalid projection tree path"))?;
-            out.insert(
-                name.into(),
-                File {
-                    bytes,
-                    mode: meta.permissions().mode() & 0o777,
-                },
-            );
-        } else {
-            return Err(invalid("unexpected object in projection generation"));
-        }
+        read_tree_entry(root, &entry?, out, remaining)?;
     }
     Ok(())
 }
@@ -536,63 +895,75 @@ fn ensure_link(dir: &Path, name: &str, target: &Path) -> Result<()> {
         Err(e) => Err(e.into()),
     }
 }
-fn project(dir: &Path, files: &Payload) -> Result<()> {
-    let old = current(dir)?;
+/// # Errors
+///
+/// Returns an error if the active generation cannot be read.
+fn projection_changed(dir: &Path, files: &Payload) -> Result<bool> {
+    let Some(old) = current(dir)? else {
+        return Ok(true);
+    };
     let mut previous = Payload::new();
-    if let Some(old) = &old {
-        read_tree(old, old, &mut previous, &mut (LIMIT + 65536))?;
+    let mut budget = TREE_BUDGET;
+    read_tree(&old, &old, &mut previous, &mut budget)?;
+    Ok(previous != *files)
+}
+/// # Errors
+///
+/// Returns an error if any parent directory fails creation or is not a real directory.
+///
+/// # Panics
+///
+/// Panics if `path` is not located beneath `root`.
+fn ensure_parent_dirs(root: &Path, path: &Path) -> Result<()> {
+    let parent = path
+        .parent()
+        .ok_or_else(|| invalid("missing projection parent"))?;
+    let mut next = root.to_path_buf();
+    for part in parent
+        .strip_prefix(root)
+        .expect("local parent")
+        .components()
+    {
+        next.push(part);
+        real_directory(&next, 0o755)?;
     }
-    let changed = old.is_none() || previous != *files;
-    if changed {
-        let temp = tempfile::Builder::new()
-            .prefix(GENERATION)
-            .tempdir_in(dir)?;
-        fs::set_permissions(temp.path(), fs::Permissions::from_mode(0o755))?;
-        for (name, value) in files {
-            let path = temp.path().join(name);
-            let parent = path
-                .parent()
-                .ok_or_else(|| invalid("missing projection parent"))?;
-            let mut next = temp.path().to_path_buf();
-            for part in parent
-                .strip_prefix(temp.path())
-                .expect("local parent")
-                .components()
-            {
-                next.push(part);
-                real_directory(&next, 0o755)?;
-            }
-            let mut file = fs::OpenOptions::new()
-                .create_new(true)
-                .write(true)
-                .mode(0o600)
-                .custom_flags(libc::O_NOFOLLOW)
-                .open(path)?;
-            file.write_all(&value.bytes)?;
-            file.set_permissions(fs::Permissions::from_mode(value.mode))?;
-        }
-        // Payload is complete before publication. A crash before/after rename
-        // leaves either the previous generation or the new one usable.
-        let next = temp.keep();
-        let target = Path::new(next.file_name().expect("temporary generation"));
-        let pending = dir.join("..data_tmp");
-        if fs::symlink_metadata(&pending).is_ok() {
-            if !fs::symlink_metadata(&pending)?.file_type().is_symlink() {
-                return Err(invalid("invalid pending projection link"));
-            }
-            fs::remove_file(&pending)?;
-        }
-        symlink(target, &pending)?;
-        fs::rename(&pending, dir.join("..data"))?;
+    Ok(())
+}
+/// # Errors
+///
+/// Returns an error if parent directories or the projected file cannot be written.
+fn write_projected_file(root: &Path, name: &str, value: &File) -> Result<()> {
+    let path = root.join(name);
+    ensure_parent_dirs(root, &path)?;
+    let mut file = fs::OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(path)?;
+    file.write_all(&value.bytes)?;
+    file.set_permissions(fs::Permissions::from_mode(value.mode))?;
+    Ok(())
+}
+/// # Errors
+///
+/// Returns an error if creating the generation directory or writing files fails.
+fn stage_generation(dir: &Path, files: &Payload) -> Result<PathBuf> {
+    let temp = tempfile::Builder::new()
+        .prefix(GENERATION)
+        .tempdir_in(dir)?;
+    fs::set_permissions(temp.path(), fs::Permissions::from_mode(0o755))?;
+    for (name, value) in files {
+        write_projected_file(temp.path(), name, value)?;
     }
-    let top: BTreeSet<_> = files
-        .keys()
-        .map(|p| p.split('/').next().expect("file path"))
-        .collect();
-    for name in &top {
-        ensure_link(dir, name, &Path::new("..data").join(name))?;
-    }
-    let active = current(dir)?.ok_or_else(|| invalid("missing projection generation"))?;
+    // Payload is complete before publication. A crash before/after rename
+    // leaves either the previous generation or the new one usable.
+    Ok(temp.keep())
+}
+/// # Errors
+///
+/// Returns an error if `..data_tmp` exists as a non-symlink or cannot be removed.
+fn remove_pending_link(dir: &Path) -> Result<()> {
     let pending = dir.join("..data_tmp");
     if fs::symlink_metadata(&pending).is_ok() {
         if !fs::symlink_metadata(&pending)?.file_type().is_symlink() {
@@ -600,75 +971,194 @@ fn project(dir: &Path, files: &Payload) -> Result<()> {
         }
         fs::remove_file(pending)?;
     }
-    for entry in fs::read_dir(dir)? {
-        let entry = entry?;
-        let name = entry.file_name();
-        let name = name
-            .to_str()
-            .ok_or_else(|| invalid("invalid projection entry"))?;
-        if generation(name) && entry.path() != active {
-            if !entry.file_type()?.is_dir() {
-                return Err(invalid("invalid stale generation"));
-            }
-            fs::remove_dir_all(entry.path())?;
-        } else if !name.starts_with("..") && !top.contains(name) {
-            if !entry.file_type()?.is_symlink() {
-                return Err(invalid("invalid stale projection link"));
-            }
-            fs::remove_file(entry.path())?;
-        }
+    Ok(())
+}
+/// # Errors
+///
+/// Returns an error if symlinking or atomically renaming `..data_tmp` fails.
+///
+/// # Panics
+///
+/// Panics if `next` has no terminal file name component.
+fn publish_generation(dir: &Path, next: &Path) -> Result<()> {
+    let target = Path::new(next.file_name().expect("temporary generation"));
+    remove_pending_link(dir)?;
+    let pending = dir.join("..data_tmp");
+    symlink(target, &pending)?;
+    fs::rename(&pending, dir.join("..data"))?;
+    Ok(())
+}
+/// # Errors
+///
+/// Returns an error if any user-facing symlink cannot be verified or created.
+///
+/// # Panics
+///
+/// Panics if a projected key produces no leading path segment.
+fn reconcile_links<'a>(dir: &Path, files: &'a Payload) -> Result<BTreeSet<&'a str>> {
+    let top: BTreeSet<&'a str> = files
+        .keys()
+        .map(|p| p.split('/').next().expect("file path"))
+        .collect();
+    for name in &top {
+        ensure_link(dir, name, &Path::new("..data").join(name))?;
+    }
+    Ok(top)
+}
+/// # Errors
+///
+/// Returns an error if the stale generation entry is not a directory or removal fails.
+fn prune_stale_generation(entry: &fs::DirEntry) -> Result<()> {
+    if !entry.file_type()?.is_dir() {
+        return Err(invalid("invalid stale generation"));
+    }
+    fs::remove_dir_all(entry.path())?;
+    Ok(())
+}
+/// # Errors
+///
+/// Returns an error if the stale projection link is not a symlink or removal fails.
+fn prune_stale_link(entry: &fs::DirEntry) -> Result<()> {
+    if !entry.file_type()?.is_symlink() {
+        return Err(invalid("invalid stale projection link"));
+    }
+    fs::remove_file(entry.path())?;
+    Ok(())
+}
+/// # Errors
+///
+/// Returns an error if a stale generation or symlink has an unexpected file type.
+/// # Errors
+///
+/// Returns an error if a stale generation or projection link has an unexpected type.
+fn prune_named_entry(
+    entry: &fs::DirEntry,
+    name: &str,
+    active: &Path,
+    top: &BTreeSet<&str>,
+) -> Result<()> {
+    if generation(name) && entry.path() != active {
+        return prune_stale_generation(entry);
+    }
+    if !name.starts_with("..") && !top.contains(name) {
+        return prune_stale_link(entry);
     }
     Ok(())
 }
-
-#[cfg(target_os = "linux")]
-fn mounted(root: &Path) -> Result<bool> {
-    let target = root
+/// # Errors
+fn prune_one_entry(entry: &fs::DirEntry, active: &Path, top: &BTreeSet<&str>) -> Result<()> {
+    let name = entry.file_name();
+    let name = name
         .to_str()
-        .ok_or_else(|| invalid("non UTF-8 volume root"))?;
+        .ok_or_else(|| invalid("invalid projection entry"))?;
+    prune_named_entry(entry, name, active, top)
+}
+/// # Errors
+///
+/// Returns an error if listing the directory or removing stale entries fails.
+fn prune_stale_entries(dir: &Path, active: &Path, top: &BTreeSet<&str>) -> Result<()> {
+    for entry in fs::read_dir(dir)? {
+        prune_one_entry(&entry?, active, top)?;
+    }
+    Ok(())
+}
+/// # Errors
+fn project(dir: &Path, files: &Payload) -> Result<()> {
+    if projection_changed(dir, files)? {
+        let next = stage_generation(dir, files)?;
+        publish_generation(dir, &next)?;
+    }
+    let top = reconcile_links(dir, files)?;
+    let active = current(dir)?.ok_or_else(|| invalid("missing projection generation"))?;
+    remove_pending_link(dir)?;
+    prune_stale_entries(dir, &active, &top)
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn escape_mount_path(target: &str) -> String {
     // mountinfo escapes spaces, tabs, newlines and backslashes in mount paths.
-    let escaped = target
+    target
         .replace('\\', "\\134")
         .replace(' ', "\\040")
         .replace('\t', "\\011")
-        .replace('\n', "\\012");
-    for line in fs::read_to_string("/proc/self/mountinfo")?.lines() {
+        .replace('\n', "\\012")
+}
+#[cfg(any(target_os = "linux", test))]
+fn has_mount_opt(opts: &str, flag: &str) -> bool {
+    opts.split(',').any(|s| s == flag)
+}
+#[cfg(any(target_os = "linux", test))]
+fn is_valid_projection_mount(before: &[&str], after: &str) -> bool {
+    let mut tail = after.split_whitespace();
+    let source = (tail.next(), tail.next());
+    let fs_opts = tail.next().unwrap_or("");
+    let mnt_opts = before.get(5).copied().unwrap_or("");
+    source == (Some("tmpfs"), Some("h3s-projections"))
+        && has_mount_opt(mnt_opts, "nosuid")
+        && has_mount_opt(mnt_opts, "nodev")
+        && has_mount_opt(fs_opts, "noswap")
+}
+#[cfg(any(target_os = "linux", test))]
+/// # Errors
+///
+/// Returns an error if the target is mounted without private noswap tmpfs options.
+fn parse_mountinfo_target(mountinfo: &str, target: &str) -> Result<bool> {
+    let escaped = escape_mount_path(target);
+    for line in mountinfo.lines() {
         let Some((before, after)) = line.split_once(" - ") else {
             continue;
         };
         let fields: Vec<_> = before.split_whitespace().collect();
         if fields.get(4) == Some(&escaped.as_str()) {
-            if after.split_whitespace().next() != Some("tmpfs")
-                || after.split_whitespace().nth(1) != Some("h3s-projections")
-                || !fields.get(5).is_some_and(|opts| {
-                    ["nosuid", "nodev"]
-                        .iter()
-                        .all(|flag| opts.split(',').any(|s| s == *flag))
-                })
-                || !after
-                    .split_whitespace()
-                    .nth(2)
-                    .is_some_and(|opts| opts.split(',').any(|s| s == "noswap"))
-            {
-                return Err(invalid("projection root requires a private noswap tmpfs"));
-            }
-            return Ok(true);
+            return if is_valid_projection_mount(&fields, after) {
+                Ok(true)
+            } else {
+                Err(invalid("projection root requires a private noswap tmpfs"))
+            };
         }
     }
     Ok(false)
 }
 #[cfg(target_os = "linux")]
-fn ram_mount(root: &Path) -> Result<()> {
-    use std::{ffi::CString, os::unix::ffi::OsStrExt};
-    private::directory(root)?;
-    if mounted(root)? {
-        return Ok(());
-    }
+/// # Errors
+///
+/// Returns an error if the root path is non-UTF-8, mountinfo cannot be read, or
+/// the existing mount lacks private noswap tmpfs options.
+fn mounted(root: &Path) -> Result<bool> {
+    let target = root
+        .to_str()
+        .ok_or_else(|| invalid("non UTF-8 volume root"))?;
+    parse_mountinfo_target(&fs::read_to_string("/proc/self/mountinfo")?, target)
+}
+#[cfg(any(target_os = "linux", test))]
+/// # Errors
+///
+/// Returns an error if the mount target cannot be read or already contains files.
+fn check_mount_target_empty(root: &Path) -> Result<()> {
     if fs::read_dir(root)?.next().is_some() {
         return Err(invalid("refusing to mount over existing projection files"));
     }
-    let target =
-        CString::new(root.as_os_str().as_bytes()).map_err(|_| invalid("invalid volume root"))?;
+    Ok(())
+}
+#[cfg(target_os = "linux")]
+fn ensure_mount_root_ready(root: &Path) -> Result<bool> {
+    private::directory(root)?;
+    if mounted(root)? {
+        return Ok(true);
+    }
+    check_mount_target_empty(root).map(|()| false)
+}
+#[cfg(target_os = "linux")]
+fn verify_mounted(root: &Path) -> Result<()> {
+    if !mounted(root)? {
+        return Err(invalid("projection tmpfs verification failed"));
+    }
+    Ok(())
+}
+#[cfg(target_os = "linux")]
+fn mount_tmpfs(root: &Path) -> Result<()> {
+    use std::{ffi::CString, os::unix::ffi::OsStrExt};
+    let target = CString::new(root.as_os_str().as_bytes()).map_err(std::io::Error::other)?;
     // SAFETY: NUL-terminated strings remain live for mount; target is an
     // agent-owned real directory, not a Pod-controlled host path.
     let result = unsafe {
@@ -683,34 +1173,54 @@ fn ram_mount(root: &Path) -> Result<()> {
     if result != 0 {
         return Err(std::io::Error::last_os_error().into());
     }
-    if !mounted(root)? {
-        return Err(invalid("projection tmpfs verification failed"));
-    }
     Ok(())
+}
+#[cfg(target_os = "linux")]
+fn ram_mount(root: &Path) -> Result<()> {
+    if ensure_mount_root_ready(root)? {
+        return Ok(());
+    }
+    mount_tmpfs(root)?;
+    verify_mounted(root)
 }
 #[cfg(not(target_os = "linux"))]
 fn ram_mount(_root: &Path) -> Result<()> {
     Err(invalid("runtime volume mounts require Linux"))
 }
+#[cfg(target_os = "linux")]
+fn unmount_tmpfs(root: &Path) -> Result<()> {
+    use std::{ffi::CString, os::unix::ffi::OsStrExt};
+    let target = CString::new(root.as_os_str().as_bytes()).map_err(std::io::Error::other)?;
+    // SAFETY: verified agent-owned tmpfs, with a live NUL-terminated path.
+    if unsafe { libc::umount2(target.as_ptr(), 0) } != 0 {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    Ok(())
+}
+#[cfg(target_os = "linux")]
+/// # Errors
+fn cleanup_volumes_dir(root: &Path) -> Result<()> {
+    private::directory(root)?;
+    if mounted(root)? {
+        unmount_tmpfs(root)?;
+    }
+    Ok(())
+}
+#[cfg(not(target_os = "linux"))]
+/// # Errors
+fn cleanup_volumes_dir(root: &Path) -> Result<()> {
+    private::directory(root)?;
+    Ok(())
+}
 /// Called only after the complete assigned-Pod snapshot and CRI cleanup prove
 /// the UID no longer has an owned sandbox. Busy mounts fail; never lazy-unmount.
+/// # Errors
 pub fn cleanup(pod_root: &Path) -> Result<()> {
     let root = pod_root.join("volumes");
     if !root.try_exists()? {
         return Ok(());
     }
-    private::directory(&root)?;
-    #[cfg(target_os = "linux")]
-    if mounted(&root)? {
-        use std::{ffi::CString, os::unix::ffi::OsStrExt};
-        let target = CString::new(root.as_os_str().as_bytes())
-            .map_err(|_| invalid("invalid volume root"))?;
-        // SAFETY: verified agent-owned tmpfs, with a live NUL-terminated path.
-        if unsafe { libc::umount2(target.as_ptr(), 0) } != 0 {
-            return Err(std::io::Error::last_os_error().into());
-        }
-    }
-    Ok(())
+    cleanup_volumes_dir(&root)
 }
 
 #[cfg(test)]
@@ -769,7 +1279,6 @@ mod tests {
             {"name":"data","mountPath":"/var/ro","readOnly":true},
             {"name":"config","mountPath":"/etc/project/config"}
         ]);
-        // A claim is not a projection: it contributes no ConfigMap/Secret source.
         assert_eq!(sources(&p).unwrap().len(), 1);
         let cri = mounts(&p, &p["spec"]["containers"][0], Path::new("/private/uid")).unwrap();
         assert_eq!(
@@ -779,7 +1288,6 @@ mod tests {
         assert!(!cri[0].readonly);
         assert!(cri[1].readonly);
         assert_eq!(cri[2].host_path, "/private/uid/volumes/config");
-        // The claim's subPath is part of the host path.
         p["spec"]["volumes"][0]["persistentVolumeClaim"]["subPath"] = json!("nested");
         assert_eq!(
             mounts(&p, &p["spec"]["containers"][0], Path::new("/private/uid")).unwrap()[0]
@@ -865,7 +1373,6 @@ mod tests {
             bytes, b"first\0binary",
             "already-open file retains old inode"
         );
-        // Crash after data-link publication but before user-link reconciliation.
         fs::remove_file(root.path().join("added")).unwrap();
         let stale = tempfile::Builder::new()
             .prefix(GENERATION)
@@ -908,7 +1415,6 @@ mod tests {
         assert!(!optional_field(&json!({"optional":false})));
         assert!(!optional_field(&json!({})));
     }
-
     #[tokio::test]
     /// # Panics
     async fn prepare_and_projected_files_reject_invalid_sources() {
@@ -924,5 +1430,315 @@ mod tests {
         assert!(prepare(&agent, &bad, &dir.path().join("pod"))
             .await
             .is_err());
+        let empty = json!({"metadata":{"name":"p","namespace":"default","uid":"u"},"spec":{}});
+        prepare(&agent, &empty, &dir.path().join("empty"))
+            .await
+            .unwrap();
+    }
+    /// # Panics
+    #[test]
+    fn mountinfo_parser_validates_escaped_tmpfs_entries() {
+        let escaped = escape_mount_path("/tmp/a b\tc\nd\\e");
+        assert_eq!(escaped, "/tmp/a\\040b\\011c\\012d\\134e");
+        let good = "1 2 0:3 / /tmp/a\\040b rw,nosuid,nodev - tmpfs h3s-projections rw,noswap";
+        assert!(parse_mountinfo_target(good, "/tmp/a b").unwrap());
+        assert!(!parse_mountinfo_target(good, "/tmp/other").unwrap());
+        let bad_fs = "1 2 0:3 / /tmp/p rw,nosuid,nodev - ext4 /dev/sda1 rw";
+        assert!(parse_mountinfo_target(bad_fs, "/tmp/p").is_err());
+        let bad_opts = "1 2 0:3 / /tmp/p rw,nosuid - tmpfs h3s-projections rw,noswap";
+        assert!(parse_mountinfo_target(bad_opts, "/tmp/p").is_err());
+        let no_swap = "1 2 0:3 / /tmp/p rw,nosuid,nodev - tmpfs h3s-projections rw";
+        assert!(parse_mountinfo_target(no_swap, "/tmp/p").is_err());
+        assert!(!parse_mountinfo_target("malformed line", "/tmp/p").unwrap());
+    }
+    /// # Panics
+    #[test]
+    fn mount_target_empty_and_cleanup_handle_non_mounted_dirs() {
+        let dir = tempfile::tempdir().unwrap();
+        check_mount_target_empty(dir.path()).unwrap();
+        fs::write(dir.path().join("stale"), b"x").unwrap();
+        assert!(check_mount_target_empty(dir.path()).is_err());
+        let pod = tempfile::tempdir().unwrap();
+        cleanup(pod.path()).unwrap();
+        let vols = pod.path().join("volumes");
+        private::directory(&vols).unwrap();
+        cleanup(pod.path()).unwrap();
+        let bad_pod = tempfile::tempdir().unwrap();
+        fs::write(bad_pod.path().join("volumes"), b"not-a-dir").unwrap();
+        assert!(cleanup(bad_pod.path()).is_err());
+        #[cfg(not(target_os = "linux"))]
+        assert!(ram_mount(&vols).is_err());
+    }
+    /// # Panics
+    #[test]
+    fn stale_and_account_payload_helpers_cover_boundaries() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(stale(&dir.path().join("missing")));
+        let tok = dir.path().join("token");
+        fs::write(&tok, b"abc").unwrap();
+        assert!(!stale(&tok));
+        let old = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+        assert!(is_expired(old, TOKEN_REFRESH));
+        let future = std::time::SystemTime::now() + std::time::Duration::from_secs(60);
+        assert!(is_expired(future, TOKEN_REFRESH));
+        assert!(read_fresh_token(dir.path()).unwrap().is_none());
+        let acct = build_account_payload(b"tok".to_vec(), "ca", "ns");
+        assert_eq!(
+            acct.get("token").map(|f| f.bytes.as_slice()),
+            Some(b"tok".as_slice())
+        );
+        assert_eq!(
+            acct.get("ca.crt").map(|f| f.bytes.as_slice()),
+            Some(b"ca".as_slice())
+        );
+        assert_eq!(
+            acct.get("namespace").map(|f| f.bytes.as_slice()),
+            Some(b"ns".as_slice())
+        );
+    }
+    /// # Panics
+    #[test]
+    fn real_directory_private_creates_and_rejects_symlinks() {
+        let dir = tempfile::tempdir().unwrap();
+        let nested = dir.path().join("a/b");
+        real_directory_private(&nested).unwrap();
+        assert_eq!(
+            fs::metadata(&nested).unwrap().permissions().mode() & 0o777,
+            0o777
+        );
+        let link = dir.path().join("sym");
+        symlink(&nested, &link).unwrap();
+        assert!(real_directory_private(&link).is_err());
+        let file = dir.path().join("file");
+        fs::write(&file, b"x").unwrap();
+        assert!(real_directory(&file, 0o755).is_err());
+    }
+    /// # Panics
+    #[test]
+    fn write_projection_and_account_mount_helpers_work() {
+        let dir = tempfile::tempdir().unwrap();
+        let acct = files(&[("token", b"t", 0o644)]);
+        let items = vec![ItemRef {
+            name: "cfg".into(),
+            files: files(&[("k", b"v", 0o644)]),
+        }];
+        write_all_projections(dir.path(), &items, Some(&acct)).unwrap();
+        assert_eq!(fs::read(dir.path().join("cfg/k")).unwrap(), b"v");
+        assert_eq!(
+            fs::read(dir.path().join(SERVICE_ACCOUNT_VOLUME).join("token")).unwrap(),
+            b"t"
+        );
+        let pod = json!({
+            "metadata": {"name":"w","namespace":"ns","uid":"u"},
+            "spec": {"automountServiceAccountToken": true, "volumes": [], "containers": [{"volumeMounts": []}]}
+        });
+        let c = pod.pointer("/spec/containers/0").unwrap();
+        let ms = mounts(&pod, c, dir.path()).unwrap();
+        let expected_host = dir.path().join("volumes").join(SERVICE_ACCOUNT_VOLUME);
+        assert_eq!(
+            ms.first()
+                .map(|m| (m.container_path.as_str(), m.host_path.as_str())),
+            Some((SERVICE_ACCOUNT_PATH, expected_host.to_str().unwrap()))
+        );
+        let dup = json!({
+            "metadata": {"name":"w","namespace":"ns","uid":"u"},
+            "spec": {"automountServiceAccountToken": true, "volumes": [], "containers": [
+                {"volumeMounts": [{"name":"custom","mountPath": SERVICE_ACCOUNT_PATH}]}
+            ]}
+        });
+        let dup_c = dup.pointer("/spec/containers/0").unwrap();
+        assert_eq!(mounts(&dup, dup_c, dir.path()).unwrap().len(), 1);
+        let (k, f) = projected_downward_api("ns");
+        assert_eq!(
+            (k.as_str(), f.bytes.as_slice()),
+            ("namespace", b"ns".as_slice())
+        );
+    }
+    /// # Panics
+    #[test]
+    fn read_fresh_token_and_prune_errors_behave() {
+        use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
+        let dir = tempfile::tempdir().unwrap();
+        project(dir.path(), &files(&[("token", b"live", 0o644)])).unwrap();
+        assert_eq!(
+            read_fresh_token(dir.path()).unwrap(),
+            Some(b"live".to_vec())
+        );
+        let bad = Path::new(OsStr::from_bytes(b"\xff"));
+        assert!(path_to_str(bad).is_err());
+        let bad_gen = dir.path().join(format!("{GENERATION}123456"));
+        fs::write(&bad_gen, b"not-dir").unwrap();
+        let bad_link = dir.path().join("stale_file");
+        fs::write(&bad_link, b"not-link").unwrap();
+        assert!(project(dir.path(), &files(&[("token", b"live", 0o644)])).is_err());
+        fs::remove_file(&bad_gen).unwrap();
+        assert!(project(dir.path(), &files(&[("token", b"live", 0o644)])).is_err());
+    }
+    async fn mock_api_reply(stream: &mut tokio::net::TcpStream) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mut buf = [0u8; 4096];
+        let n = stream.read(&mut buf).await.unwrap_or(0);
+        let req = String::from_utf8_lossy(buf.get(..n).unwrap_or(&[]));
+        let path = req.split_whitespace().nth(1).unwrap_or("");
+        let body = match path {
+            p if p.contains("/configmaps/") => r#"{"data":{"k":"v"}}"#,
+            p if p.ends_with("/token") => r#"{"status":{"token":"tok-1"}}"#,
+            p if p.contains("/persistentvolumeclaims/") => r#"{"spec":{"volumeName":"pv1"}}"#,
+            p if p.contains("/persistentvolumes/pv1") => {
+                r#"{"spec":{"local":{"path":"/var/lib/hedronetes/local-path/ns_bad"}}}"#
+            }
+            _ => r#"{"data":{}}"#,
+        };
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        drop(stream.write_all(resp.as_bytes()).await);
+    }
+    /// # Panics
+    #[tokio::test]
+    async fn prepare_fetches_sources_projected_account_and_rejects_bad_claim() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            while let Ok((mut s, _)) = listener.accept().await {
+                mock_api_reply(&mut s).await;
+            }
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let client = reqwest::Client::builder().build().unwrap();
+        let url = format!("http://{addr}");
+        let agent = crate::test_agent(dir.path(), Some(&url), client).unwrap();
+        let pod = json!({
+            "metadata": {"name":"w","namespace":"ns","uid":"u1"},
+            "spec": {
+                "automountServiceAccountToken": true,
+                "volumes": [
+                    {"name":"cm","configMap":{"name":"c1"}},
+                    {"name":"proj","projected":{"sources":[
+                        {"serviceAccountToken":{"path":"tok"}},
+                        {"configMap":{"name":"c1"}},
+                        {"downwardAPI":{}}
+                    ]}},
+                    {"name":"data","persistentVolumeClaim":{"claimName":"bad"}}
+                ]
+            }
+        });
+        let spec = parse_prepare_spec(&pod).unwrap();
+        let err = fetch_prepared(&agent, &pod, &dir.path().join("pod"), &spec).await;
+        assert!(err.is_ok());
+        let data = err.unwrap();
+        assert_eq!(data.prepared.len(), 2);
+        let proj = data.prepared.get(1).expect("proj");
+        assert_eq!(
+            proj.files.get("k").map(|f| f.bytes.as_slice()),
+            Some(b"v".as_slice())
+        );
+        let acct = data.account.as_ref().expect("account");
+        assert_eq!(
+            acct.get("token").map(|f| f.bytes.as_slice()),
+            Some(b"tok-1".as_slice())
+        );
+        assert_eq!(data.claim_paths.len(), 1);
+        assert!(
+            fetch_account(&agent, &pod, &dir.path().join("pod"), "ns", false)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        let mismatch = ClaimVolume {
+            name: "data".into(),
+            claim: "other".into(),
+            sub_path: None,
+        };
+        assert!(fetch_claims(&agent, &[mismatch], "ns", "s").await.is_err());
+        let bad_data = PreparedPod {
+            prepared: vec![],
+            account: None,
+            claim_paths: vec![],
+        };
+        assert!(run_materialize(dir.path().join("vols"), bad_data)
+            .await
+            .is_err());
+        assert!(prepare(&agent, &pod, &dir.path().join("pod2"))
+            .await
+            .is_err());
+        srv.abort();
+    }
+    /// # Panics
+    #[test]
+    fn payload_and_file_count_boundaries_hold() {
+        let exact: Payload = (0..1024)
+            .map(|i| {
+                (
+                    format!("f{i}"),
+                    File {
+                        bytes: vec![],
+                        mode: 0o644,
+                    },
+                )
+            })
+            .collect();
+        validate_payload(&exact).unwrap();
+        let mut too_many = exact;
+        too_many.insert(
+            "extra".into(),
+            File {
+                bytes: vec![],
+                mode: 0o644,
+            },
+        );
+        assert!(validate_payload(&too_many).is_err());
+        validate_payload(&files(&[("big", &vec![0u8; LIMIT], 0o644)])).unwrap();
+        assert!(validate_payload(&files(&[("big", &vec![0u8; LIMIT + 1], 0o644)])).is_err());
+    }
+    /// # Panics
+    #[test]
+    fn file_budget_and_spec_empty_boundaries_hold() {
+        assert_eq!(TREE_BUDGET, 1_114_112);
+        check_file_budget(10, 1023, 10).unwrap();
+        assert!(check_file_budget(11, 0, 10).is_err());
+        assert!(check_file_budget(0, 1024, 10).is_err());
+        let dir = tempfile::tempdir().unwrap();
+        let fpath = dir.path().join("two");
+        fs::write(&fpath, b"ab").unwrap();
+        let mut f = fs::File::open(&fpath).unwrap();
+        assert!(read_bounded_bytes(&mut f, &mut 1).is_err());
+        let only_auto = PrepareSpec {
+            sources: vec![],
+            claims: vec![],
+            automount: true,
+        };
+        assert!(!spec_is_empty(&only_auto));
+        let only_claim = PrepareSpec {
+            sources: vec![],
+            claims: vec![ClaimVolume {
+                name: "d".into(),
+                claim: "c".into(),
+                sub_path: None,
+            }],
+            automount: false,
+        };
+        assert!(!spec_is_empty(&only_claim));
+    }
+    #[cfg(target_os = "linux")]
+    /// # Panics
+    #[test]
+    fn linux_mount_helpers_handle_unmounted_and_missing_paths() {
+        use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
+        let dir = tempfile::tempdir().unwrap();
+        assert!(!mounted(dir.path()).unwrap());
+        let bad = Path::new(OsStr::from_bytes(b"\xff"));
+        assert!(mounted(bad).is_err());
+        let missing = dir.path().join("missing");
+        assert!(mount_tmpfs(&missing).is_err());
+        assert!(unmount_tmpfs(&missing).is_err());
+        let nonempty = dir.path().join("nonempty");
+        private::directory(&nonempty).unwrap();
+        fs::write(nonempty.join("file"), b"x").unwrap();
+        assert!(ram_mount(&nonempty).is_err());
+        assert!(!ensure_mount_root_ready(&dir.path().join("empty")).unwrap());
+        assert!(verify_mounted(dir.path()).is_err());
     }
 }
