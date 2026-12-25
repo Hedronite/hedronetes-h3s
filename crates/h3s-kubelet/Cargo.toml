@@ -9,8 +9,8 @@ repository.workspace = true
 rust-version.workspace = true
 
 [dependencies]
-h3s-cri = { path = "../h3s-cri", version = "0.14.0" }
-h3s-proxy = { path = "../h3s-proxy", version = "0.14.0" }
+h3s-cri = { path = "../h3s-cri", version = "0.15.0" }
+h3s-proxy = { path = "../h3s-proxy", version = "0.15.0" }
 base64 = "0.22"
 futures-util = "0.3"
 sha2 = "0.10"
@@ -19,10 +19,10 @@ hyper = { version = "1", features = ["server", "http1"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
 http-body-util = "0.1"
 bytes = "1"
-h3s-supervisor = { path = "../h3s-supervisor", version = "0.14.0" }
-h3s-api = { path = "../h3s-api", version = "0.14.0" }
-h3s-auth = { path = "../h3s-auth", version = "0.14.0" }
-h3s-certs = { path = "../h3s-certs", version = "0.14.0" }
+h3s-supervisor = { path = "../h3s-supervisor", version = "0.15.0" }
+h3s-api = { path = "../h3s-api", version = "0.15.0" }
+h3s-auth = { path = "../h3s-auth", version = "0.15.0" }
+h3s-certs = { path = "../h3s-certs", version = "0.15.0" }
 tokio.workspace = true
 rustls.workspace = true
 reqwest = { version = "0.13.4", default-features = false, features = ["rustls", "json"] }

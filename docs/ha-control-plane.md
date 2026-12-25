@@ -1,6 +1,6 @@
 # Multi-server HA control plane
 
-`h3s` 0.14.0 runs up to three active-active `h3s server` processes against one
+`h3s` 0.15.0 runs up to three active-active `h3s server` processes against one
 Postgres primary. Every server serves the authenticated Kubernetes API, TLS
 watches, `/livez`, `/readyz` and `/metrics`; one server holds the
 `coordination.k8s.io/v1` Lease `kube-system/h3s-controller-leader` and runs all
@@ -137,14 +137,18 @@ prefixes), and protected ownership/finalizer/deletion metadata. See
   is encryption-only and `verify-ca` skips hostname verification; `disable`
   is plaintext and appropriate only for a trusted private network.
 - No read-replica auto-promotion or automated failover of Postgres itself.
-- No Postgres `LISTEN/NOTIFY` watch cache; watches poll the MVCC log with a
-  50 ms short-page sleep, and missed notifications cost latency, not events.
+- Postgres watches use a connection pool and `LISTEN h3s_registry` / `NOTIFY`
+  wakeup into `WatchHub` with reconnect resync (`0.15.0`); a dropped listener
+  reconnects and resyncs from the durable MVCC log so missed notifications cost
+  latency, not events (loopback Postgres `18.6` `TLSv1.3` `verify-full`
+  cross-client wake measured `p50 1.708 ms`, `p95/max 2.886 ms`).
 - No `certificates.k8s.io/v1` `CertificateSigningRequest` API.
 - No Raft/consensus fencing; controllers and scheduler retain CAS/UID checks
   within the Lease-based single-active window.
-- No `v1.0.0` claim and no official Kubernetes conformance. `KP-39` musl release
-  automation, `KP-41` Sonobuoy conformance and `KP-42` soak remain reserved for
-  `v1.0.0`.
+- No `v1.0.0` claim and no official Kubernetes conformance. `KP-39` static
+  `musl` releases shipped in `0.14.0` and the 2-agent + 3-server GCE soak
+  slice ran in `0.14.0` and `0.15.0`; `KP-41` Sonobuoy conformance, a 50-node
+  soak, and `v1.0.0` remain reserved.
 - Firecracker, `libkrun` and macOS `h3s agent` remain unshipped.
 
 The live zero-VM loopback proof covers a Postgres 18 primary plus streaming hot
@@ -166,3 +170,19 @@ plus 120 s settle completed **299/299 operations with 0 errors** (Pod Ready
 p50 4,454 ms, p95 5,123 ms, max 6,124 ms; worst server+agent peak RSS sum
 41.8 MiB). This topology is **2 agents + 3 HA servers** — not a 50-node soak
 and not Kubernetes conformance.
+
+The `0.15.0` live GCE 3-server re-proof (same script and topology: 3 `h3s server`
+VMs against one Postgres `18.7` primary with `sslmode=verify-full`, 2 `h3s agent`
+VMs) showed **15** pooled `pg_stat_ssl` rows (5 per server, all `ssl=t`,
+`TLSv1.3`). Three `kill -9` leader cycles took over in **10,503 ms**,
+**15,039 ms**, and **12,074 ms** (`leaseTransitions` `1 -> 4`), with surviving
+`/readyz`, node `proxy/healthz`, and old-leader follower rejoin `ok`. Idle RSS
+(60 s) dropped to a server+agent median sum of **29.5 MiB** (`30,220` KiB:
+servers `23,842` / `16,928` / `16,932` KiB, agents `13,108` / `13,468` KiB). The
+660 s churn soak plus 120 s quiet settle completed **994/994 operations with 0
+errors** (Pod Ready **p50 988 ms**, p95 **1,247 ms**, max **2,610 ms**; worst
+server+agent peak RSS sum **65.7 MiB** / `67,232` KiB). Under 3.32× higher churn
+(`994` vs `299` ops), observed soak RSS slopes were `1,193.8` / `1,824.5`
+(leader) / `1,135.1` KiB/min on servers and `297.1` / `312.8` KiB/min on agents;
+post-settle leader `s2` receded from peak `50,264` to median `45,888` KiB and
+should be monitored in any future multi-hour or 50-node soak.
