@@ -3317,7 +3317,9 @@ mod tests {
         assert!(f.runtime.seen.lock().expect("seen").contains("c-rc"));
     }
 
-    /// Panics if publish_sync_ok, publish_sync_err, or stop_previous regress.
+    /// # Panics
+    ///
+    /// Panics if `publish_sync_ok`, `publish_sync_err`, or `stop_previous` regress.
     #[tokio::test]
     async fn publish_sync_and_stop_previous_cover_errors() {
         let f = sweep_fixture().await;
