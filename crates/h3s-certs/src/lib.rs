@@ -436,13 +436,7 @@ impl ClusterPki {
     fn validate_ca(&self) -> Result<()> {
         self.ca.validate_key_pair()?;
         let ca_der = self.ca.certificate_der()?;
-        let (_, ca) = X509Certificate::from_der(ca_der.as_ref())
-            .map_err(|_| Error::Invalid("CA DER".into()))?;
-        if !ca.is_ca() || !ca.validity().is_valid() {
-            return Err(Error::Invalid("CA constraint or validity".into()));
-        }
-        ca.verify_signature(None)
-            .map_err(|error| Error::Invalid(format!("CA self-signature: {error}")))
+        verify_ca_constraints(&ca_der)
     }
 
     /// # Errors
@@ -882,6 +876,17 @@ fn parse_ca_roots(ca_pem: &str, label: &str) -> Result<RootCertStore> {
 }
 
 /// # Errors
+fn verify_ca_constraints(ca_der: &CertificateDer<'_>) -> Result<()> {
+    let (_, ca) = X509Certificate::from_der(ca_der.as_ref())
+        .map_err(|error| Error::Invalid(format!("CA DER: {error}")))?;
+    if !ca.is_ca() || !ca.validity().is_valid() {
+        return Err(Error::Invalid("CA constraint or validity".into()));
+    }
+    ca.verify_signature(None)
+        .map_err(|error| Error::Invalid(format!("CA self-signature: {error}")))
+}
+
+/// # Errors
 fn verify_node_subject(cert: &X509Certificate<'_>, node: &str) -> Result<()> {
     let expected = format!("system:node:{node}");
     let cn: Vec<_> = cert.subject().iter_common_name().collect();
@@ -1211,6 +1216,17 @@ mod tests {
             },
         };
         assert!(bad_ca.validate_ca().is_err(), "non-CA leaf rejected");
+        let mut exp_params = CertificateParams::new(vec![]).expect("exp params");
+        exp_params.is_ca = IsCa::Ca(BasicConstraints::Constrained(0));
+        exp_params.not_before = OffsetDateTime::now_utc() - Duration::days(10);
+        exp_params.not_after = OffsetDateTime::now_utc() - Duration::days(1);
+        let exp_key = KeyPair::generate().expect("exp key");
+        let exp_pem = exp_params.self_signed(&exp_key).expect("exp ca").pem();
+        let exp_der = CertificateDer::from_pem_slice(exp_pem.as_bytes()).expect("exp der");
+        assert!(
+            verify_ca_constraints(&exp_der).is_err(),
+            "expired CA rejected"
+        );
         let admin_der = pki.admin.certificate_der().expect("admin der");
         let (_, admin_cert) = X509Certificate::from_der(admin_der.as_ref()).expect("parse");
         assert!(

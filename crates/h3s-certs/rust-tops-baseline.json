@@ -7,7 +7,6 @@
     "src/lib.rs::ClusterPki::persist": 8.0,
     "src/lib.rs::ClusterPki::sign_kubelet_csr": 7.079788316710768,
     "src/lib.rs::ClusterPki::sign_node_csr": 7.079788316710768,
-    "src/lib.rs::ClusterPki::validate_ca": 6.0,
     "src/lib.rs::bundle_lock": 6.085333333333334,
     "src/lib.rs::parameters": 7.0
   },
