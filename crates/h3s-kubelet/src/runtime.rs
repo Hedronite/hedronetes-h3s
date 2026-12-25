@@ -4,7 +4,9 @@
 )]
 //! Desired Pods are fetched through the node-authorized API; CRI is authoritative
 //! for observed processes. A failed/incomplete LIST never triggers orphan GC.
-use crate::{dns, inputs, invalid, now, pod, probe, runtime_class, volumes, Agent, Error, Result};
+use crate::{
+    dns, fsm, inputs, invalid, now, pod, probe, runtime_class, volumes, Agent, Error, Result,
+};
 use futures_util::{stream, StreamExt};
 use h3s_certs::private;
 use h3s_cri::{v1::*, Cri};
@@ -277,6 +279,17 @@ impl Runtime {
         self.sync_pod(cri, agent, p, uid, own).await
     }
     /// # Errors
+    async fn remove_pod_dir(&self, uid: &str) -> Result<()> {
+        let dir = self.root.join(uid);
+        let exists = tokio::fs::try_exists(&dir).await.unwrap_or(false);
+        if exists {
+            tokio::task::spawn_blocking(move || cleanup_pod_dir(&dir))
+                .await
+                .map_err(std::io::Error::other)??;
+        }
+        Ok(())
+    }
+    /// # Errors
     async fn sync_pod(
         &self,
         cri: &Cri,
@@ -292,6 +305,12 @@ impl Runtime {
                 Ok(observed)
             }
             Err(error) => {
+                let _ = fsm::transition(
+                    fsm::PodRuntimeState::SandboxReady,
+                    fsm::PodEvent::ErrorOccurred {
+                        reason: error.to_string(),
+                    },
+                );
                 eprintln!("h3s Pod {uid}: {error}; retrying");
                 publish(agent, p, failed_pod_status(p)).await?;
                 Ok(HashSet::new())
@@ -306,16 +325,16 @@ impl Runtime {
         uid: &str,
         sandboxes: Vec<PodSandbox>,
     ) -> Result<()> {
-        for s in sandboxes {
-            remove(cri, &s, &agent.name).await?;
-        }
-        let dir = self.root.join(uid);
-        let exists = tokio::fs::try_exists(&dir).await.unwrap_or(false);
-        if exists {
-            let cleanup = dir.clone();
-            tokio::task::spawn_blocking(move || cleanup_pod_dir(&cleanup))
-                .await
-                .map_err(std::io::Error::other)??;
+        let (state, effects) = fsm::transition(
+            fsm::PodRuntimeState::Pending,
+            fsm::PodEvent::DeletionRequested,
+        );
+        if effects.contains(&fsm::PodEffect::RemoveSandboxes) {
+            remove_all_sandboxes(cri, &agent.name, sandboxes).await?;
+            let (_, follow_up) = fsm::transition(state, fsm::PodEvent::SandboxRemoved);
+            if follow_up.contains(&fsm::PodEffect::CleanupPodDir) {
+                self.remove_pod_dir(uid).await?;
+            }
         }
         Ok(())
     }
@@ -346,307 +365,794 @@ impl Runtime {
         mut sandboxes: Vec<PodSandbox>,
         probes: &probe::State,
     ) -> Result<Value> {
-        pod::validate(p, &agent.name)?;
+        let prep = self.prepare_pod_sync(cri, agent, p, &mut sandboxes).await?;
+        let ctx = PodSyncCtx {
+            cri,
+            agent,
+            pod: p,
+            uid: prep.id.uid,
+            root: &prep.root,
+            handler: &prep.handler,
+            sandbox: &prep.sandbox,
+            probes,
+        };
+        let (sandbox_id, ip) = self.ensure_sandbox(&ctx, prep.existing).await?;
+        let (statuses, rollup) = self.reconcile_containers(&ctx, &sandbox_id, &ip).await?;
+        Ok(finish_pod_status(agent, p, &ip, &statuses, &rollup))
+    }
+    /// # Errors
+    async fn prepare_pod_sync<'a>(
+        &self,
+        cri: &Cri,
+        agent: &Agent,
+        p: &'a Value,
+        sandboxes: &mut [PodSandbox],
+    ) -> Result<PreparedPodSync<'a>> {
+        let id = pod_identity(p, &agent.name)?;
         let handler =
             runtime_class::resolve_handler(agent, cri, p, &self.default_runtime_handler).await?;
         let dns_config = dns::for_pod_cached(p, self.cluster_dns.as_ref(), &self.resolver).await?;
-        let uid = pod::text(p.at("metadata"), "uid")?;
-        let name = pod::text(&p["metadata"], "name")?;
-        let ns = pod::text(p.at("metadata"), "namespace")?;
-        let root = self.root.join(uid);
-        private::directory(&root)?;
-        let logs = root.join("logs");
-        private::directory(&logs)?;
-        volumes::prepare(agent, p, &root).await?;
-        let mut prepared = vec![];
-        for c in p
-            .at("spec")
-            .at("containers")
-            .as_array()
-            .expect("validated containers")
+        let (existing, attempt) = select_sandbox(cri, agent, sandboxes, &handler).await?;
+        let (root, sandbox) = prepare_sandbox_spec(&self.root, agent, p, &id, dns_config, attempt)?;
+        Ok(PreparedPodSync {
+            id,
+            handler,
+            root,
+            existing,
+            sandbox,
+        })
+    }
+    /// # Errors
+    async fn ensure_sandbox(
+        &self,
+        ctx: &PodSyncCtx<'_>,
+        existing: Option<String>,
+    ) -> Result<(String, String)> {
+        let event = match existing {
+            Some(sandbox_id) => fsm::PodEvent::SandboxObserved { sandbox_id },
+            None => fsm::PodEvent::EnsureSandbox,
+        };
+        let (state, effects) = fsm::transition(fsm::PodRuntimeState::Pending, event);
+        let sandbox_id = exec_sandbox_effects(ctx, &effects).await?;
+        let (state, _) = fsm::transition(
+            state,
+            fsm::PodEvent::SandboxCreated {
+                sandbox_id: sandbox_id.clone(),
+            },
+        );
+        let _ = fsm::transition(state, fsm::PodEvent::VolumesPrepared);
+        let ip = sandbox_ip(ctx.cri, &sandbox_id).await?;
+        Ok((sandbox_id, ip))
+    }
+    /// # Errors
+    async fn reconcile_containers(
+        &self,
+        ctx: &PodSyncCtx<'_>,
+        sandbox_id: &str,
+        ip: &str,
+    ) -> Result<(Vec<Value>, ContainerRollup)> {
+        let prepared = prepare_containers(ctx)?;
+        let all = list_pod_containers(ctx.cri, ctx.agent, ctx.uid, sandbox_id).await?;
+        let policy = fsm::RestartPolicy::from_spec(ctx.pod.at("spec").at("restartPolicy").as_str());
+        let mut rollup = ContainerRollup::new(policy);
+        let mut statuses = Vec::with_capacity(prepared.len());
+        let target = SandboxTarget { id: sandbox_id, ip };
+        for (c, config) in prepared {
+            let status = self
+                .reconcile_one_container(ctx, &target, &all, (c, config), &mut rollup)
+                .await?;
+            statuses.push(status);
+        }
+        Ok((statuses, rollup))
+    }
+    /// # Errors
+    async fn reconcile_one_container(
+        &self,
+        ctx: &PodSyncCtx<'_>,
+        target: &SandboxTarget<'_>,
+        all: &[Container],
+        item: (&Value, ContainerConfig),
+        rollup: &mut ContainerRollup,
+    ) -> Result<Value> {
+        let (c, mut config) = item;
+        let name = pod::text(c, "name")?;
+        let matches = matching_containers(all, &ctx.agent.name, ctx.uid, name);
+        let current = fetch_latest_status(ctx.cri, &matches).await?;
+        let old_restart = previous_restart_count(ctx.pod, name);
+        let same = hash_matches(&matches, &config);
+        let actions = decide_container_effects(current.as_ref(), same, rollup.policy);
+        let step = ContainerStep {
+            sandbox_id: target.id,
+            spec: c,
+            config: &mut config,
+            old_restart,
+        };
+        let observed = exec_container_effects(ctx, step, current, &actions).await?;
+        self.record_seen(ctx.uid, &observed);
+        reclaim_superseded(ctx.cri, ctx.pod, &matches, &observed.id).await?;
+        let ready = is_container_ready(&observed, ctx, c, target.ip).await?;
+        Ok(record_container_status(
+            c,
+            name,
+            observed,
+            old_restart,
+            ready,
+            rollup,
+        ))
+    }
+    /// # Panics
+    /// Panics when the runtime observation lock is poisoned.
+    fn record_seen(&self, uid: &str, status: &ContainerStatus) {
+        if self
+            .seen
+            .lock()
+            .expect("runtime observation lock")
+            .insert(status.id.clone())
         {
-            let mut identity = json!({"container":c,"podSecurityContext":p.at("spec").at("securityContext"),"runtimeProfile":h3s_api::pod_profile::PodRuntimeProfile::NAME,"runtimeHandler":handler.as_str()});
-            if p.at("spec")
-                .at("volumes")
-                .as_array()
-                .is_some_and(|v| !v.is_empty())
-            {
-                identity["volumes"] = p["spec"]["volumes"].clone();
-            }
-            let hash = format!(
-                "{:x}",
-                Sha256::digest(serde_json::to_vec(&identity).expect("container JSON"))
+            eprintln!(
+                "h3s Pod {uid}: observed container={} state={}",
+                status.id, status.state
             );
-            let mut labels = pod::labels(&agent.name, uid);
-            labels.insert(pod::HASH.into(), hash);
-            let config = ContainerConfig {
-                metadata: Some(ContainerMetadata {
-                    name: pod::text(c, "name")?.into(),
-                    attempt: 0,
-                }),
-                image: Some(ImageSpec {
-                    image: pod::text(c, "image")?.into(),
-                    ..Default::default()
-                }),
-                command: pod::strings(c.at("command"))?,
-                args: pod::strings(c.at("args"))?,
-                working_dir: c.at("workingDir").as_str().unwrap_or("").into(),
-                mounts: volumes::mounts(p, c, &root)?,
-                labels,
-                linux: Some(LinuxContainerConfig {
-                    resources: Some(pod::resources(c)?),
-                    security_context: Some(pod::security(p, c)?),
-                }),
-                ..Default::default()
-            };
-            prepared.push((c, config));
         }
-        sandboxes.sort_by_key(|s| std::cmp::Reverse(s.created_at));
-        let sandbox_attempt = sandboxes
-            .iter()
-            .filter_map(|s| s.metadata.as_ref().map(|m| m.attempt))
-            .max()
-            .map(|n| n.saturating_add(1))
-            .unwrap_or(0);
-        let existing = sandboxes
-            .iter()
-            .find(|s| runtime_class::sandbox_reusable(s, &handler))
-            .map(|s| s.id.clone());
-        for s in &sandboxes {
-            if Some(&s.id) != existing.as_ref() {
-                remove(cri, s, &agent.name).await?;
-            }
-        }
-        let sandbox = PodSandboxConfig {
-            metadata: Some(PodSandboxMetadata {
-                name: name.into(),
-                namespace: ns.into(),
-                uid: uid.into(),
-                attempt: sandbox_attempt,
-            }),
-            hostname: p.at("spec").at("hostname").as_str().unwrap_or(name).into(),
-            log_directory: logs
-                .to_str()
-                .ok_or_else(|| invalid("non UTF-8 Pod log path"))?
-                .into(),
-            dns_config: Some(dns_config),
-            labels: pod::labels(&agent.name, uid),
-            linux: Some(LinuxPodSandboxConfig {
-                cgroup_parent: "h3s-pods.slice".into(),
-                security_context: Some(LinuxSandboxSecurityContext {
-                    namespace_options: Some(NamespaceOption {
-                        network: NamespaceMode::Pod as i32,
-                        pid: NamespaceMode::Container as i32,
-                        ipc: NamespaceMode::Pod as i32,
-                        ..Default::default()
-                    }),
-                    seccomp: Some(SecurityProfile {
-                        profile_type: security_profile::ProfileType::RuntimeDefault as i32,
-                        ..Default::default()
-                    }),
-                    ..Default::default()
-                }),
-                ..Default::default()
-            }),
-            ..Default::default()
-        };
-        let sandbox_id = if let Some(id) = existing {
-            id
-        } else {
-            rpc!(cri.runtime().run_pod_sandbox(RunPodSandboxRequest {
-                config: Some(sandbox.clone()),
-                runtime_handler: handler.clone()
-            }))
-            .pod_sandbox_id
-        };
-        let ps = rpc!(cri.runtime().pod_sandbox_status(PodSandboxStatusRequest {
-            pod_sandbox_id: sandbox_id.clone(),
-            verbose: false
-        }))
-        .status
-        .ok_or_else(|| invalid("runtime omitted sandbox status"))?;
-        let ip = ps.network.map(|n| n.ip).unwrap_or_default();
-        let all = rpc!(cri.runtime().list_containers(ListContainersRequest {
-            filter: Some(ContainerFilter {
-                pod_sandbox_id: sandbox_id.clone(),
-                label_selector: pod::labels(&agent.name, uid),
-                ..Default::default()
-            })
-        }))
-        .containers;
-        let mut statuses = vec![];
-        let mut all_ready = true;
-        let mut any_running = false;
-        let mut all_terminated = true;
-        let mut all_success = true;
-        for (c, mut config) in prepared {
-            let container_name = pod::text(c, "name")?;
-            let mut matches: Vec<_> = all
-                .iter()
-                .filter(|r| {
-                    pod::owned(&r.labels, &agent.name)
-                        && r.labels.get(pod::UID).is_some_and(|s| s == uid)
-                        && r.metadata
-                            .as_ref()
-                            .is_some_and(|m| m.name == container_name)
-                })
-                .collect();
-            matches.sort_by_key(|r| {
-                std::cmp::Reverse(r.metadata.as_ref().map(|m| m.attempt).unwrap_or(0))
-            });
-            let mut current = None;
-            if let Some(r) = matches.first() {
-                current = rpc!(cri.runtime().container_status(ContainerStatusRequest {
-                    container_id: r.id.clone(),
-                    verbose: false
-                }))
-                .status;
-            }
-            let old_restart = p
-                .at("status")
-                .at("containerStatuses")
-                .as_array()
-                .into_iter()
-                .flatten()
-                .find(|s| s["name"] == container_name)
-                .and_then(|s| s.at("restartCount").as_u64())
-                .map_or(0, |count| u32::try_from(count).unwrap_or(u32::MAX));
-            let same = matches
-                .first()
-                .is_some_and(|r| r.labels.get(pod::HASH) == config.labels.get(pod::HASH));
-            let restart = should_restart(
-                current.as_ref(),
-                same,
-                p.at("spec")
-                    .at("restartPolicy")
-                    .as_str()
-                    .unwrap_or("Always"),
-            );
-            if restart
-                && current.as_ref().is_none_or(|s| {
-                    s.state != ContainerState::ContainerExited as i32 || !same || retry_due(s)
-                })
-            {
-                let attempt = current
-                    .as_ref()
-                    .and_then(|s| s.metadata.as_ref())
-                    .map(|m| m.attempt.saturating_add(1))
-                    .unwrap_or(old_restart);
-                config.metadata.as_mut().expect("metadata").attempt = attempt;
-                config.log_path = container_log_relpath(container_name, attempt);
-                let env = inputs::env(agent, p, c).await?;
-                let vars: BTreeMap<_, _> = env
-                    .iter()
-                    .map(|e| (e.key.clone(), e.value.clone()))
-                    .collect();
-                config.command = config
-                    .command
-                    .iter()
-                    .map(|s| inputs::expand(s, &vars))
-                    .collect();
-                config.args = config
-                    .args
-                    .iter()
-                    .map(|s| inputs::expand(s, &vars))
-                    .collect();
-                config.envs = env;
-                pull(cri, c, &sandbox).await?;
-                if let Some(s) = &current {
-                    stop(cri, &s.id, p).await?;
-                }
-                let id = rpc!(cri.runtime().create_container(CreateContainerRequest {
-                    pod_sandbox_id: sandbox_id.clone(),
-                    config: Some(config),
-                    sandbox_config: Some(sandbox.clone())
-                }))
-                .container_id;
-                rpc!(cri.runtime().start_container(StartContainerRequest {
-                    container_id: id.clone()
-                }));
-                current = rpc!(cri.runtime().container_status(ContainerStatusRequest {
-                    container_id: id,
-                    verbose: false
-                }))
-                .status;
-            } else if current
-                .as_ref()
-                .is_some_and(|s| same && s.state == ContainerState::ContainerCreated as i32)
-            {
-                let id = current.as_ref().expect("created").id.clone();
-                rpc!(cri.runtime().start_container(StartContainerRequest {
-                    container_id: id.clone()
-                }));
-                current = rpc!(cri.runtime().container_status(ContainerStatusRequest {
-                    container_id: id,
-                    verbose: false
-                }))
-                .status;
-            }
-            let Some(s) = current else {
-                return Err(invalid("runtime omitted container status"));
-            };
-            if self
-                .seen
-                .lock()
-                .expect("runtime observation lock")
-                .insert(s.id.clone())
-            {
-                eprintln!(
-                    "h3s Pod {uid}: observed container={} state={}",
-                    s.id, s.state
-                );
-            }
-            // Retain the latest observation for recovery/restart counts; reclaim
-            // superseded containers only after a replacement is observed.
-            for old in matches {
-                if old.id != s.id {
-                    stop(cri, &old.id, p).await?;
-                    rpc!(cri.runtime().remove_container(RemoveContainerRequest {
-                        container_id: old.id.clone()
-                    }));
-                }
-            }
-            let running = s.state == ContainerState::ContainerRunning as i32;
-            let terminated = s.state == ContainerState::ContainerExited as i32;
-            let ready = running && probes.ready(cri, &s.id, c, &ip, s.started_at).await?;
-            any_running |= running;
-            all_ready &= ready;
-            all_terminated &= terminated;
-            all_success &= terminated && s.exit_code == 0;
-            let state = if running {
-                json!({"running":{"startedAt":stamp(s.started_at)}})
-            } else if terminated {
-                json!({"terminated":{"exitCode":s.exit_code,"reason":if s.exit_code==0{"Completed"}else{"Error"},"startedAt":stamp(s.started_at),"finishedAt":stamp(s.finished_at),"containerID":format!("containerd://{}",s.id)}})
-            } else {
-                json!({"waiting":{"reason":"ContainerCreating"}})
-            };
-            statuses.push(json!({"name":container_name,"image":c.at("image"),"imageID":s.image_ref,"containerID":format!("containerd://{}",s.id),"ready":ready,"started":running,"restartCount":s.metadata.map(|m|m.attempt).unwrap_or(old_restart),"state":state}));
-        }
-        let policy = p
-            .at("spec")
-            .at("restartPolicy")
-            .as_str()
-            .unwrap_or("Always");
-        let phase = if all_terminated && policy != "Always" && (policy == "Never" || all_success) {
-            if all_success {
-                "Succeeded"
-            } else {
-                "Failed"
-            }
-        } else if any_running || all_terminated {
-            "Running"
-        } else {
-            "Pending"
-        };
-        let mut status = json!({"phase":phase,"hostIP":agent.ip.to_string(),"containerStatuses":statuses,"startTime":p.at("status").at("startTime").as_str().map(str::to_owned).unwrap_or_else(now)});
-        if !ip.is_empty() {
-            status["podIP"] = json!(ip);
-            status["podIPs"] = json!([{"ip":ip}]);
-        }
-        conditions(&mut status, p, all_ready, true);
-        Ok(status)
     }
 }
+/// # Errors
+async fn remove_all_sandboxes(cri: &Cri, node: &str, sandboxes: Vec<PodSandbox>) -> Result<()> {
+    for s in sandboxes {
+        remove(cri, &s, node).await?;
+    }
+    Ok(())
+}
+/// # Errors
+async fn exec_sandbox_effects(ctx: &PodSyncCtx<'_>, effects: &[fsm::PodEffect]) -> Result<String> {
+    let mut sandbox_id = None;
+    for effect in effects {
+        apply_sandbox_effect(ctx, effect, &mut sandbox_id).await?;
+    }
+    sandbox_id.ok_or_else(|| invalid("FSM emitted no sandbox identifier"))
+}
+/// # Errors
+async fn apply_sandbox_effect(
+    ctx: &PodSyncCtx<'_>,
+    effect: &fsm::PodEffect,
+    sandbox_id: &mut Option<String>,
+) -> Result<()> {
+    match effect {
+        fsm::PodEffect::PrepareVolumes => volumes::prepare(ctx.agent, ctx.pod, ctx.root).await,
+        fsm::PodEffect::CreateSandbox => create_sandbox_effect(ctx, sandbox_id).await,
+        fsm::PodEffect::ReconcileContainers { sandbox_id: id } => {
+            reconcile_sandbox_effect(ctx, id, sandbox_id).await
+        }
+        _ => Ok(()),
+    }
+}
+/// # Errors
+async fn create_sandbox_effect(
+    ctx: &PodSyncCtx<'_>,
+    sandbox_id: &mut Option<String>,
+) -> Result<()> {
+    *sandbox_id = Some(run_sandbox(ctx.cri, ctx.sandbox, ctx.handler).await?);
+    Ok(())
+}
+/// # Errors
+async fn reconcile_sandbox_effect(
+    ctx: &PodSyncCtx<'_>,
+    id: &str,
+    sandbox_id: &mut Option<String>,
+) -> Result<()> {
+    volumes::prepare(ctx.agent, ctx.pod, ctx.root).await?;
+    *sandbox_id = Some(id.to_owned());
+    Ok(())
+}
+fn hash_matches(matches: &[&Container], config: &ContainerConfig) -> bool {
+    matches
+        .first()
+        .is_some_and(|r| r.labels.get(pod::HASH) == config.labels.get(pod::HASH))
+}
+struct SandboxTarget<'a> {
+    id: &'a str,
+    ip: &'a str,
+}
+struct ContainerStep<'a> {
+    sandbox_id: &'a str,
+    spec: &'a Value,
+    config: &'a mut ContainerConfig,
+    old_restart: u32,
+}
+/// # Errors
+async fn exec_container_effects(
+    ctx: &PodSyncCtx<'_>,
+    step: ContainerStep<'_>,
+    current: Option<ContainerStatus>,
+    actions: &[fsm::ContainerEffect],
+) -> Result<ContainerStatus> {
+    let next = if actions.contains(&fsm::ContainerEffect::CreateContainer) {
+        recreate_container(ctx, step, current).await?
+    } else if actions.contains(&fsm::ContainerEffect::StartContainer) {
+        start_created_container(ctx.cri, current).await?
+    } else {
+        current
+    };
+    next.ok_or_else(|| invalid("runtime omitted container status"))
+}
+/// # Errors
+async fn recreate_container(
+    ctx: &PodSyncCtx<'_>,
+    mut step: ContainerStep<'_>,
+    current: Option<ContainerStatus>,
+) -> Result<Option<ContainerStatus>> {
+    prepare_recreate(ctx, &mut step, current.as_ref()).await?;
+    let id = create_and_start_container(ctx.cri, step.sandbox_id, step.config, ctx.sandbox).await?;
+    container_status(ctx.cri, &id).await
+}
+/// # Errors
+async fn prepare_recreate(
+    ctx: &PodSyncCtx<'_>,
+    step: &mut ContainerStep<'_>,
+    current: Option<&ContainerStatus>,
+) -> Result<()> {
+    let name = pod::text(step.spec, "name")?;
+    let attempt = next_attempt(current, step.old_restart);
+    populate_container_env(ctx.agent, ctx.pod, step.spec, step.config, name, attempt).await?;
+    pull(ctx.cri, step.spec, ctx.sandbox).await?;
+    if let Some(s) = current {
+        stop(ctx.cri, &s.id, ctx.pod).await?;
+    }
+    Ok(())
+}
+/// # Errors
+async fn start_created_container(
+    cri: &Cri,
+    current: Option<ContainerStatus>,
+) -> Result<Option<ContainerStatus>> {
+    let Some(s) = current else {
+        return Ok(None);
+    };
+    let id = start_container_by_id(cri, &s.id).await?;
+    container_status(cri, &id).await
+}
+struct PreparedPodSync<'a> {
+    id: PodIdentity<'a>,
+    handler: String,
+    root: PathBuf,
+    existing: Option<String>,
+    sandbox: PodSandboxConfig,
+}
+struct PodIdentity<'a> {
+    uid: &'a str,
+    name: &'a str,
+    ns: &'a str,
+}
+struct PodSyncCtx<'a> {
+    cri: &'a Cri,
+    agent: &'a Agent,
+    pod: &'a Value,
+    uid: &'a str,
+    root: &'a Path,
+    handler: &'a str,
+    sandbox: &'a PodSandboxConfig,
+    probes: &'a probe::State,
+}
+struct ContainerRollup {
+    total: u32,
+    running: u32,
+    ready: u32,
+    terminated: u32,
+    succeeded: u32,
+    policy: fsm::RestartPolicy,
+}
+impl ContainerRollup {
+    fn new(policy: fsm::RestartPolicy) -> Self {
+        Self {
+            total: 0,
+            running: 0,
+            ready: 0,
+            terminated: 0,
+            succeeded: 0,
+            policy,
+        }
+    }
+    fn record(&mut self, running: bool, terminated: bool, exit_code: i32, ready: bool) {
+        self.total = self.total.saturating_add(1);
+        self.running = self.running.saturating_add(u32::from(running));
+        self.ready = self.ready.saturating_add(u32::from(ready));
+        self.terminated = self.terminated.saturating_add(u32::from(terminated));
+        self.succeeded = self
+            .succeeded
+            .saturating_add(u32::from(terminated && exit_code == 0));
+    }
+    fn summary(&self) -> fsm::ContainerSummary {
+        fsm::ContainerSummary {
+            total: self.total,
+            running: self.running,
+            ready: self.ready,
+            terminated: self.terminated,
+            succeeded: self.succeeded,
+            policy: self.policy,
+        }
+    }
+}
+/// # Errors
+fn pod_identity<'a>(p: &'a Value, node: &str) -> Result<PodIdentity<'a>> {
+    pod::validate(p, node)?;
+    let meta = p.at("metadata");
+    Ok(PodIdentity {
+        uid: pod::text(meta, "uid")?,
+        name: pod::text(meta, "name")?,
+        ns: pod::text(meta, "namespace")?,
+    })
+}
+/// # Errors
+fn prepare_sandbox_spec(
+    base_root: &Path,
+    agent: &Agent,
+    p: &Value,
+    id: &PodIdentity<'_>,
+    dns_config: DnsConfig,
+    attempt: u32,
+) -> Result<(PathBuf, PodSandboxConfig)> {
+    let (root, logs) = prepare_pod_dirs(base_root, id.uid)?;
+    let sandbox = build_sandbox_config(agent, p, id, &logs, dns_config, attempt)?;
+    Ok((root, sandbox))
+}
+/// # Errors
+fn prepare_pod_dirs(root: &Path, uid: &str) -> Result<(PathBuf, PathBuf)> {
+    let pod_root = root.join(uid);
+    private::directory(&pod_root)?;
+    let logs = pod_root.join("logs");
+    private::directory(&logs)?;
+    Ok((pod_root, logs))
+}
+/// # Errors
+fn prepare_containers<'a>(ctx: &PodSyncCtx<'a>) -> Result<Vec<(&'a Value, ContainerConfig)>> {
+    let list = ctx
+        .pod
+        .at("spec")
+        .at("containers")
+        .as_array()
+        .ok_or_else(|| invalid("validated containers missing"))?;
+    let mut prepared = Vec::with_capacity(list.len());
+    for c in list {
+        prepared.push((c, build_container_config(ctx, c)?));
+    }
+    Ok(prepared)
+}
+/// # Errors
+fn container_identity_hash(ctx: &PodSyncCtx<'_>, c: &Value) -> Result<String> {
+    let spec = ctx.pod.at("spec");
+    let mut identity = json!({
+        "container": c,
+        "podSecurityContext": spec.at("securityContext"),
+        "runtimeProfile": h3s_api::pod_profile::PodRuntimeProfile::NAME,
+        "runtimeHandler": ctx.handler,
+    });
+    if spec.at("volumes").as_array().is_some_and(|v| !v.is_empty()) {
+        if let Some(map) = identity.as_object_mut() {
+            map.insert("volumes".into(), spec.at("volumes").clone());
+        }
+    }
+    let bytes = serde_json::to_vec(&identity)
+        .map_err(|error| Error::Io(std::io::Error::new(std::io::ErrorKind::InvalidData, error)))?;
+    Ok(format!("{:x}", Sha256::digest(bytes)))
+}
+/// # Errors
+fn container_linux_config(pod: &Value, c: &Value) -> Result<LinuxContainerConfig> {
+    Ok(LinuxContainerConfig {
+        resources: Some(pod::resources(c)?),
+        security_context: Some(pod::security(pod, c)?),
+    })
+}
+/// # Errors
+fn build_container_config(ctx: &PodSyncCtx<'_>, c: &Value) -> Result<ContainerConfig> {
+    let mut labels = pod::labels(&ctx.agent.name, ctx.uid);
+    labels.insert(pod::HASH.into(), container_identity_hash(ctx, c)?);
+    let (metadata, image) = container_meta(c)?;
+    let (command, args) = container_argv(c)?;
+    Ok(ContainerConfig {
+        metadata: Some(metadata),
+        image: Some(image),
+        command,
+        args,
+        working_dir: c.at("workingDir").as_str().unwrap_or("").into(),
+        mounts: volumes::mounts(ctx.pod, c, ctx.root)?,
+        labels,
+        linux: Some(container_linux_config(ctx.pod, c)?),
+        ..Default::default()
+    })
+}
+/// # Errors
+fn container_meta(c: &Value) -> Result<(ContainerMetadata, ImageSpec)> {
+    Ok((
+        ContainerMetadata {
+            name: pod::text(c, "name")?.into(),
+            attempt: 0,
+        },
+        ImageSpec {
+            image: pod::text(c, "image")?.into(),
+            ..Default::default()
+        },
+    ))
+}
+/// # Errors
+fn container_argv(c: &Value) -> Result<(Vec<String>, Vec<String>)> {
+    Ok((pod::strings(c.at("command"))?, pod::strings(c.at("args"))?))
+}
+/// # Errors
+async fn select_sandbox(
+    cri: &Cri,
+    agent: &Agent,
+    sandboxes: &mut [PodSandbox],
+    handler: &str,
+) -> Result<(Option<String>, u32)> {
+    sandboxes.sort_by_key(|s| std::cmp::Reverse(s.created_at));
+    let attempt = sandboxes
+        .iter()
+        .filter_map(|s| s.metadata.as_ref().map(|m| m.attempt))
+        .max()
+        .map_or(0, |n| n.saturating_add(1));
+    let existing = sandboxes
+        .iter()
+        .find(|s| runtime_class::sandbox_reusable(s, handler))
+        .map(|s| s.id.clone());
+    for s in sandboxes.iter() {
+        if Some(&s.id) != existing.as_ref() {
+            remove(cri, s, &agent.name).await?;
+        }
+    }
+    Ok((existing, attempt))
+}
+/// # Errors
+fn build_sandbox_config(
+    agent: &Agent,
+    p: &Value,
+    id: &PodIdentity<'_>,
+    logs: &Path,
+    dns_config: DnsConfig,
+    attempt: u32,
+) -> Result<PodSandboxConfig> {
+    let log_directory = logs
+        .to_str()
+        .ok_or_else(|| invalid("non UTF-8 Pod log path"))?
+        .into();
+    Ok(PodSandboxConfig {
+        metadata: Some(PodSandboxMetadata {
+            name: id.name.into(),
+            namespace: id.ns.into(),
+            uid: id.uid.into(),
+            attempt,
+        }),
+        hostname: p
+            .at("spec")
+            .at("hostname")
+            .as_str()
+            .unwrap_or(id.name)
+            .into(),
+        log_directory,
+        dns_config: Some(dns_config),
+        labels: pod::labels(&agent.name, id.uid),
+        linux: Some(LinuxPodSandboxConfig {
+            cgroup_parent: "h3s-pods.slice".into(),
+            security_context: Some(sandbox_security_context()),
+            ..Default::default()
+        }),
+        ..Default::default()
+    })
+}
+fn sandbox_security_context() -> LinuxSandboxSecurityContext {
+    // NamespaceMode::Pod (network/ipc) and ProfileType::RuntimeDefault are the proto3 zero defaults.
+    LinuxSandboxSecurityContext {
+        namespace_options: Some(NamespaceOption {
+            pid: NamespaceMode::Container as i32,
+            ..Default::default()
+        }),
+        seccomp: Some(SecurityProfile::default()),
+        ..Default::default()
+    }
+}
+/// # Errors
+async fn run_sandbox(cri: &Cri, sandbox: &PodSandboxConfig, handler: &str) -> Result<String> {
+    Ok(rpc!(cri.runtime().run_pod_sandbox(RunPodSandboxRequest {
+        config: Some(sandbox.clone()),
+        runtime_handler: handler.to_owned(),
+    }))
+    .pod_sandbox_id)
+}
+/// # Errors
+async fn sandbox_ip(cri: &Cri, sandbox_id: &str) -> Result<String> {
+    let ps = rpc!(cri.runtime().pod_sandbox_status(PodSandboxStatusRequest {
+        pod_sandbox_id: sandbox_id.to_owned(),
+        verbose: false,
+    }))
+    .status
+    .ok_or_else(|| invalid("runtime omitted sandbox status"))?;
+    Ok(ps.network.map(|n| n.ip).unwrap_or_default())
+}
+/// # Errors
+async fn list_pod_containers(
+    cri: &Cri,
+    agent: &Agent,
+    uid: &str,
+    sandbox_id: &str,
+) -> Result<Vec<Container>> {
+    Ok(rpc!(cri.runtime().list_containers(ListContainersRequest {
+        filter: Some(ContainerFilter {
+            pod_sandbox_id: sandbox_id.to_owned(),
+            label_selector: pod::labels(&agent.name, uid),
+            ..Default::default()
+        }),
+    }))
+    .containers)
+}
+fn matching_containers<'a>(
+    all: &'a [Container],
+    node: &str,
+    uid: &str,
+    name: &str,
+) -> Vec<&'a Container> {
+    let mut matches: Vec<_> = all
+        .iter()
+        .filter(|r| {
+            pod::owned(&r.labels, node)
+                && r.labels.get(pod::UID).is_some_and(|s| s == uid)
+                && r.metadata.as_ref().is_some_and(|m| m.name == name)
+        })
+        .collect();
+    matches.sort_by_key(|r| std::cmp::Reverse(r.metadata.as_ref().map(|m| m.attempt).unwrap_or(0)));
+    matches
+}
+/// # Errors
+async fn fetch_latest_status(cri: &Cri, matches: &[&Container]) -> Result<Option<ContainerStatus>> {
+    let Some(first) = matches.first() else {
+        return Ok(None);
+    };
+    container_status(cri, &first.id).await
+}
+/// # Errors
+async fn container_status(cri: &Cri, id: &str) -> Result<Option<ContainerStatus>> {
+    Ok(rpc!(cri.runtime().container_status(ContainerStatusRequest {
+        container_id: id.to_owned(),
+        verbose: false,
+    }))
+    .status)
+}
+fn previous_restart_count(p: &Value, name: &str) -> u32 {
+    p.at("status")
+        .at("containerStatuses")
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|s| s.at("name") == name)
+        .and_then(|s| s.at("restartCount").as_u64())
+        .map_or(0, |count| u32::try_from(count).unwrap_or(u32::MAX))
+}
+fn next_attempt(current: Option<&ContainerStatus>, old_restart: u32) -> u32 {
+    current
+        .and_then(|s| s.metadata.as_ref())
+        .map_or(old_restart, |m| m.attempt.saturating_add(1))
+}
+fn decide_container_effects(
+    current: Option<&ContainerStatus>,
+    same: bool,
+    policy: fsm::RestartPolicy,
+) -> Vec<fsm::ContainerEffect> {
+    let Some(s) = current else {
+        return fsm::transition_container(
+            fsm::ContainerState::Missing,
+            fsm::ContainerEvent::CreateContainer,
+        )
+        .1;
+    };
+    if !same {
+        let _ = fsm::transition_container(
+            fsm::ContainerState::Running,
+            fsm::ContainerEvent::SpecChanged,
+        );
+        return vec![fsm::ContainerEffect::CreateContainer];
+    }
+    decide_matching_container(s, policy)
+}
+fn decide_matching_container(
+    s: &ContainerStatus,
+    policy: fsm::RestartPolicy,
+) -> Vec<fsm::ContainerEffect> {
+    if s.state == ContainerState::ContainerCreated as i32 {
+        return fsm::transition_container(
+            fsm::ContainerState::Created,
+            fsm::ContainerEvent::StartContainer,
+        )
+        .1;
+    }
+    if s.state == ContainerState::ContainerExited as i32 {
+        let due = retry_due(s);
+        let event = fsm::ContainerEvent::Exited {
+            code: s.exit_code,
+            same_spec: true,
+            policy,
+            retry_due: due,
+        };
+        let (_, fx) = fsm::transition_container(fsm::ContainerState::Running, event);
+        return fx
+            .contains(&fsm::ContainerEffect::PullImage)
+            .then_some(fsm::ContainerEffect::CreateContainer)
+            .into_iter()
+            .collect();
+    }
+    (s.state == ContainerState::ContainerUnknown as i32)
+        .then_some(fsm::ContainerEffect::CreateContainer)
+        .into_iter()
+        .collect()
+}
+/// # Errors
+async fn populate_container_env(
+    agent: &Agent,
+    p: &Value,
+    c: &Value,
+    config: &mut ContainerConfig,
+    name: &str,
+    attempt: u32,
+) -> Result<()> {
+    if let Some(meta) = config.metadata.as_mut() {
+        meta.attempt = attempt;
+    }
+    config.log_path = container_log_relpath(name, attempt);
+    let env = inputs::env(agent, p, c).await?;
+    let vars: BTreeMap<_, _> = env
+        .iter()
+        .map(|e| (e.key.clone(), e.value.clone()))
+        .collect();
+    config.command = config
+        .command
+        .iter()
+        .map(|s| inputs::expand(s, &vars))
+        .collect();
+    config.args = config
+        .args
+        .iter()
+        .map(|s| inputs::expand(s, &vars))
+        .collect();
+    config.envs = env;
+    Ok(())
+}
+/// # Errors
+async fn create_and_start_container(
+    cri: &Cri,
+    sandbox_id: &str,
+    config: &ContainerConfig,
+    sandbox: &PodSandboxConfig,
+) -> Result<String> {
+    let id = rpc!(cri.runtime().create_container(CreateContainerRequest {
+        pod_sandbox_id: sandbox_id.to_owned(),
+        config: Some(config.clone()),
+        sandbox_config: Some(sandbox.clone()),
+    }))
+    .container_id;
+    start_container_by_id(cri, &id).await
+}
+/// # Errors
+async fn start_container_by_id(cri: &Cri, id: &str) -> Result<String> {
+    rpc!(cri.runtime().start_container(StartContainerRequest {
+        container_id: id.to_owned(),
+    }));
+    Ok(id.to_owned())
+}
+/// # Errors
+async fn reclaim_superseded(
+    cri: &Cri,
+    p: &Value,
+    matches: &[&Container],
+    active_id: &str,
+) -> Result<()> {
+    for old in matches {
+        if old.id != active_id {
+            stop(cri, &old.id, p).await?;
+            rpc!(cri.runtime().remove_container(RemoveContainerRequest {
+                container_id: old.id.clone(),
+            }));
+        }
+    }
+    Ok(())
+}
+/// # Errors
+async fn is_container_ready(
+    s: &ContainerStatus,
+    ctx: &PodSyncCtx<'_>,
+    c: &Value,
+    ip: &str,
+) -> Result<bool> {
+    if s.state != ContainerState::ContainerRunning as i32 {
+        return Ok(false);
+    }
+    ctx.probes.ready(ctx.cri, &s.id, c, ip, s.started_at).await
+}
+fn record_container_status(
+    c: &Value,
+    name: &str,
+    s: ContainerStatus,
+    old_restart: u32,
+    ready: bool,
+    rollup: &mut ContainerRollup,
+) -> Value {
+    let running = s.state == ContainerState::ContainerRunning as i32;
+    let terminated = s.state == ContainerState::ContainerExited as i32;
+    rollup.record(running, terminated, s.exit_code, ready);
+    let state = container_state_json(&s, running, terminated);
+    json!({
+        "name": name,
+        "image": c.at("image"),
+        "imageID": s.image_ref,
+        "containerID": format!("containerd://{}", s.id),
+        "ready": ready,
+        "started": running,
+        "restartCount": s.metadata.map_or(old_restart, |m| m.attempt),
+        "state": state,
+    })
+}
+fn container_state_json(s: &ContainerStatus, running: bool, terminated: bool) -> Value {
+    if running {
+        return json!({"running": {"startedAt": stamp(s.started_at)}});
+    }
+    if terminated {
+        let reason = if s.exit_code == 0 {
+            "Completed"
+        } else {
+            "Error"
+        };
+        return json!({
+            "terminated": {
+                "exitCode": s.exit_code,
+                "reason": reason,
+                "startedAt": stamp(s.started_at),
+                "finishedAt": stamp(s.finished_at),
+                "containerID": format!("containerd://{}", s.id),
+            }
+        });
+    }
+    json!({"waiting": {"reason": "ContainerCreating"}})
+}
+fn finish_pod_status(
+    agent: &Agent,
+    p: &Value,
+    ip: &str,
+    statuses: &[Value],
+    rollup: &ContainerRollup,
+) -> Value {
+    let (next_state, effects) = fsm::transition(
+        fsm::PodRuntimeState::ContainersPreparing,
+        fsm::PodEvent::ContainersObserved {
+            summary: rollup.summary(),
+        },
+    );
+    let initialized = effects.iter().any(|fx| {
+        matches!(
+            fx,
+            fsm::PodEffect::PublishStatus {
+                initialized: true,
+                ..
+            }
+        )
+    });
+    let (phase, ready) = (next_state.phase(), next_state.is_ready());
+    let start_time = p
+        .at("status")
+        .at("startTime")
+        .as_str()
+        .map_or_else(now, str::to_owned);
+    let mut status = json!({
+        "phase": phase,
+        "hostIP": agent.ip.to_string(),
+        "containerStatuses": statuses,
+        "startTime": start_time,
+    });
+    if !ip.is_empty() {
+        if let Some(map) = status.as_object_mut() {
+            map.insert("podIP".into(), json!(ip));
+            map.insert("podIPs".into(), json!([{"ip": ip}]));
+        }
+    }
+    conditions(&mut status, p, ready, initialized);
+    status
+}
+
 /// # Errors
 fn pod_uid(pod: &Value) -> Result<&str> {
     Ok(pod::text(pod.at("metadata"), "uid")?)
@@ -861,20 +1367,12 @@ async fn pull(cri: &Cri, c: &Value, sandbox: &PodSandboxConfig) -> Result<()> {
     Ok(())
 }
 fn retry_due(s: &ContainerStatus) -> bool {
-    let attempt = s.metadata.as_ref().map(|m| m.attempt).unwrap_or(0);
-    let delay = 10u64.saturating_mul(1u64 << attempt.min(5)).min(300);
-    time::OffsetDateTime::now_utc().unix_timestamp_nanos() - i128::from(s.finished_at)
-        >= i128::from(delay) * 1_000_000_000
-}
-fn should_restart(s: Option<&ContainerStatus>, same: bool, policy: &str) -> bool {
-    match s {
-        None => true,
-        Some(_) if !same => true,
-        Some(s) if s.state == ContainerState::ContainerExited as i32 => {
-            policy == "Always" || (policy == "OnFailure" && s.exit_code != 0)
-        }
-        Some(s) => s.state == ContainerState::ContainerUnknown as i32,
-    }
+    let attempt = s.metadata.as_ref().map_or(0, |m| m.attempt);
+    fsm::retry_due(
+        attempt,
+        s.finished_at,
+        time::OffsetDateTime::now_utc().unix_timestamp_nanos(),
+    )
 }
 async fn stop(cri: &Cri, id: &str, p: &Value) -> Result<()> {
     rpc!(cri.runtime().stop_container(StopContainerRequest {
@@ -886,6 +1384,20 @@ async fn stop(cri: &Cri, id: &str, p: &Value) -> Result<()> {
     }));
     Ok(())
 }
+/// # Errors
+fn ensure_owned_containers(
+    containers: &[Container],
+    node: &str,
+    uid: Option<&String>,
+) -> Result<()> {
+    for c in containers {
+        if !pod::owned(&c.labels, node) || c.labels.get(pod::UID) != uid {
+            return Err(invalid("sandbox contains foreign container"));
+        }
+    }
+    Ok(())
+}
+/// # Errors
 async fn remove(cri: &Cri, s: &PodSandbox, node: &str) -> Result<()> {
     if !pod::owned(&s.labels, node) {
         return Err(invalid("refusing foreign sandbox cleanup"));
@@ -897,11 +1409,7 @@ async fn remove(cri: &Cri, s: &PodSandbox, node: &str) -> Result<()> {
         })
     }))
     .containers;
-    for c in &containers {
-        if !pod::owned(&c.labels, node) || c.labels.get(pod::UID) != s.labels.get(pod::UID) {
-            return Err(invalid("sandbox contains foreign container"));
-        }
-    }
+    ensure_owned_containers(&containers, node, s.labels.get(pod::UID))?;
     for c in containers {
         stop(cri, &c.id, &json!({})).await?;
         rpc!(cri
@@ -955,33 +1463,41 @@ pub fn format_container_log(bytes: &[u8], timestamps: bool, tail_lines: Option<u
         let line = std::str::from_utf8(raw)
             .unwrap_or("")
             .trim_end_matches(['\n', '\r']);
-        match parse_cri(line) {
-            Some((ts, tag, content)) => {
-                if tag == "P" {
-                    partial.push_str(content);
-                } else {
-                    let mut body = std::mem::take(&mut partial);
-                    body.push_str(content);
-                    lines.push(if timestamps {
-                        format!("{ts} {body}")
-                    } else {
-                        body
-                    });
-                }
-            }
-            None => {
-                if !partial.is_empty() {
-                    lines.push(std::mem::take(&mut partial));
-                }
-                if !line.is_empty() {
-                    lines.push(line.to_string());
-                }
-            }
+        apply_log_line(line, timestamps, &mut partial, &mut lines);
+    }
+    finish_log_output(lines, partial, tail_lines)
+}
+fn apply_log_line(line: &str, timestamps: bool, partial: &mut String, lines: &mut Vec<String>) {
+    let Some((ts, tag, content)) = parse_cri(line) else {
+        flush_partial(partial, lines);
+        if !line.is_empty() {
+            lines.push(line.to_owned());
         }
+        return;
+    };
+    if tag == "P" {
+        partial.push_str(content);
+        return;
     }
+    let mut body = std::mem::take(partial);
+    body.push_str(content);
+    lines.push(if timestamps {
+        format!("{ts} {body}")
+    } else {
+        body
+    });
+}
+fn flush_partial(partial: &mut String, lines: &mut Vec<String>) {
     if !partial.is_empty() {
-        lines.push(partial);
+        lines.push(std::mem::take(partial));
     }
+}
+fn finish_log_output(
+    mut lines: Vec<String>,
+    mut partial: String,
+    tail_lines: Option<usize>,
+) -> Vec<u8> {
+    flush_partial(&mut partial, &mut lines);
     if let Some(n) = tail_lines {
         let start = lines.len().saturating_sub(n);
         lines = lines.split_off(start);
@@ -993,19 +1509,11 @@ pub fn format_container_log(bytes: &[u8], timestamps: bool, tail_lines: Option<u
     out
 }
 fn parse_cri(line: &str) -> Option<(&str, &str, &str)> {
-    let (ts, rest) = line.split_once(' ')?;
-    if !ts.contains('T') {
-        return None;
-    }
+    let (ts, rest) = line.split_once(' ').filter(|(ts, _)| ts.contains('T'))?;
     let (stream, rest) = rest.split_once(' ')?;
-    if stream != "stdout" && stream != "stderr" {
-        return None;
-    }
+    matches!(stream, "stdout" | "stderr").then_some(())?;
     let (tag, content) = rest.split_once(' ').unwrap_or((rest, ""));
-    if tag != "P" && tag != "F" {
-        return None;
-    }
-    Some((ts, tag, content))
+    matches!(tag, "P" | "F").then_some((ts, tag, content))
 }
 fn stamp(ns: i64) -> String {
     time::OffsetDateTime::from_unix_timestamp_nanos(i128::from(ns))
@@ -1069,8 +1577,19 @@ mod tests {
                 state: state as i32,
                 ..Default::default()
             };
-            assert!(!should_restart(Some(&s), true, "Always"));
-            assert!(should_restart(Some(&s), false, "Always"));
+            let want = if state == ContainerState::ContainerCreated {
+                vec![fsm::ContainerEffect::StartContainer]
+            } else {
+                vec![]
+            };
+            assert_eq!(
+                decide_container_effects(Some(&s), true, fsm::RestartPolicy::Always),
+                want
+            );
+            assert_eq!(
+                decide_container_effects(Some(&s), false, fsm::RestartPolicy::Always),
+                vec![fsm::ContainerEffect::CreateContainer]
+            );
         }
         for (code, policy, want) in [
             (0, "Never", false),
@@ -1085,7 +1604,16 @@ mod tests {
                 exit_code: code,
                 ..Default::default()
             };
-            assert_eq!(should_restart(Some(&s), true, policy), want);
+            let old_s = ContainerStatus {
+                finished_at: 0,
+                ..s
+            };
+            let got = decide_container_effects(
+                Some(&old_s),
+                true,
+                fsm::RestartPolicy::from_spec(Some(policy)),
+            );
+            assert_eq!(got.contains(&fsm::ContainerEffect::CreateContainer), want);
         }
         let recent = ContainerStatus {
             state: ContainerState::ContainerExited as i32,
@@ -2415,5 +2943,356 @@ mod tests {
         let status = json!({"phase":"Running"});
         let pod = json!({"metadata":{"namespace":"default","name":"pod"}});
         assert!(publish(&fake_agent_no_api(), &pod, status).await.is_err());
+    }
+
+    /// # Panics
+    /// Panics if container status JSON or start/decide edge paths regress.
+    #[test]
+    fn container_state_json_and_decide_edges() {
+        let s = ContainerStatus {
+            id: "c1".into(),
+            exit_code: 0,
+            ..Default::default()
+        };
+        assert!(
+            container_state_json(&s, true, false)
+                .get("running")
+                .is_some(),
+            "running"
+        );
+        assert_eq!(
+            container_state_json(&s, false, true)
+                .at("terminated")
+                .at("reason"),
+            "Completed"
+        );
+        let err = ContainerStatus {
+            exit_code: 2,
+            ..s.clone()
+        };
+        assert_eq!(
+            container_state_json(&err, false, true)
+                .at("terminated")
+                .at("reason"),
+            "Error"
+        );
+        assert!(
+            container_state_json(&s, false, false)
+                .get("waiting")
+                .is_some(),
+            "waiting"
+        );
+        assert_eq!(
+            decide_container_effects(None, true, fsm::RestartPolicy::Always),
+            vec![fsm::ContainerEffect::CreateContainer]
+        );
+        let unk = ContainerStatus {
+            state: ContainerState::ContainerUnknown as i32,
+            ..s
+        };
+        assert_eq!(
+            decide_container_effects(Some(&unk), true, fsm::RestartPolicy::Never),
+            vec![fsm::ContainerEffect::CreateContainer]
+        );
+    }
+
+    /// # Panics
+    /// Panics if Pod sandbox config omits required security fields.
+    #[test]
+    fn sandbox_builder_verifies_security_fields() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (pod_root, logs) = prepare_pod_dirs(dir.path(), "u1").expect("dirs");
+        assert_eq!(pod_root, dir.path().join("u1"));
+        assert_eq!(logs, pod_root.join("logs"));
+        let p = test_pod("u1", None);
+        let id = pod_identity(&p, "worker").expect("id");
+        let agent = fake_agent_no_api();
+        let sbx =
+            build_sandbox_config(&agent, &p, &id, &logs, DnsConfig::default(), 2).expect("sbx");
+        assert!(sbx.dns_config.is_some(), "dns_config");
+        let linux = sbx.linux.expect("linux");
+        assert_eq!(linux.cgroup_parent, "h3s-pods.slice");
+        let sc = linux.security_context.expect("sc");
+        let ns = sc.namespace_options.expect("ns");
+        assert_eq!(
+            (ns.network, ns.pid, ns.ipc),
+            (
+                NamespaceMode::Pod as i32,
+                NamespaceMode::Container as i32,
+                NamespaceMode::Pod as i32
+            )
+        );
+        assert_eq!(
+            sc.seccomp.expect("seccomp").profile_type,
+            security_profile::ProfileType::RuntimeDefault as i32
+        );
+    }
+
+    fn pod_with_cm_volume(uid: &str) -> Value {
+        let mut pv = test_pod(uid, None);
+        if let Some(spec) = pv.get_mut("spec").and_then(Value::as_object_mut) {
+            spec.insert(
+                "volumes".into(),
+                json!([{"name": "v", "configMap": {"name": "cm"}}]),
+            );
+            if let Some(c0) = spec
+                .get_mut("containers")
+                .and_then(Value::as_array_mut)
+                .and_then(|a| a.get_mut(0))
+                .and_then(Value::as_object_mut)
+            {
+                c0.insert(
+                    "volumeMounts".into(),
+                    json!([{"name": "v", "mountPath": "/data"}]),
+                );
+            }
+        }
+        pv
+    }
+
+    /// # Panics
+    /// Panics if the Pod sandbox fixture fails to build.
+    fn make_sbx(f: &Fixture, p: &Value, uid: &str) -> (PathBuf, PodSandboxConfig) {
+        let (root, logs) = prepare_pod_dirs(&f._dir.path().join("pods"), uid).expect("dirs");
+        let id = pod_identity(p, "worker").expect("id");
+        let sbx =
+            build_sandbox_config(&f.agent, p, &id, &logs, DnsConfig::default(), 0).expect("sbx");
+        (root, sbx)
+    }
+
+    fn make_ctx<'a>(
+        cri: &'a Cri,
+        f: &'a Fixture,
+        p: &'a Value,
+        uid: &'a str,
+        root: &'a Path,
+        sbx: &'a PodSandboxConfig,
+    ) -> PodSyncCtx<'a> {
+        PodSyncCtx {
+            cri,
+            agent: &f.agent,
+            pod: p,
+            uid,
+            root,
+            handler: "youki",
+            sandbox: sbx,
+            probes: &f.runtime.probes,
+        }
+    }
+
+    /// # Panics
+    /// Panics if container builder omits mounts, resources, or volume-sensitive hash.
+    #[tokio::test]
+    async fn container_builder_verifies_hash_mounts_and_linux() {
+        let f = sweep_fixture().await;
+        let cri = f.runtime.cached_cri().await.expect("cri");
+        let p = test_pod("u1", None);
+        let (root, sbx) = make_sbx(&f, &p, "u1");
+        let ctx = make_ctx(&cri, &f, &p, "u1", &root, &sbx);
+        let c0 = p.at("spec").at("containers").get(0).expect("c");
+        let h1 = container_identity_hash(&ctx, c0).expect("h1");
+        let mut pe = p.clone();
+        if let Some(s) = pe.get_mut("spec").and_then(Value::as_object_mut) {
+            s.insert("volumes".into(), json!([]));
+        }
+        assert_eq!(
+            h1,
+            container_identity_hash(&make_ctx(&cri, &f, &pe, "u1", &root, &sbx), c0).expect("he")
+        );
+        let pv = pod_with_cm_volume("u1");
+        let ctx_v = make_ctx(&cri, &f, &pv, "u1", &root, &sbx);
+        let cv = pv.at("spec").at("containers").get(0).expect("cv");
+        assert_ne!(h1, container_identity_hash(&ctx_v, cv).expect("h2"));
+        let cfg = build_container_config(&ctx_v, cv).expect("cfg");
+        assert!(cfg
+            .linux
+            .as_ref()
+            .and_then(|l| l.resources.as_ref())
+            .is_some());
+        assert_eq!(cfg.mounts.len(), 1);
+    }
+
+    /// # Panics
+    /// Panics if rollup counters, status JSON, or finish_pod_status regress.
+    #[test]
+    fn rollup_and_finish_pod_status_semantics() {
+        let mut r = ContainerRollup::new(fsm::RestartPolicy::Always);
+        r.record(true, false, 0, true);
+        r.record(false, true, 0, false);
+        r.record(false, true, 1, false);
+        let s = r.summary();
+        assert_eq!(
+            (s.total, s.running, s.ready, s.terminated, s.succeeded),
+            (3, 1, 1, 2, 1)
+        );
+        let (agent, p) = (fake_agent_no_api(), test_pod("u1", None));
+        let ip_st = finish_pod_status(&agent, &p, "10.0.0.9", &[], &r);
+        assert_eq!(
+            (ip_st.at("podIP").as_str(), ip_st.at("phase").as_str()),
+            (Some("10.0.0.9"), Some("Running"))
+        );
+        assert!(finish_pod_status(&agent, &p, "", &[], &r)
+            .get("podIP")
+            .is_none());
+        let mut r_ok = ContainerRollup::new(fsm::RestartPolicy::Never);
+        r_ok.record(false, true, 0, false);
+        assert_eq!(
+            finish_pod_status(&agent, &p, "", &[], &r_ok)
+                .at("phase")
+                .as_str(),
+            Some("Succeeded")
+        );
+        let cs = ContainerStatus {
+            id: "id1".into(),
+            state: ContainerState::ContainerRunning as i32,
+            ..Default::default()
+        };
+        let c0 = p.at("spec").at("containers").get(0).expect("c");
+        let rec = record_container_status(c0, "app", cs, 0, true, &mut r_ok);
+        assert_eq!(
+            (rec.at("ready").as_bool(), rec.at("started").as_bool()),
+            (Some(true), Some(true))
+        );
+        let ex_s = ContainerStatus {
+            id: "id2".into(),
+            state: ContainerState::ContainerExited as i32,
+            ..Default::default()
+        };
+        let rec_ex = record_container_status(c0, "app", ex_s, 0, false, &mut r_ok);
+        assert!(rec.at("state").get("running").is_some(), "running json");
+        assert_eq!(rec_ex.at("started").as_bool(), Some(false));
+        assert!(
+            rec_ex.at("state").get("terminated").is_some(),
+            "terminated json"
+        );
+    }
+
+    /// # Panics
+    /// Panics if ownership checks, backoff wait, hash mismatch, or partial log flush regress.
+    #[test]
+    fn ownership_backoff_hash_and_partial_log_checks() {
+        let now_ns = i64::try_from(time::OffsetDateTime::now_utc().unix_timestamp_nanos())
+            .unwrap_or(i64::MAX);
+        let ex = ContainerStatus {
+            state: ContainerState::ContainerExited as i32,
+            finished_at: now_ns,
+            ..Default::default()
+        };
+        assert!(decide_matching_container(&ex, fsm::RestartPolicy::Always).is_empty());
+        let foreign = Container {
+            id: "f".into(),
+            labels: HashMap::from([(pod::NODE.into(), "other".into())]),
+            ..Default::default()
+        };
+        assert!(ensure_owned_containers(&[foreign], "worker", Some(&"u1".into())).is_err());
+        let bad = Container {
+            id: "u".into(),
+            labels: pod::labels("worker", "other"),
+            ..Default::default()
+        };
+        assert!(ensure_owned_containers(&[bad], "worker", Some(&"u1".into())).is_err());
+        let good = Container {
+            id: "g".into(),
+            labels: pod::labels("worker", "u1"),
+            ..Default::default()
+        };
+        let diff = ContainerConfig {
+            labels: HashMap::from([(pod::HASH.into(), "d".into())]),
+            ..Default::default()
+        };
+        assert!(!hash_matches(&[&good], &diff));
+        assert!(ensure_owned_containers(&[good], "worker", Some(&"u1".into())).is_ok());
+        assert_eq!(
+            format_container_log(b"2026-01-01T00:00:00Z stdout P hi\nraw\n", false, None),
+            b"hi\nraw\n"
+        );
+    }
+
+    /// # Panics
+    /// Panics if live fake-CRI sandbox IP, start, or PrepareVolumes regress.
+    #[tokio::test]
+    async fn cri_helpers_cover_ip_start_and_prepare() {
+        let f = sweep_fixture().await;
+        let cri = f.runtime.cached_cri().await.expect("cri");
+        let p = test_pod("u-cri", None);
+        assert_eq!(
+            sync(&f, &p, vec![])
+                .await
+                .expect("sync")
+                .at("podIP")
+                .as_str(),
+            Some("10.42.0.10")
+        );
+        let (sbx_id, c_id) = {
+            let mut gs = f.state.lock().expect("state");
+            let sbx_id = gs.sandboxes.first().expect("sbx").id.clone();
+            let c_id = gs.containers.first().expect("c").1.id.clone();
+            gs.containers.first_mut().expect("cm").1.state =
+                ContainerState::ContainerCreated as i32;
+            (sbx_id, c_id)
+        };
+        assert_eq!(sandbox_ip(&cri, &sbx_id).await.expect("ip"), "10.42.0.10");
+        let st = start_created_container(
+            &cri,
+            Some(ContainerStatus {
+                id: c_id,
+                ..Default::default()
+            }),
+        )
+        .await
+        .expect("start");
+        assert_eq!(
+            st.as_ref().map(|s| s.state),
+            Some(ContainerState::ContainerRunning as i32)
+        );
+        let (root, sbx) = make_sbx(&f, &p, "u-cri");
+        let mut bad_p = p;
+        if let Some(spec) = bad_p.get_mut("spec").and_then(Value::as_object_mut) {
+            spec.insert("volumes".into(), json!([{"name": "e", "emptyDir": {}}]));
+        }
+        let ctx = make_ctx(&cri, &f, &bad_p, "u-cri", &root, &sbx);
+        assert!(
+            apply_sandbox_effect(&ctx, &fsm::PodEffect::PrepareVolumes, &mut None)
+                .await
+                .is_err()
+        );
+    }
+
+    /// # Panics
+    /// Panics if container readiness, reclaim_superseded, or record_seen regress.
+    #[tokio::test]
+    async fn cri_helpers_cover_ready_reclaim_and_seen() {
+        let f = sweep_fixture().await;
+        let cri = f.runtime.cached_cri().await.expect("cri");
+        let p = test_pod("u-rc", None);
+        let (root, sbx) = make_sbx(&f, &p, "u-rc");
+        let ctx = make_ctx(&cri, &f, &p, "u-rc", &root, &sbx);
+        let run_s = ContainerStatus {
+            id: "c-rc".into(),
+            state: ContainerState::ContainerRunning as i32,
+            ..Default::default()
+        };
+        let c_spec = p.at("spec").at("containers").get(0).expect("cs");
+        assert!(is_container_ready(&run_s, &ctx, c_spec, "10.42.0.10")
+            .await
+            .expect("rdy"));
+        let ex_s = ContainerStatus {
+            state: ContainerState::ContainerExited as i32,
+            ..run_s.clone()
+        };
+        assert!(!is_container_ready(&ex_s, &ctx, c_spec, "10.42.0.10")
+            .await
+            .expect("not rdy"));
+        let old = Container {
+            id: "c-rc".into(),
+            labels: pod::labels("worker", "u-rc"),
+            ..Default::default()
+        };
+        assert!(reclaim_superseded(&cri, &p, &[&old], "c-rc").await.is_ok());
+        assert!(reclaim_superseded(&cri, &p, &[&old], "other")
+            .await
+            .is_err());
+        f.runtime.record_seen("u-rc", &run_s);
+        assert!(f.runtime.seen.lock().expect("seen").contains("c-rc"));
     }
 }
