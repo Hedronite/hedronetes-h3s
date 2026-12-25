@@ -20,6 +20,9 @@ use time::{Duration, OffsetDateTime};
 use x509_parser::prelude::{FromDer, X509Certificate};
 
 pub mod private;
+pub mod resolver;
+
+pub use resolver::{ReloadableClientCert, ReloadableServerCert};
 
 pub const CRATE_NAME: &str = env!("CARGO_PKG_NAME");
 /// The persisted cluster bundle inside the PKI directory.
@@ -93,6 +96,16 @@ impl Identity {
         drop(names);
         Ok(value)
     }
+    /// Raw X.509 serial number bytes from the leaf certificate.
+    ///
+    /// # Errors
+    /// Returns an error when the certificate PEM or DER cannot be parsed.
+    pub fn serial_number(&self) -> Result<Vec<u8>> {
+        let der = self.certificate_der()?;
+        let (_, cert) = X509Certificate::from_der(der.as_ref())
+            .map_err(|error| Error::Invalid(error.to_string()))?;
+        Ok(cert.raw_serial().to_vec())
+    }
     fn private_key_der(&self) -> Result<PrivateKeyDer<'static>> {
         PrivateKeyDer::from_pem_slice(self.private_key_pem.as_bytes())
             .map_err(|_| Error::Invalid("private key PEM".into()))
@@ -126,31 +139,139 @@ impl ClusterPki {
     /// Called by the server entry point before the listener is built. The
     /// replacement carries the caller's current serving names and a fresh key;
     /// an administrator, node or client certificate is never touched.
+    /// # Errors
     pub fn renew_serving_certificate_if_expiring(
         directory: &Path,
         server_names: &[String],
     ) -> Result<bool> {
-        private_directory(directory)?;
-        let _lock = bundle_lock(directory)?;
-        let path = directory.join(BUNDLE);
-        if !path.try_exists()? {
+        Self::renew_serving_certificate_within(directory, server_names, SERVING_RENEWAL_WINDOW)
+    }
+
+    /// Replace the serving certificate when it expires within `window`, keeping
+    /// the CA certificate and admin/client identities untouched.
+    ///
+    /// # Errors
+    /// Returns an error when the bundle is invalid, unreadable, or cannot be persisted.
+    pub fn renew_serving_certificate_within(
+        directory: &Path,
+        server_names: &[String],
+        window: Duration,
+    ) -> Result<bool> {
+        let Some((_lock, mut pki)) = Self::load_for_renewal(directory, Some(server_names))? else {
+            return Ok(false);
+        };
+        pki.rotate_serving_if_due(directory, server_names, window)
+    }
+
+    /// # Errors
+    fn rotate_serving_if_due(
+        &mut self,
+        directory: &Path,
+        server_names: &[String],
+        window: Duration,
+    ) -> Result<bool> {
+        if !needs_renewal(&self.server, window)? {
             return Ok(false);
         }
-        let mut pki = Self::load(&path, server_names)?;
-        if pki.server.not_after()? > OffsetDateTime::now_utc() + SERVING_RENEWAL_WINDOW {
-            return Ok(false);
-        }
-        let issuer = pki.issuer()?;
-        pki.server = issue(
+        self.reissue_and_persist_server(directory, server_names)
+    }
+
+    /// # Errors
+    fn reissue_and_persist_server(
+        &mut self,
+        directory: &Path,
+        server_names: &[String],
+    ) -> Result<bool> {
+        let issuer = self.issuer()?;
+        self.server = issue(
             &issuer,
             "h3s-apiserver",
             None,
             server_names,
             ExtendedKeyUsagePurpose::ServerAuth,
         )?;
-        pki.validate(server_names)?;
-        pki.persist(directory)?;
+        self.validate(server_names)?;
+        self.persist(directory)?;
         Ok(true)
+    }
+
+    /// Replace the administrator client certificate when it expires inside
+    /// [`SERVING_RENEWAL_WINDOW`], keeping the CA and serving certificates untouched.
+    ///
+    /// # Errors
+    /// Returns an error when the bundle is invalid, unreadable, or cannot be persisted.
+    pub fn renew_admin_certificate_if_expiring(directory: &Path) -> Result<bool> {
+        Self::renew_admin_certificate_within(directory, SERVING_RENEWAL_WINDOW)
+    }
+
+    /// Replace the administrator client certificate when it expires within `window`,
+    /// keeping the CA and serving certificates untouched.
+    ///
+    /// # Errors
+    /// Returns an error when the bundle is invalid, unreadable, or cannot be persisted.
+    pub fn renew_admin_certificate_within(directory: &Path, window: Duration) -> Result<bool> {
+        let Some((_lock, mut pki)) = Self::load_for_renewal(directory, None)? else {
+            return Ok(false);
+        };
+        pki.rotate_admin_if_due(directory, window)
+    }
+
+    /// # Errors
+    fn rotate_admin_if_due(&mut self, directory: &Path, window: Duration) -> Result<bool> {
+        if !needs_renewal(&self.admin, window)? {
+            return Ok(false);
+        }
+        self.reissue_and_persist_admin(directory)
+    }
+
+    /// # Errors
+    fn reissue_and_persist_admin(&mut self, directory: &Path) -> Result<bool> {
+        let issuer = self.issuer()?;
+        self.admin = issue(
+            &issuer,
+            "h3s-admin",
+            Some("system:masters"),
+            &[],
+            ExtendedKeyUsagePurpose::ClientAuth,
+        )?;
+        self.verify_and_persist_admin(directory)
+    }
+
+    /// # Errors
+    fn verify_and_persist_admin(&self, directory: &Path) -> Result<bool> {
+        self.validate_ca()?;
+        let roots = Arc::new(self.roots()?);
+        self.validate_admin(&roots)?;
+        self.persist(directory)?;
+        Ok(true)
+    }
+
+    /// # Errors
+    fn load_for_renewal(
+        directory: &Path,
+        server_names: Option<&[String]>,
+    ) -> Result<Option<(fs::File, Self)>> {
+        private_directory(directory)?;
+        let lock = bundle_lock(directory)?;
+        let path = directory.join(BUNDLE);
+        let pki = Self::load_if_exists(&path, server_names)?;
+        Ok(pki.map(|bundle| (lock, bundle)))
+    }
+
+    /// # Errors
+    fn load_if_exists(path: &Path, server_names: Option<&[String]>) -> Result<Option<Self>> {
+        if !path.try_exists()? {
+            return Ok(None);
+        }
+        Self::load_with_optional_names(path, server_names).map(Some)
+    }
+
+    /// # Errors
+    fn load_with_optional_names(path: &Path, server_names: Option<&[String]>) -> Result<Self> {
+        match server_names {
+            Some(names) => Self::load(path, names),
+            None => Self::load_unverified_server(path),
+        }
     }
 
     /// Corrupt, expired, insecure or incompatible existing material fails closed.
@@ -164,55 +285,71 @@ impl ClusterPki {
         let _lock = bundle_lock(directory)?;
         let path = directory.join(BUNDLE);
         if path.try_exists()? {
-            let mut pki = Self::load(&path, server_names)?;
-            if pki.repair_legacy_serving_certificate()? {
-                pki.validate(server_names)?;
-                pki.persist(directory)?;
-            }
-            return Ok(pki);
+            return Self::open_existing(&path, directory, server_names);
         }
-        let pki = Self::generate(server_names)?;
-        let mut tmp = tempfile::NamedTempFile::new_in(directory)?;
-        serde_json::to_writer(tmp.as_file_mut(), &pki)?;
-        tmp.as_file_mut().write_all(b"\n")?;
-        tmp.as_file().sync_all()?;
-        match tmp.persist_noclobber(&path) {
-            Ok(_) => {
-                fs::File::open(directory)?.sync_all()?;
-            }
-            Err(e) if e.error.kind() == std::io::ErrorKind::AlreadyExists => {
-                return Self::load(&path, server_names)
-            }
-            Err(e) => return Err(Error::Io(e.error)),
-        }
+        Self::create_bundle(&path, directory, server_names)
+    }
+
+    /// # Errors
+    fn open_existing(path: &Path, directory: &Path, server_names: &[String]) -> Result<Self> {
+        let mut pki = Self::load(path, server_names)?;
+        pki.apply_legacy_repair(directory, server_names)?;
         Ok(pki)
     }
-    fn load(path: &Path, server_names: &[String]) -> Result<Self> {
-        let mut opts = fs::OpenOptions::new();
-        opts.read(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.custom_flags(libc::O_NOFOLLOW);
+
+    /// # Errors
+    fn apply_legacy_repair(&mut self, directory: &Path, server_names: &[String]) -> Result<()> {
+        if self.repair_legacy_serving_certificate()? {
+            self.validate(server_names)?;
+            self.persist(directory)?;
         }
-        let file = opts.open(path)?;
-        let metadata = file.metadata()?;
-        if !metadata.is_file() || metadata.len() > 1024 * 1024 {
-            return Err(Error::Invalid(
-                "bundle must be a regular file under 1 MiB".into(),
-            ));
+        Ok(())
+    }
+
+    /// # Errors
+    fn write_bundle_temp(directory: &Path, pki: &Self) -> Result<tempfile::NamedTempFile> {
+        let mut tmp = tempfile::NamedTempFile::new_in(directory)?;
+        serde_json::to_writer(tmp.as_file_mut(), pki)?;
+        tmp.as_file_mut().write_all(b"\n")?;
+        tmp.as_file().sync_all()?;
+        Ok(tmp)
+    }
+
+    /// # Errors
+    fn create_bundle(path: &Path, directory: &Path, server_names: &[String]) -> Result<Self> {
+        let pki = Self::generate(server_names)?;
+        let tmp = Self::write_bundle_temp(directory, &pki)?;
+        Self::persist_new_bundle(tmp, path, directory, server_names, pki)
+    }
+
+    /// # Errors
+    fn persist_new_bundle(
+        tmp: tempfile::NamedTempFile,
+        path: &Path,
+        directory: &Path,
+        server_names: &[String],
+        pki: Self,
+    ) -> Result<Self> {
+        match tmp.persist_noclobber(path) {
+            Ok(_) => sync_and_return(directory, pki),
+            Err(e) => handle_bundle_persist_err(e.error, path, server_names),
         }
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            if metadata.permissions().mode() & 0o077 != 0 {
-                return Err(Error::Invalid("bundle requires mode 0600".into()));
-            }
-        }
+    }
+
+    /// # Errors
+    fn load_unverified_server(path: &Path) -> Result<Self> {
+        let file = open_bundle_file(path)?;
+        check_bundle_metadata(&file)?;
         let pki: Self = serde_json::from_reader(file)?;
         if pki.version != 1 {
             return Err(Error::Invalid("unsupported bundle version".into()));
         }
+        Ok(pki)
+    }
+
+    /// # Errors
+    fn load(path: &Path, server_names: &[String]) -> Result<Self> {
+        let pki = Self::load_unverified_server(path)?;
         pki.validate(server_names)?;
         Ok(pki)
     }
@@ -253,54 +390,19 @@ impl ClusterPki {
         Ok(pki)
     }
     fn repair_legacy_serving_certificate(&mut self) -> Result<bool> {
-        use x509_parser::extensions::{GeneralName, ParsedExtension};
         let der = self.server.certificate_der()?;
         let (_, cert) = X509Certificate::from_der(der.as_ref())
             .map_err(|_| Error::Invalid("serving DER".into()))?;
-        if cert.extensions().iter().any(|e| {
-            matches!(
-                e.parsed_extension(),
-                ParsedExtension::AuthorityKeyIdentifier(_)
-            )
-        }) {
+        if has_authority_key_id(&cert) {
             return Ok(false);
         }
-        let names: Vec<_> = cert.subject().iter_common_name().collect();
-        if names.len() != 1
-            || names[0].as_str().ok() != Some("h3s-apiserver")
-            || cert.subject().iter_organization().next().is_some()
-        {
-            return Err(Error::Invalid(
-                "legacy serving subject cannot be repaired automatically".into(),
-            ));
-        }
-        let mut sans = Vec::new();
-        let san = cert
-            .subject_alternative_name()
-            .map_err(|_| Error::Invalid("legacy serving SAN".into()))?
-            .ok_or_else(|| Error::Invalid("legacy serving SAN absent".into()))?;
-        for name in &san.value.general_names {
-            sans.push(match name {
-                GeneralName::DNSName(name) => (*name).to_owned(),
-                GeneralName::IPAddress(bytes) if bytes.len() == 4 => {
-                    std::net::Ipv4Addr::from(<[u8; 4]>::try_from(*bytes).unwrap()).to_string()
-                }
-                GeneralName::IPAddress(bytes) if bytes.len() == 16 => {
-                    std::net::Ipv6Addr::from(<[u8; 16]>::try_from(*bytes).unwrap()).to_string()
-                }
-                _ => {
-                    return Err(Error::Invalid(
-                        "legacy serving SAN cannot be repaired automatically".into(),
-                    ))
-                }
-            });
-        }
-        let mut params = parameters("h3s-apiserver", None, &sans, Duration::days(365))?;
-        params.not_before = cert.validity().not_before.to_datetime();
-        params.not_after = cert.validity().not_after.to_datetime();
-        params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
-        params.use_authority_key_identifier_extension = true;
-        params.serial_number = Some(uuid::Uuid::new_v4().as_bytes().to_vec().into());
+        self.resign_legacy_serving(&cert)
+    }
+
+    /// # Errors
+    fn resign_legacy_serving(&mut self, cert: &X509Certificate<'_>) -> Result<bool> {
+        verify_legacy_subject(cert)?;
+        let params = legacy_serving_params(cert)?;
         let key = KeyPair::from_pem(&self.server.private_key_pem)?;
         self.server.certificate_pem = params.signed_by(&key, &self.issuer()?)?.pem();
         Ok(true)
@@ -323,42 +425,42 @@ impl ClusterPki {
         )?)
     }
     fn validate(&self, server_names: &[String]) -> Result<()> {
-        self.ca.validate_key_pair()?;
         self.server.validate_key_pair()?;
-        self.admin.validate_key_pair()?;
-        let ca_der = self.ca.certificate_der()?;
-        let (_, ca) = X509Certificate::from_der(ca_der.as_ref())
-            .map_err(|_| Error::Invalid("CA DER".into()))?;
-        if !ca.is_ca() || !ca.validity().is_valid() {
-            return Err(Error::Invalid("CA constraint or validity".into()));
-        }
-        ca.verify_signature(None)
-            .map_err(|_| Error::Invalid("CA self-signature".into()))?;
+        self.validate_ca()?;
         let roots = Arc::new(self.roots()?);
-        let verifier = WebPkiClientVerifier::builder_with_provider(roots.clone(), provider())
+        self.validate_admin(&roots)?;
+        self.validate_server_names(&roots, server_names)
+    }
+
+    /// # Errors
+    fn validate_ca(&self) -> Result<()> {
+        self.ca.validate_key_pair()?;
+        let ca_der = self.ca.certificate_der()?;
+        verify_ca_constraints(&ca_der)
+    }
+
+    /// # Errors
+    fn validate_admin(&self, roots: &Arc<RootCertStore>) -> Result<()> {
+        self.admin.validate_key_pair()?;
+        let verifier = WebPkiClientVerifier::builder_with_provider(Arc::clone(roots), provider())
             .build()
             .map_err(|e| Error::Invalid(e.to_string()))?;
         verifier.verify_client_cert(&self.admin.certificate_der()?, &[], UnixTime::now())?;
-        let verifier =
-            rustls::client::WebPkiServerVerifier::builder_with_provider(roots, provider())
-                .build()
-                .map_err(|e| Error::Invalid(e.to_string()))?;
-        use rustls::client::danger::ServerCertVerifier;
+        Ok(())
+    }
+
+    /// # Errors
+    fn validate_server_names(
+        &self,
+        roots: &Arc<RootCertStore>,
+        server_names: &[String],
+    ) -> Result<()> {
         if server_names.is_empty() {
             return Err(Error::Invalid("serving SAN required".into()));
         }
-        for name in server_names {
-            let name = ServerName::try_from(name.as_str())
-                .map_err(|_| Error::Invalid("serving SAN".into()))?;
-            verifier.verify_server_cert(
-                &self.server.certificate_der()?,
-                &[],
-                &name,
-                &[],
-                UnixTime::now(),
-            )?;
-        }
-        Ok(())
+        let verifier = build_server_verifier(roots)?;
+        let der = self.server.certificate_der()?;
+        verify_all_server_names(verifier.as_ref(), &der, server_names)
     }
     pub fn ca_pem(&self) -> &str {
         self.ca.certificate_pem()
@@ -451,23 +553,35 @@ impl ClusterPki {
             ExtendedKeyUsagePurpose::ServerAuth,
         )
     }
+    /// Return the currently loaded serving identity.
+    pub fn server(&self) -> &Identity {
+        &self.server
+    }
     /// Missing certificates are allowed for health/version and bearer auth.
     /// Invalid presented certificates still fail TLS. HTTP must authorize requests.
+    /// # Errors
     pub fn server_config(&self) -> Result<rustls::ServerConfig> {
+        Ok(self.server_config_with_resolver()?.0)
+    }
+    /// Build a server TLS config backed by a live-swappable serving certificate resolver.
+    ///
+    /// # Errors
+    /// Returns an error when client verifier construction or leaf parsing fails.
+    pub fn server_config_with_resolver(
+        &self,
+    ) -> Result<(rustls::ServerConfig, ReloadableServerCert)> {
         let verifier =
             WebPkiClientVerifier::builder_with_provider(Arc::new(self.roots()?), provider())
                 .allow_unauthenticated()
                 .build()
                 .map_err(|e| Error::Invalid(e.to_string()))?;
+        let resolver = ReloadableServerCert::from_identity(&self.server)?;
         let mut config = rustls::ServerConfig::builder_with_provider(provider())
             .with_safe_default_protocol_versions()?
             .with_client_cert_verifier(verifier)
-            .with_single_cert(
-                vec![self.server.certificate_der()?],
-                self.server.private_key_der()?,
-            )?;
+            .with_cert_resolver(Arc::new(resolver.clone()));
         config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
-        Ok(config)
+        Ok((config, resolver))
     }
     pub fn client_config(&self, identity: Option<&Identity>) -> Result<rustls::ClientConfig> {
         let builder = rustls::ClientConfig::builder_with_provider(provider())
@@ -547,6 +661,62 @@ fn issue_with_lifetime(
         private_key_pem: key.serialize_pem(),
     })
 }
+/// # Errors
+fn sync_and_return(directory: &Path, pki: ClusterPki) -> Result<ClusterPki> {
+    fs::File::open(directory)?.sync_all()?;
+    Ok(pki)
+}
+
+/// # Errors
+fn handle_bundle_persist_err(
+    error: std::io::Error,
+    path: &Path,
+    server_names: &[String],
+) -> Result<ClusterPki> {
+    if error.kind() == std::io::ErrorKind::AlreadyExists {
+        return ClusterPki::load(path, server_names);
+    }
+    Err(Error::Io(error))
+}
+
+/// # Errors
+fn build_server_verifier(
+    roots: &Arc<RootCertStore>,
+) -> Result<Arc<rustls::client::WebPkiServerVerifier>> {
+    rustls::client::WebPkiServerVerifier::builder_with_provider(Arc::clone(roots), provider())
+        .build()
+        .map_err(|e| Error::Invalid(e.to_string()))
+}
+
+/// # Errors
+fn verify_all_server_names(
+    verifier: &rustls::client::WebPkiServerVerifier,
+    der: &CertificateDer<'_>,
+    server_names: &[String],
+) -> Result<()> {
+    use rustls::client::danger::ServerCertVerifier;
+    for name in server_names {
+        let name = ServerName::try_from(name.as_str())
+            .map_err(|error| Error::Invalid(format!("serving SAN: {error}")))?;
+        verifier.verify_server_cert(der, &[], &name, &[], UnixTime::now())?;
+    }
+    Ok(())
+}
+
+/// # Errors
+fn check_private_mode(metadata: &fs::Metadata, label: &str) -> Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if metadata.permissions().mode() & 0o077 != 0 {
+            return Err(Error::Invalid(label.to_owned()));
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = (metadata, label);
+    Ok(())
+}
+
 fn private_directory(path: &Path) -> Result<()> {
     let mut builder = fs::DirBuilder::new();
     builder.recursive(true);
@@ -560,17 +730,11 @@ fn private_directory(path: &Path) -> Result<()> {
     if !m.is_dir() || m.file_type().is_symlink() {
         return Err(Error::Invalid("PKI directory must not be a symlink".into()));
     }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        if m.permissions().mode() & 0o077 != 0 {
-            return Err(Error::Invalid("PKI directory requires mode 0700".into()));
-        }
-    }
-    Ok(())
+    check_private_mode(&m, "PKI directory requires mode 0700")
 }
 
-fn bundle_lock(directory: &Path) -> Result<fs::File> {
+/// # Errors
+fn open_lock_file(path: &Path) -> Result<fs::File> {
     let mut options = fs::OpenOptions::new();
     options.read(true).write(true).create(true).truncate(false);
     #[cfg(unix)]
@@ -578,18 +742,17 @@ fn bundle_lock(directory: &Path) -> Result<fs::File> {
         use std::os::unix::fs::OpenOptionsExt;
         options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
     }
-    let file = options.open(directory.join(".pki.lock"))?;
+    Ok(options.open(path)?)
+}
+
+/// # Errors
+fn bundle_lock(directory: &Path) -> Result<fs::File> {
+    let file = open_lock_file(&directory.join(".pki.lock"))?;
     let metadata = file.metadata()?;
     if !metadata.is_file() {
         return Err(Error::Invalid("PKI lock must be a regular file".into()));
     }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        if metadata.permissions().mode() & 0o077 != 0 {
-            return Err(Error::Invalid("PKI lock requires mode 0600".into()));
-        }
-    }
+    check_private_mode(&metadata, "PKI lock requires mode 0600")?;
     fs2::FileExt::lock_exclusive(&file)?;
     Ok(file)
 }
@@ -601,36 +764,196 @@ pub fn node_key_and_csr() -> Result<(String, String)> {
     Ok((key.serialize_pem(), params.serialize_request(&key)?.pem()?))
 }
 
+/// # Errors
+fn needs_renewal(identity: &Identity, window: Duration) -> Result<bool> {
+    Ok(identity.not_after()? <= OffsetDateTime::now_utc() + window)
+}
+
+/// # Errors
+fn open_bundle_file(path: &Path) -> Result<fs::File> {
+    let mut opts = fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW);
+    }
+    Ok(opts.open(path)?)
+}
+
+/// # Errors
+fn check_bundle_metadata(file: &fs::File) -> Result<()> {
+    let metadata = file.metadata()?;
+    if !metadata.is_file() || metadata.len() > 1024 * 1024 {
+        return Err(Error::Invalid(
+            "bundle must be a regular file under 1 MiB".into(),
+        ));
+    }
+    check_private_mode(&metadata, "bundle requires mode 0600")
+}
+
+fn has_authority_key_id(cert: &X509Certificate<'_>) -> bool {
+    use x509_parser::extensions::ParsedExtension;
+    cert.extensions().iter().any(|e| {
+        matches!(
+            e.parsed_extension(),
+            ParsedExtension::AuthorityKeyIdentifier(_)
+        )
+    })
+}
+
+/// # Errors
+fn verify_legacy_subject(cert: &X509Certificate<'_>) -> Result<()> {
+    let names: Vec<_> = cert.subject().iter_common_name().collect();
+    if names.len() != 1
+        || names.first().and_then(|n| n.as_str().ok()) != Some("h3s-apiserver")
+        || cert.subject().iter_organization().next().is_some()
+    {
+        return Err(Error::Invalid(
+            "legacy serving subject cannot be repaired automatically".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// # Errors
+fn san_from_general_name(name: &x509_parser::extensions::GeneralName<'_>) -> Result<String> {
+    use x509_parser::extensions::GeneralName;
+    match name {
+        GeneralName::DNSName(dns) => Ok((*dns).to_owned()),
+        GeneralName::IPAddress(bytes) => ip_from_san_bytes(bytes),
+        _ => Err(Error::Invalid(
+            "legacy serving SAN cannot be repaired automatically".into(),
+        )),
+    }
+}
+
+/// # Errors
+fn ip_from_san_bytes(bytes: &[u8]) -> Result<String> {
+    if let Ok(octets) = <[u8; 4]>::try_from(bytes) {
+        return Ok(std::net::Ipv4Addr::from(octets).to_string());
+    }
+    if let Ok(octets) = <[u8; 16]>::try_from(bytes) {
+        return Ok(std::net::Ipv6Addr::from(octets).to_string());
+    }
+    Err(Error::Invalid(
+        "legacy serving SAN cannot be repaired automatically".into(),
+    ))
+}
+
+/// # Errors
+fn legacy_serving_params(cert: &X509Certificate<'_>) -> Result<CertificateParams> {
+    let sans = extract_legacy_sans(cert)?;
+    let mut params = parameters("h3s-apiserver", None, &sans, Duration::days(365))?;
+    params.not_before = cert.validity().not_before.to_datetime();
+    params.not_after = cert.validity().not_after.to_datetime();
+    params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
+    params.use_authority_key_identifier_extension = true;
+    params.serial_number = Some(uuid::Uuid::new_v4().as_bytes().to_vec().into());
+    Ok(params)
+}
+
+/// # Errors
+fn extract_legacy_sans(cert: &X509Certificate<'_>) -> Result<Vec<String>> {
+    let san = cert
+        .subject_alternative_name()
+        .map_err(|error| Error::Invalid(format!("legacy serving SAN: {error}")))?
+        .ok_or_else(|| Error::Invalid("legacy serving SAN absent".into()))?;
+    san.value
+        .general_names
+        .iter()
+        .map(san_from_general_name)
+        .collect()
+}
+
+/// # Errors
+fn parse_ca_roots(ca_pem: &str, label: &str) -> Result<RootCertStore> {
+    let mut roots = RootCertStore::empty();
+    let ca = CertificateDer::from_pem_slice(ca_pem.as_bytes())
+        .map_err(|error| Error::Invalid(format!("{label}: {error}")))?;
+    roots.add(ca)?;
+    Ok(roots)
+}
+
+/// # Errors
+fn verify_ca_constraints(ca_der: &CertificateDer<'_>) -> Result<()> {
+    let (_, ca) = X509Certificate::from_der(ca_der.as_ref())
+        .map_err(|error| Error::Invalid(format!("CA DER: {error}")))?;
+    if !ca.is_ca() || !ca.validity().is_valid() {
+        return Err(Error::Invalid("CA constraint or validity".into()));
+    }
+    ca.verify_signature(None)
+        .map_err(|error| Error::Invalid(format!("CA self-signature: {error}")))
+}
+
+/// # Errors
+fn verify_node_subject(cert: &X509Certificate<'_>, node: &str) -> Result<()> {
+    let expected = format!("system:node:{node}");
+    let cn: Vec<_> = cert.subject().iter_common_name().collect();
+    let groups: Vec<_> = cert.subject().iter_organization().collect();
+    if cn.len() != 1
+        || cn.first().and_then(|n| n.as_str().ok()) != Some(expected.as_str())
+        || groups.len() != 1
+        || groups.first().and_then(|g| g.as_str().ok()) != Some("system:nodes")
+    {
+        return Err(Error::Invalid("unexpected node certificate subject".into()));
+    }
+    Ok(())
+}
+
+/// # Errors
+fn verify_node_client_chain(roots: &RootCertStore, der: &CertificateDer<'_>) -> Result<()> {
+    let verifier = WebPkiClientVerifier::builder_with_provider(Arc::new(roots.clone()), provider())
+        .build()
+        .map_err(|error| Error::Invalid(format!("node CA: {error}")))?;
+    verifier.verify_client_cert(der, &[], UnixTime::now())?;
+    Ok(())
+}
+
+/// Validate a worker client identity against `ca_pem` and exact `system:node:<node>` subject.
+///
+/// # Errors
+/// Returns an error when the CA, chain, expiry, or node subject is invalid.
+pub fn validate_node_client_identity(
+    ca_pem: &str,
+    identity: &Identity,
+    node: &str,
+) -> Result<RootCertStore> {
+    let roots = parse_ca_roots(ca_pem, "node CA PEM")?;
+    let der = identity.certificate_der()?;
+    verify_node_client_chain(&roots, &der)?;
+    let (_, cert) = X509Certificate::from_der(der.as_ref())
+        .map_err(|error| Error::Invalid(format!("node certificate DER: {error}")))?;
+    verify_node_subject(&cert, node)?;
+    Ok(roots)
+}
+
 /// Validate a worker identity against the configured CA and exact node subject.
+/// # Errors
 pub fn node_client_config(
     ca_pem: &str,
     identity: &Identity,
     node: &str,
 ) -> Result<rustls::ClientConfig> {
-    let mut roots = RootCertStore::empty();
-    let ca = CertificateDer::from_pem_slice(ca_pem.as_bytes())
-        .map_err(|_| Error::Invalid("node CA PEM".into()))?;
-    roots.add(ca)?;
-    let verifier = WebPkiClientVerifier::builder_with_provider(Arc::new(roots.clone()), provider())
-        .build()
-        .map_err(|_| Error::Invalid("node CA".into()))?;
-    let der = identity.certificate_der()?;
-    verifier.verify_client_cert(&der, &[], UnixTime::now())?;
-    let (_, cert) = X509Certificate::from_der(der.as_ref())
-        .map_err(|_| Error::Invalid("node certificate DER".into()))?;
-    let cn: Vec<_> = cert.subject().iter_common_name().collect();
-    let groups: Vec<_> = cert.subject().iter_organization().collect();
-    if cn.len() != 1
-        || cn[0].as_str().ok() != Some(format!("system:node:{node}").as_str())
-        || groups.len() != 1
-        || groups[0].as_str().ok() != Some("system:nodes")
-    {
-        return Err(Error::Invalid("unexpected node certificate subject".into()));
-    }
-    Ok(rustls::ClientConfig::builder_with_provider(provider())
+    Ok(node_client_config_with_resolver(ca_pem, identity, node)?.0)
+}
+
+/// Build a node client TLS config backed by a live-swappable client certificate resolver.
+///
+/// # Errors
+/// Returns an error when the CA, chain, expiry, subject, or key pair is invalid.
+pub fn node_client_config_with_resolver(
+    ca_pem: &str,
+    identity: &Identity,
+    expected_node: &str,
+) -> Result<(rustls::ClientConfig, ReloadableClientCert)> {
+    let roots = validate_node_client_identity(ca_pem, identity, expected_node)?;
+    let resolver = ReloadableClientCert::from_identity(identity)?;
+    let config = rustls::ClientConfig::builder_with_provider(provider())
         .with_safe_default_protocol_versions()?
         .with_root_certificates(roots)
-        .with_client_auth_cert(vec![der], identity.private_key_der()?)?)
+        .with_client_cert_resolver(Arc::new(resolver.clone()));
+    Ok((config, resolver))
 }
 
 /// Stable, non-resolving private TLS name. Hash labels fit DNS limits even for a
@@ -646,19 +969,18 @@ pub fn kubelet_dns_name(node: &str) -> String {
 pub fn kubelet_server_name(node: &str) -> ServerName<'static> {
     ServerName::try_from(kubelet_dns_name(node)).expect("fixed hashed DNS name")
 }
-/// Validate the worker-held serving key/leaf against cluster trust and the
-/// expected node-specific TLS name before starting its localhost listener.
-pub fn kubelet_server_config(
+
+/// Validate a worker serving identity against `ca_pem` and the hashed node TLS name.
+///
+/// # Errors
+/// Returns an error when the CA, chain, expiry, or expected node DNS SAN is invalid.
+pub fn validate_kubelet_server_identity(
     ca_pem: &str,
     identity: &Identity,
     node: &str,
-) -> Result<rustls::ServerConfig> {
+) -> Result<RootCertStore> {
     use rustls::client::danger::ServerCertVerifier;
-    let mut roots = RootCertStore::empty();
-    roots.add(
-        CertificateDer::from_pem_slice(ca_pem.as_bytes())
-            .map_err(|_| Error::Invalid("kubelet CA PEM".into()))?,
-    )?;
+    let roots = parse_ca_roots(ca_pem, "kubelet CA PEM")?;
     let verifier = rustls::client::WebPkiServerVerifier::builder_with_provider(
         Arc::new(roots.clone()),
         provider(),
@@ -667,19 +989,309 @@ pub fn kubelet_server_config(
     .map_err(|_| Error::Invalid("kubelet CA".into()))?;
     let der = identity.certificate_der()?;
     verifier.verify_server_cert(&der, &[], &kubelet_server_name(node), &[], UnixTime::now())?;
+    Ok(roots)
+}
+
+/// Validate the worker-held serving key/leaf against cluster trust and the
+/// expected node-specific TLS name before starting its localhost listener.
+/// # Errors
+pub fn kubelet_server_config(
+    ca_pem: &str,
+    identity: &Identity,
+    node: &str,
+) -> Result<rustls::ServerConfig> {
+    Ok(kubelet_server_config_with_resolver(ca_pem, identity, node)?.0)
+}
+
+/// Build a kubelet server TLS config backed by a live-swappable serving certificate resolver.
+///
+/// # Errors
+/// Returns an error when the CA, chain, expiry, expected node SAN, or key pair is invalid.
+pub fn kubelet_server_config_with_resolver(
+    ca_pem: &str,
+    identity: &Identity,
+    node: &str,
+) -> Result<(rustls::ServerConfig, ReloadableServerCert)> {
+    let roots = validate_kubelet_server_identity(ca_pem, identity, node)?;
     let client_verifier = WebPkiClientVerifier::builder_with_provider(Arc::new(roots), provider())
         .build()
         .map_err(|_| Error::Invalid("kubelet client trust".into()))?;
-    Ok(rustls::ServerConfig::builder_with_provider(provider())
+    let resolver = ReloadableServerCert::from_identity(identity)?;
+    let config = rustls::ServerConfig::builder_with_provider(provider())
         .with_safe_default_protocol_versions()?
         .with_client_cert_verifier(client_verifier)
-        .with_single_cert(vec![der], identity.private_key_der()?)?)
+        .with_cert_resolver(Arc::new(resolver.clone()));
+    Ok((config, resolver))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use sha2::{Digest, Sha256};
+
+    /// # Panics
+    /// Panics when admin renewal or serial inspection fails.
+    #[test]
+    fn admin_renewal_rotates_only_admin_leaf() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).expect("chmod");
+        }
+        let sans = vec!["localhost".to_owned()];
+        assert!(
+            !ClusterPki::renew_admin_certificate_if_expiring(dir.path()).expect("absent admin"),
+            "missing bundle is a no-op"
+        );
+        let original = ClusterPki::open_or_create(dir.path(), &sans).expect("create");
+        let ca_before = fingerprint(&original);
+        let admin_serial = original.admin().serial_number().expect("admin serial");
+        let server_serial = original.server().serial_number().expect("server serial");
+        assert!(
+            !ClusterPki::renew_admin_certificate_if_expiring(dir.path()).expect("fresh admin"),
+            "fresh admin not rotated"
+        );
+        assert!(
+            ClusterPki::renew_admin_certificate_within(dir.path(), Duration::days(400))
+                .expect("rotate admin"),
+            "admin rotated inside wide window"
+        );
+        let after = ClusterPki::open_or_create(dir.path(), &sans).expect("reload");
+        assert_eq!(fingerprint(&after), ca_before, "CA preserved");
+        assert_ne!(
+            after.admin().serial_number().expect("new admin serial"),
+            admin_serial,
+            "admin serial changed"
+        );
+        assert_eq!(
+            after.server().serial_number().expect("server serial"),
+            server_serial,
+            "server serial preserved"
+        );
+    }
+
+    /// # Panics
+    /// Panics when serving renewal inside window fails to rotate the serving leaf.
+    #[test]
+    fn serving_renewal_within_window_rotates_server_leaf() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).expect("chmod");
+        }
+        let sans = vec!["localhost".to_owned()];
+        let original = ClusterPki::open_or_create(dir.path(), &sans).expect("create");
+        let server_serial = original.server().serial_number().expect("server serial");
+        assert!(
+            ClusterPki::renew_serving_certificate_within(dir.path(), &sans, Duration::days(400))
+                .expect("rotate server"),
+            "server rotated inside wide window"
+        );
+        let after = ClusterPki::open_or_create(dir.path(), &sans).expect("reload");
+        assert_ne!(
+            after.server().serial_number().expect("new server serial"),
+            server_serial,
+            "server serial changed"
+        );
+    }
+
+    /// # Panics
+    /// Panics when legacy SAN IP parsing accepts malformed byte lengths.
+    #[test]
+    fn san_ip_bytes_handle_v4_v6_and_reject_invalid_length() {
+        assert_eq!(
+            ip_from_san_bytes(&[127, 0, 0, 1]).expect("ipv4"),
+            "127.0.0.1"
+        );
+        assert_eq!(
+            ip_from_san_bytes(&[0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]).expect("ipv6"),
+            "::1"
+        );
+        assert!(
+            ip_from_san_bytes(&[1, 2, 3]).is_err(),
+            "bad IP length rejected"
+        );
+        assert!(
+            san_from_general_name(&x509_parser::extensions::GeneralName::URI("https://x")).is_err(),
+            "URI SAN rejected"
+        );
+    }
+
+    /// # Panics
+    /// Panics when node/kubelet CSR signing or resolver config helpers fail.
+    #[test]
+    fn csr_signing_and_resolver_configs_validate_subjects() {
+        let sans = vec!["localhost".to_owned()];
+        let pki = ClusterPki::generate(&sans).expect("pki");
+        let (node_key, node_csr) = node_key_and_csr().expect("node csr");
+        let node_cert = pki.sign_node_csr("w1", &node_csr).expect("sign node");
+        let node_id = Identity::from_pem(node_cert, node_key).expect("node id");
+        assert!(
+            node_client_config_with_resolver(pki.ca_pem(), &node_id, "w1").is_ok(),
+            "node ok"
+        );
+        assert!(
+            node_client_config_with_resolver(pki.ca_pem(), &node_id, "w2").is_err(),
+            "mismatch"
+        );
+        let (kub_key, kub_csr) = node_key_and_csr().expect("kubelet csr");
+        let kub_cert = pki.sign_kubelet_csr("w1", &kub_csr).expect("sign kubelet");
+        let kub_id = Identity::from_pem(kub_cert, kub_key).expect("kub id");
+        assert!(
+            kubelet_server_config_with_resolver(pki.ca_pem(), &kub_id, "w1").is_ok(),
+            "kubelet server ok"
+        );
+        assert!(
+            kubelet_server_config(pki.ca_pem(), &kub_id, "w1").is_ok(),
+            "kubelet server delegate ok"
+        );
+        assert!(
+            pki.sign_node_csr("BAD", &node_csr).is_err(),
+            "bad node name"
+        );
+        assert!(
+            pki.sign_kubelet_csr("BAD", &kub_csr).is_err(),
+            "bad kubelet name"
+        );
+    }
+
+    /// # Panics
+    /// Panics when bundle persist error handling ignores non-AlreadyExists errors.
+    #[test]
+    fn handle_bundle_persist_err_reloads_on_race_and_propagates_other() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let pki_dir = dir.path().join("pki");
+        let sans = vec!["localhost".to_owned()];
+        let _ = ClusterPki::open_or_create(&pki_dir, &sans).expect("create");
+        let path = pki_dir.join(BUNDLE);
+        let race = std::io::Error::new(std::io::ErrorKind::AlreadyExists, "exists");
+        assert!(
+            handle_bundle_persist_err(race, &path, &sans).is_ok(),
+            "AlreadyExists reloads existing bundle"
+        );
+        let other = std::io::Error::new(std::io::ErrorKind::PermissionDenied, "denied");
+        assert!(
+            handle_bundle_persist_err(other, &path, &sans).is_err(),
+            "other errors propagate"
+        );
+    }
+
+    /// # Panics
+    /// Panics when admin renewal ignores a corrupt bundle.
+    #[test]
+    fn renew_admin_if_expiring_fails_on_corrupt_bundle() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let pki_dir = dir.path().join("pki");
+        private_directory(&pki_dir).expect("dir");
+        let bundle = pki_dir.join(BUNDLE);
+        private::write(&bundle, b"not-json", false).expect("write corrupt");
+        assert!(
+            ClusterPki::renew_admin_certificate_if_expiring(&pki_dir).is_err(),
+            "corrupt bundle fails renewal"
+        );
+    }
+
+    /// # Panics
+    /// Panics when CA, legacy subject, node subject, or client chain checks pass invalid certs.
+    #[test]
+    fn certificate_validators_reject_invalid_ca_subjects_and_chains() {
+        let sans = vec!["localhost".to_owned()];
+        let pki = ClusterPki::generate(&sans).expect("pki");
+        let other = ClusterPki::generate(&sans).expect("other pki");
+        let bad_ca = ClusterPki {
+            version: 1,
+            ca: Identity {
+                certificate_pem: pki.server.certificate_pem.clone(),
+                private_key_pem: pki.server.private_key_pem.clone(),
+            },
+            server: Identity {
+                certificate_pem: pki.server.certificate_pem.clone(),
+                private_key_pem: pki.server.private_key_pem.clone(),
+            },
+            admin: Identity {
+                certificate_pem: pki.admin.certificate_pem.clone(),
+                private_key_pem: pki.admin.private_key_pem.clone(),
+            },
+        };
+        assert!(bad_ca.validate_ca().is_err(), "non-CA leaf rejected");
+        let mut exp_params = CertificateParams::new(vec![]).expect("exp params");
+        exp_params.is_ca = IsCa::Ca(BasicConstraints::Constrained(0));
+        exp_params.not_before = OffsetDateTime::now_utc() - Duration::days(10);
+        exp_params.not_after = OffsetDateTime::now_utc() - Duration::days(1);
+        let exp_key = KeyPair::generate().expect("exp key");
+        let exp_pem = exp_params.self_signed(&exp_key).expect("exp ca").pem();
+        let exp_der = CertificateDer::from_pem_slice(exp_pem.as_bytes()).expect("exp der");
+        assert!(
+            verify_ca_constraints(&exp_der).is_err(),
+            "expired CA rejected"
+        );
+        let admin_der = pki.admin.certificate_der().expect("admin der");
+        let (_, admin_cert) = X509Certificate::from_der(admin_der.as_ref()).expect("parse");
+        assert!(
+            verify_legacy_subject(&admin_cert).is_err(),
+            "wrong CN rejected"
+        );
+        let org_leaf = pki
+            .issue_client("h3s-apiserver", Some("system:masters"))
+            .expect("org leaf");
+        let org_der = org_leaf.certificate_der().expect("org der");
+        let (_, org_cert) = X509Certificate::from_der(org_der.as_ref()).expect("parse");
+        assert!(verify_legacy_subject(&org_cert).is_err(), "org rejected");
+        let mut two_cn = CertificateParams::new(vec!["localhost".to_owned()]).expect("params");
+        two_cn.distinguished_name = rcgen::DistinguishedName::new();
+        two_cn
+            .distinguished_name
+            .push(DnType::CommonName, "h3s-apiserver");
+        two_cn.distinguished_name.push(DnType::CommonName, "extra");
+        let two_key = KeyPair::generate().expect("two key");
+        let two_pem = two_cn.self_signed(&two_key).expect("two cert").pem();
+        let two_der = CertificateDer::from_pem_slice(two_pem.as_bytes()).expect("two der");
+        let (_, two_cert) = X509Certificate::from_der(two_der.as_ref()).expect("parse two");
+        assert!(
+            verify_legacy_subject(&two_cert).is_err(),
+            "two CNs rejected"
+        );
+        let bad_node = pki
+            .issue_client("system:node:w1", Some("system:masters"))
+            .expect("bad node");
+        let bn_der = bad_node.certificate_der().expect("bn der");
+        let (_, bn_cert) = X509Certificate::from_der(bn_der.as_ref()).expect("parse");
+        assert!(
+            verify_node_subject(&bn_cert, "w1").is_err(),
+            "wrong org rejected"
+        );
+        let foreign_node = other
+            .issue_client("system:node:w1", Some("system:nodes"))
+            .expect("foreign node");
+        assert!(
+            validate_node_client_identity(pki.ca_pem(), &foreign_node, "w1").is_err(),
+            "foreign CA chain rejected"
+        );
+    }
+
+    /// # Panics
+    /// Panics when bundle metadata rejects exact 1 MiB or accepts oversized/directory inputs.
+    #[test]
+    fn check_bundle_metadata_enforces_regular_file_and_1mib_limit() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let pki_dir = dir.path().join("pki");
+        private_directory(&pki_dir).expect("dir");
+        let dir_file = fs::File::open(&pki_dir).expect("open dir");
+        assert!(check_bundle_metadata(&dir_file).is_err(), "dir rejected");
+        let exact_path = pki_dir.join("exact.json");
+        private::write(&exact_path, &vec![b'a'; 1024 * 1024], false).expect("exact");
+        let exact_file = fs::File::open(&exact_path).expect("open exact");
+        assert!(check_bundle_metadata(&exact_file).is_ok(), "exact 1 MiB ok");
+        let over_path = pki_dir.join("over.json");
+        private::write(&over_path, &vec![b'a'; 1024 * 1024 + 1], false).expect("over");
+        let over_file = fs::File::open(&over_path).expect("open over");
+        assert!(
+            check_bundle_metadata(&over_file).is_err(),
+            "1 MiB + 1 rejected"
+        );
+    }
 
     fn fingerprint(pki: &ClusterPki) -> String {
         format!("{:x}", Sha256::digest(pki.ca.certificate_pem.as_bytes()))

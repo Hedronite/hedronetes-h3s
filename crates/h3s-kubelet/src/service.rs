@@ -38,18 +38,83 @@ async fn fetch_serving(agent: &Agent, csr_pem: &str) -> Result<h3s_api::ServingR
         .map_err(|error| Error::Io(std::io::Error::new(std::io::ErrorKind::InvalidData, error)))
 }
 
-/// Caller holds the agent directory's lifetime process lock.
-pub async fn configuration(agent: &Agent) -> Result<rustls::ServerConfig> {
+/// Build the kubelet server TLS config with a live-swappable serving cert resolver.
+///
+/// # Errors
+/// Returns serving identity I/O, issuance, validation, or TLS configuration failures.
+/// # Errors
+async fn load_serving_identity(agent: &Agent) -> Result<Identity> {
     let path = agent.agent_dir.join("serving.json");
     let mut state = load_or_create_serving(agent, &path)?;
     validate_serving(agent, &state)?;
-    let cert_pem = ensure_serving_cert(agent, &path, &mut state).await?;
-    let identity = Identity::from_pem(cert_pem, state.private_key_pem)?;
-    Ok(h3s_certs::kubelet_server_config(
+    let cert_pem =
+        ensure_serving_cert(agent, &path, &mut state, h3s_certs::SERVING_RENEWAL_WINDOW).await?;
+    Ok(Identity::from_pem(cert_pem, state.private_key_pem)?)
+}
+
+/// # Errors
+pub(crate) async fn configuration_with_resolver(
+    agent: &Agent,
+) -> Result<(rustls::ServerConfig, h3s_certs::ReloadableServerCert)> {
+    let identity = load_serving_identity(agent).await?;
+    Ok(h3s_certs::kubelet_server_config_with_resolver(
         &agent.ca_pem,
         &identity,
         &agent.name,
     )?)
+}
+
+/// # Errors
+fn serving_needs_renewal(state: &Serving, window: time::Duration) -> Result<bool> {
+    match state.certificate_pem.as_deref() {
+        Some(cert) => serving_cert_expiring(cert, &state.private_key_pem, window),
+        None => Ok(true),
+    }
+}
+
+/// # Errors
+async fn fetch_and_swap_serving(
+    agent: &Agent,
+    path: &std::path::Path,
+    state: &mut Serving,
+    resolver: &h3s_certs::ReloadableServerCert,
+) -> Result<bool> {
+    let cert_pem = fetch_and_store_serving(agent, path, state).await?;
+    let identity = Identity::from_pem(cert_pem, state.private_key_pem.clone())?;
+    resolver.update(&identity)?;
+    Ok(true)
+}
+
+/// # Errors
+async fn rotate_serving_state(
+    agent: &Agent,
+    resolver: &h3s_certs::ReloadableServerCert,
+    window: time::Duration,
+) -> Result<bool> {
+    let path = agent.agent_dir.join("serving.json");
+    let mut state = read_serving(&path)?;
+    validate_serving(agent, &state)?;
+    if !serving_needs_renewal(&state, window)? {
+        return Ok(false);
+    }
+    fetch_and_swap_serving(agent, &path, &mut state, resolver).await
+}
+
+/// Renew the kubelet serving certificate when expiring within `window` and swap it live.
+///
+/// Always returns `Ok(false)` in `JoinMode::Kubeconfig`.
+///
+/// # Errors
+/// Returns serving identity I/O, issuance, validation, or resolver update failures.
+pub(crate) async fn renew_serving_cert_if_expiring(
+    agent: &Agent,
+    resolver: &h3s_certs::ReloadableServerCert,
+    window: time::Duration,
+) -> Result<bool> {
+    if agent.join_mode != crate::JoinMode::H3s {
+        return Ok(false);
+    }
+    rotate_serving_state(agent, resolver, window).await
 }
 /// # Errors
 fn load_or_create_serving(agent: &Agent, path: &std::path::Path) -> Result<Serving> {
@@ -89,13 +154,21 @@ fn validate_serving(agent: &Agent, state: &Serving) -> Result<()> {
     Ok(())
 }
 /// # Errors
+fn serving_cert_expiring(cert_pem: &str, key_pem: &str, window: time::Duration) -> Result<bool> {
+    let identity = Identity::from_pem(cert_pem.to_owned(), key_pem.to_owned())?;
+    Ok(identity.not_after()? <= time::OffsetDateTime::now_utc() + window)
+}
+/// # Errors
 async fn ensure_serving_cert(
     agent: &Agent,
     path: &std::path::Path,
     state: &mut Serving,
+    window: time::Duration,
 ) -> Result<String> {
-    if let Some(cert) = &state.certificate_pem {
-        return Ok(cert.clone());
+    if let Some(cert) = state.certificate_pem.as_deref() {
+        if !serving_cert_expiring(cert, &state.private_key_pem, window)? {
+            return Ok(cert.to_owned());
+        }
     }
     fetch_and_store_serving(agent, path, state).await
 }
@@ -664,7 +737,7 @@ mod tests {
         let wrong = serde_json::json!({"version":1,"node":"other","ca_pem":"","private_key_pem":"","csr_pem":"","certificate_pem":null});
         let write = std::fs::write(dir.path().join("serving.json"), wrong.to_string());
         assert!(write.is_ok(), "write serving fixture: {write:?}");
-        let result = configuration(&agent).await;
+        let result = configuration_with_resolver(&agent).await.map(|(t, _)| t);
         assert!(result.is_err(), "wrong serving node rejected");
         let fresh = tempfile::tempdir();
         assert!(fresh.is_ok(), "fresh tempdir: {:?}", fresh.as_ref().err());
@@ -674,7 +747,9 @@ mod tests {
         let Some(fresh_agent) = crate::test_agent(fresh.path(), None, client) else {
             return;
         };
-        let result = configuration(&fresh_agent).await;
+        let result = configuration_with_resolver(&fresh_agent)
+            .await
+            .map(|(t, _)| t);
         assert!(result.is_err(), "unavailable serving API rejected");
         let direct = fetch_serving(&fresh_agent, "csr").await;
         assert!(direct.is_err(), "fetch_serving fails without endpoints");
@@ -940,8 +1015,20 @@ mod tests {
             certificate_pem: None,
         };
         assert!(write_serving(&path, &s, false).is_ok(), "write serving");
-        assert!(configuration(&agent).await.is_ok(), "fetch and save cert");
-        assert!(configuration(&agent).await.is_ok(), "reload cached cert");
+        assert!(
+            configuration_with_resolver(&agent)
+                .await
+                .map(|(t, _)| t)
+                .is_ok(),
+            "fetch and save cert"
+        );
+        assert!(
+            configuration_with_resolver(&agent)
+                .await
+                .map(|(t, _)| t)
+                .is_ok(),
+            "reload cached cert"
+        );
     }
 
     /// # Panics
@@ -989,5 +1076,99 @@ mod tests {
             .as_u16();
         task.abort();
         assert_eq!((ok, nf), (200, 404));
+    }
+    /// # Panics
+    async fn serving_renew_fixture(
+        dir: &std::path::Path,
+    ) -> (
+        Agent,
+        h3s_certs::ReloadableServerCert,
+        Identity,
+        tokio::task::JoinHandle<()>,
+    ) {
+        let pki =
+            h3s_certs::ClusterPki::open_or_create(&dir.join("pki"), &["localhost".to_owned()])
+                .expect("pki");
+        let agent_dir = dir.join("agent");
+        private::directory(&agent_dir).expect("agent dir");
+        let (key, csr) = h3s_certs::node_key_and_csr().expect("csr");
+        let first_cert = pki.sign_kubelet_csr("worker", &csr).expect("serving 1");
+        let second_cert = pki.sign_kubelet_csr("worker", &csr).expect("serving 2");
+        let first_id = Identity::from_pem(first_cert.clone(), key.clone()).expect("id 1");
+        let second_id = Identity::from_pem(second_cert.clone(), key.clone()).expect("id 2");
+        let state = Serving {
+            version: 1,
+            node: "worker".to_owned(),
+            ca_pem: pki.ca_pem().to_owned(),
+            private_key_pem: key,
+            csr_pem: csr,
+            certificate_pem: Some(first_cert),
+        };
+        write_serving(&agent_dir.join("serving.json"), &state, false).expect("write serving");
+        let (endpoint, task) = spawn_serving_reply(second_cert).await;
+        let client = reqwest::Client::new();
+        let mut agent = crate::test_agent(&agent_dir, Some(&endpoint), client).expect("agent");
+        agent.ca_pem = pki.ca_pem().to_owned();
+        let resolver = h3s_certs::ReloadableServerCert::from_identity(&first_id).expect("resolver");
+        (agent, resolver, second_id, task)
+    }
+
+    /// # Panics
+    /// Panics when serving renewal skips an expiring certificate or touches kubeconfig mode.
+    #[tokio::test]
+    async fn serving_renewal_swaps_live_resolver_and_skips_kubeconfig() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (mut agent, resolver, second_id, task) = serving_renew_fixture(dir.path()).await;
+        agent.join_mode = crate::JoinMode::Kubeconfig;
+        assert!(
+            !agent
+                .renew_serving_cert_if_expiring(&resolver, time::Duration::days(400))
+                .await
+                .expect("kubeconfig noop"),
+            "kubeconfig mode never calls /v1-h3s/serving"
+        );
+        agent.join_mode = crate::JoinMode::H3s;
+        assert!(
+            !agent
+                .renew_serving_cert_if_expiring(&resolver, time::Duration::days(1))
+                .await
+                .expect("fresh serving"),
+            "fresh serving cert is skipped"
+        );
+        assert!(
+            agent
+                .renew_serving_cert_if_expiring(&resolver, time::Duration::days(400))
+                .await
+                .expect("rotate serving"),
+            "expiring serving cert rotates"
+        );
+        assert_eq!(
+            resolver.current().cert.first().expect("leaf").as_ref(),
+            second_id.certificate_der().expect("der").as_ref(),
+            "serving resolver updated"
+        );
+        task.abort();
+    }
+
+    /// # Panics
+    async fn spawn_serving_reply(cert_pem: String) -> (String, tokio::task::JoinHandle<()>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let body = serde_json::json!({"certificate_pem": cert_pem}).to_string();
+        let task = tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            if let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = [0u8; 2048];
+                drop(sock.read(&mut buf).await);
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                drop(sock.write_all(resp.as_bytes()).await);
+            }
+        });
+        (format!("http://{addr}"), task)
     }
 }

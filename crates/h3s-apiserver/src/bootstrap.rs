@@ -451,6 +451,176 @@ pub async fn serving(api: &Api, user: &h3s_auth::User, request: Request<Body>) -
         .into_response())
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RenewRequest {
+    csr_pem: String,
+    #[serde(default)]
+    node_name: Option<String>,
+}
+
+/// # Errors
+fn require_node_caller<'a>(user: &'a h3s_auth::User, label: &str) -> Result<&'a str> {
+    user.node_name()
+        .filter(|n| h3s_api::valid_node_name(n))
+        .ok_or_else(|| {
+            Failure::new(
+                403,
+                "Forbidden",
+                format!("{label} requires a native node identity"),
+            )
+        })
+}
+
+/// # Errors
+fn require_json_post(request: &Request<Body>, label: &str) -> Result<()> {
+    if request.method() != "POST" || request.uri().query().is_some() {
+        return Err(Failure::new(
+            400,
+            "BadRequest",
+            format!("{label} requires POST without query"),
+        ));
+    }
+    let content_type = request
+        .headers()
+        .get("content-type")
+        .and_then(|v| v.to_str().ok());
+    if content_type != Some("application/json") {
+        return Err(Failure::new(415, "UnsupportedMediaType", "JSON required"));
+    }
+    Ok(())
+}
+
+/// # Errors
+async fn read_json_body(request: Request<Body>) -> Result<axum::body::Bytes> {
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        to_bytes(request.into_body(), 16 * 1024),
+    )
+    .await
+    .map_err(|error| {
+        Failure::new(
+            408,
+            "Timeout",
+            format!("certificate body timed out: {error}"),
+        )
+    })?
+    .map_err(|error| {
+        Failure::new(
+            413,
+            "RequestEntityTooLarge",
+            format!("certificate body exceeds limit: {error}"),
+        )
+    })
+}
+
+/// # Errors
+async fn require_registered_node(api: &Api, node: &str) -> Result<()> {
+    let _guard = api.admission_writes.lock().await;
+    for path in [
+        format!("/registry/nodes/{node}"),
+        format!("/registry/h3s-node-identities/{node}"),
+    ] {
+        if api.store.get(&key(path)?).await?.is_none() {
+            return Err(Failure::new(
+                403,
+                "Forbidden",
+                "registered native node required",
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// # Errors
+fn acquire_signer_slot(state: &Bootstrap) -> Result<tokio::sync::SemaphorePermit<'_>> {
+    state.slots.try_acquire().map_err(|error| {
+        Failure::new(
+            429,
+            "TooManyRequests",
+            format!("certificate signer capacity reached: {error}"),
+        )
+    })
+}
+
+/// # Errors
+async fn parse_renew_request(node: &str, request: Request<Body>) -> Result<RenewRequest> {
+    require_json_post(&request, "node renewal")?;
+    let bytes = read_json_body(request).await?;
+    let req: RenewRequest = serde_json::from_slice(&bytes).map_err(|error| {
+        Failure::new(
+            400,
+            "BadRequest",
+            format!("invalid renewal certificate request: {error}"),
+        )
+    })?;
+    check_renew_request(node, &req)?;
+    Ok(req)
+}
+
+/// # Errors
+async fn sign_renewed_node_cert(
+    pki: Arc<h3s_certs::ClusterPki>,
+    node: String,
+    csr_pem: String,
+) -> Result<Response> {
+    let certificate_pem = tokio::task::spawn_blocking(move || pki.sign_node_csr(&node, &csr_pem))
+        .await
+        .map_err(|error| {
+            Failure::new(500, "InternalError", format!("signer unavailable: {error}"))
+        })?
+        .map_err(|error| Failure::new(400, "BadRequest", format!("invalid node CSR: {error}")))?;
+    Ok((
+        [("cache-control", "no-store")],
+        Json(h3s_api::ServingResponse { certificate_pem }),
+    )
+        .into_response())
+}
+
+/// # Errors
+fn require_bootstrap(api: &Api) -> Result<&Bootstrap> {
+    api.bootstrap
+        .as_deref()
+        .ok_or_else(|| Failure::new(404, "NotFound", "native bootstrap is not configured"))
+}
+
+/// Renew an authenticated, enrolled native node's client certificate without a join token.
+///
+/// # Errors
+/// Returns `403` for non-node, cross-node, or unregistered callers and `400`/`415`/`429`
+/// for malformed, oversized, non-JSON, or capacity-limited requests.
+pub(crate) async fn renew(
+    api: &Api,
+    user: &h3s_auth::User,
+    request: Request<Body>,
+) -> Result<Response> {
+    let node = require_node_caller(user, "node renewal")?;
+    let state = require_bootstrap(api)?;
+    let _slot = acquire_signer_slot(state)?;
+    let req = parse_renew_request(node, request).await?;
+    require_registered_node(api, node).await?;
+    sign_renewed_node_cert(Arc::clone(&state.pki), node.to_owned(), req.csr_pem).await
+}
+
+/// # Errors
+fn check_renew_request(auth_node: &str, req: &RenewRequest) -> Result<()> {
+    if req
+        .node_name
+        .as_deref()
+        .is_some_and(|target| target != auth_node)
+    {
+        return Err(Failure::new(
+            403,
+            "Forbidden",
+            "node identity may only renew itself",
+        ));
+    }
+    if req.csr_pem.len() > 8192 {
+        return Err(Failure::new(400, "BadRequest", "CSR exceeds limit"));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -673,5 +843,59 @@ mod tests {
             .body(Body::from("not-json"))
             .unwrap();
         assert_eq!(read_join(request).await.err().unwrap().code, 400);
+    }
+    /// # Panics
+    /// Panics when renewal request validation misses method, query, size, or CSR bounds.
+    #[tokio::test]
+    async fn renew_validators_enforce_method_query_and_body_bounds() {
+        let get_req = Request::builder()
+            .method("GET")
+            .uri("/v1-h3s/renew")
+            .header("content-type", "application/json")
+            .body(Body::empty())
+            .expect("get req");
+        assert!(
+            require_json_post(&get_req, "renew").is_err(),
+            "GET rejected"
+        );
+        let query_req = Request::builder()
+            .method("POST")
+            .uri("/v1-h3s/renew?x=1")
+            .header("content-type", "application/json")
+            .body(Body::empty())
+            .expect("query req");
+        assert!(
+            require_json_post(&query_req, "renew").is_err(),
+            "query rejected"
+        );
+        let body_req = Request::builder()
+            .method("POST")
+            .uri("/v1-h3s/renew")
+            .header("content-type", "application/json")
+            .body(Body::from(vec![b'x'; 2048]))
+            .expect("body req");
+        assert_eq!(
+            read_json_body(body_req).await.expect("2 KiB fits").len(),
+            2048,
+            "2 KiB fits 16 KiB limit"
+        );
+    }
+    /// # Panics
+    /// Panics when renewal CSR size limits accept oversized input or reject the boundary.
+    #[test]
+    fn renew_request_checks_exact_csr_limit() {
+        let at_limit = RenewRequest {
+            csr_pem: "a".repeat(8192),
+            node_name: None,
+        };
+        assert!(check_renew_request("w1", &at_limit).is_ok(), "8192 CSR ok");
+        let over_limit = RenewRequest {
+            csr_pem: "a".repeat(8193),
+            node_name: None,
+        };
+        assert!(
+            check_renew_request("w1", &over_limit).is_err(),
+            "8193 CSR rejected"
+        );
     }
 }
