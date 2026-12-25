@@ -3315,7 +3315,21 @@ mod tests {
             .is_err());
         f.runtime.record_seen("u-rc", &run_s);
         assert!(f.runtime.seen.lock().expect("seen").contains("c-rc"));
-        let err_out = publish_sync_err(&f.agent, &p, "u-rc", &invalid("boom")).await;
-        assert!(err_out.is_err() || err_out.ok().is_some_and(|s| s.is_empty()));
+        let no_api = fake_agent_no_api();
+        assert!(publish_sync_err(&no_api, &p, "u-rc", &invalid("boom"))
+            .await
+            .is_err());
+        let st = json!({"containerStatuses": [{"containerID": "containerd://c-ok"}]});
+        let mut same_p = p.clone();
+        if let Some(m) = same_p.as_object_mut() {
+            m.insert("status".into(), st.clone());
+        }
+        let ok_ids = publish_sync_ok(&no_api, &same_p, st).await.expect("ok");
+        assert_eq!(ok_ids, HashSet::from(["c-ok".to_owned()]));
+        let missing = ContainerStatus {
+            id: "missing-stop".into(),
+            ..Default::default()
+        };
+        assert!(stop_previous(&cri, Some(&missing), &p).await.is_err());
     }
 }

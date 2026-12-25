@@ -866,6 +866,10 @@ mod tests {
         assert!(validate_serving(&agent, &s).is_ok(), "matching serving");
         s.version = 2;
         assert!(validate_serving(&agent, &s).is_err(), "wrong version");
+        assert!(
+            verify_serving_cert(&agent, "bad", "bad").is_err(),
+            "bad cert"
+        );
         let path = agent.agent_dir.join("serving.json");
         use std::os::unix::fs::PermissionsExt;
         assert!(
