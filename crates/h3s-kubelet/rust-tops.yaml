@@ -13,7 +13,9 @@ agent:
 crate:
   class: "library-util"
   edition: "2021"
-  hot_paths: []
+  hot_paths:
+    - "fsm::transition"
+    - "runtime::Runtime::reconcile_pod_once"
   msrv: "1.88"
   name: "h3s-kubelet"
   unsafe_policy: "allow-documented"

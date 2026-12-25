@@ -24,18 +24,23 @@ pub struct ClusterDns {
     server: Ipv4Addr,
     domain: String,
 }
+fn is_special_ipv4(server: Ipv4Addr) -> bool {
+    server.is_unspecified()
+        || server.is_loopback()
+        || server.is_multicast()
+        || server.is_link_local()
+}
+fn is_unicast_dns_ipv4(server: Ipv4Addr) -> bool {
+    let [first, ..] = server.octets();
+    !is_special_ipv4(server) && !server.is_broadcast() && first != 0 && first < 240
+}
+fn is_canonical_domain(domain: &str) -> bool {
+    domain_name(domain) && !domain.ends_with('.')
+}
 impl ClusterDns {
+    /// # Errors
     pub fn new(server: Ipv4Addr, domain: String) -> Result<Self> {
-        if server.is_unspecified()
-            || server.is_loopback()
-            || server.is_multicast()
-            || server.is_link_local()
-            || server.is_broadcast()
-            || server.octets()[0] >= 240
-            || server.octets()[0] == 0
-            || !domain_name(&domain)
-            || domain.ends_with('.')
-        {
+        if !is_unicast_dns_ipv4(server) || !is_canonical_domain(&domain) {
             return Err(invalid(
                 "cluster DNS requires a unicast IPv4 address and canonical DNS domain",
             ));
