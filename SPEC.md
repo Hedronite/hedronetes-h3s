@@ -921,6 +921,7 @@ second versioning axis.
 | **v0.12.0** (shipped, tag) | GC maintenance + Rust-TOPS 0.7.0 + `RuntimeClass` + Cloud Hypervisor microVMs | the microVM and runtime-handler slice before the HA/conformance milestone |
 | **v0.13.0** (shipped, tag) | **`KP-38` Multi-Server HA + `NodeRestriction` hardening** — Postgres CAS/PKI/read-replica refusal, Lease leader election, multi-endpoint agent failover + WSS tunnel fanout, live 3-server proof | the HA control-plane slice before `v1.0.0` release automation, conformance and soak |
 | **v0.14.0** (shipped, tag) | **`KP-39` static `musl` attested releases + `KP-42` soak slice + GKE join** — external lazy runtime installer, native Postgres `rustls` TLS (`--datastore-ca-file`, `sslmode`), `h3s agent --kubeconfig` for stock Kubernetes/GKE Standard `v1.34`, `--max-nodes` (`1..=192`), live GKE Standard `v1.34` join and GCE 3-server HA/TLS soak proofs (2 agents + 3 servers) | the release-artifact, TLS and soak slice before `v1.0.0` conformance |
+| **v0.15.0** (shipped, tag) | **Event-driven POIRE performance & typed kubelet FSM (`#42`, `#46`)** — `WatchHub`, SQLite WAL reader pool, Postgres pool + `LISTEN/NOTIFY` with reconnect resync, RBAC/SA/Node-ref caches, watch-driven scheduler/controllers/proxy/kubelet, `spawn_blocking` volume prep, pure typed Pod/Container FSM, CRAP/coverage ratchets across all 6 hot crates, stripped static `musl` binaries (`26.82` / `21.59 MiB`), loopback & live GCE 3-server HA/TLS soak re-proof (2 agents + 3 servers: `29.5 MiB` idle, `994/994` ops, `0` errors, Pod Ready `p50 988 ms`) | the performance, watch, and decomposition slice before `v1.0.0` conformance |
 | **v1.0.0** (reserved) | **M2** — conformance/50-node soak milestone: official Kubernetes conformance (`KP-41` Sonobuoy `v1.34`), 50-node soak, remaining security baseline (no Raft or read-replica auto-promotion; etcd/MySQL/Xline not implemented) | the rest of “v0.3 — HA and hardening” merged with the old “v1.0” conformance list |
 
 ### v0.9.0 — M1 subset (shipped)
@@ -1115,6 +1116,57 @@ Shipped on `e64c14c4fa9b00035a6f65fcf2ef974ed354464c`, merged in PR #71 on
 - **Not in this release:** Firecracker, `libkrun`, macOS `h3s agent`, official
   Kubernetes conformance (`KP-41` Sonobuoy), 50-node soak, and `v1.0.0`.
 
+### v0.15.0 — event-driven POIRE performance & typed kubelet FSM (shipped)
+
+- **Event-driven storage & watches (`#42`):** `WatchHub` broadcast replaces
+  50 ms MVCC watch polling on SQLite (with a WAL reader pool) and Postgres
+  (with a connection pool and `LISTEN h3s_registry` / `NOTIFY` wakeup plus
+  reconnect resync).
+- **Control-plane caches & watch-driven loops:** RBAC, ServiceAccount, and
+  Node-ref caches remove repeated hot-path scans; scheduler, controllers,
+  kube-proxy, and kubelet reconcile from watch events; `volumes::prepare`
+  offloads blocking filesystem I/O to `tokio::task::spawn_blocking`.
+- **Typed kubelet FSM (`#46`):** pure `#[non_exhaustive]` `PodRuntimeState`,
+  `ContainerState`, `PodEvent`, and `PodEffect` transitions wired into
+  `Runtime::sync` and kubelet service handlers.
+- **CRAP & coverage ratchets (`fad090b8` → `0b700632`):**
+  - `h3s-storage`: `20 -> 3` fns (`>9`: `19 -> 3` untouched `geode.rs` only;
+    `postgres.rs`/`sqlite.rs` max `6.0`, down from `342.0`).
+  - `h3s-apiserver`: `83 -> 53` fns (`>9`: `65 -> 30` non-hot tail only; hot
+    paths `<= 6.0`; crate coverage `96.0%` line / `95.0%` region).
+  - `h3s-scheduler`: `8 -> 0` fns (`0` above CRAP `6.0`; `cov_debt 1 -> 0`).
+  - `h3s-controllers`: `29 -> 11` fns (`>9`: `20 -> 0`; max `123.2 -> 8.6`;
+    `cov_debt 3 -> 0`).
+  - `h3s-proxy`: `14 -> 7` fns (`>9`: `11 -> 0`; max `380.0 -> 9.0`;
+    `cov_debt 3 -> 0`; `21 -> 0` `plan.rs` `unwrap()`s).
+  - `h3s-kubelet`: `55 -> 23` fns (`>9`: `42 -> 0`; max `2,652.0 -> 9.0`;
+    `cov_debt 3 -> 0`, `probe.rs` `9.8% -> >= 90%`).
+  - `hot_paths` populated across all five hot crates (`h3s-storage`,
+    `h3s-apiserver`, `h3s-scheduler`, `h3s-kubelet`, `h3s-proxy`).
+- **Measured binaries, loopback, and live GCE soak (2 agents + 3 HA servers):**
+  - Stripped static `musl` binaries: `linux-amd64` **26.82 MiB**
+    (`28,118,640` B), `linux-arm64` **21.59 MiB** (`22,642,224` B).
+  - Loopback release benchmarks: SQLite 10 idle watchers **`0.000` CPU s** over
+    3 s (`changes()` rate `187.0/s -> 0.00/s`); SQLite `PUT -> watch`
+    **`p50 1.523 ms`** (`min 1.150`, `p95 3.196`, `max 4.749 ms`, vs `v0.14.0`
+    `53.1 ms`); Postgres `18.6` `TLSv1.3` `LISTEN/NOTIFY` **`p50 1.708 ms`**
+    (`p95/max 2.886 ms`); scheduler Pod create→bind **`p50 2.279 ms`**
+    (`min 1.721`, `p95 3.918`, `max 4.320 ms`, vs `v0.14.0` `2,035.3 ms`).
+  - GCE 3-server HA + Postgres `18.7` TLS `verify-full` (**15** pooled
+    `pg_stat_ssl` rows, 5/server, `ssl=t`, `TLSv1.3`): idle server+agent
+    median RSS **29.5 MiB** (`30,220` KiB, vs `v0.14.0` `35.6 MiB`); three
+    `kill -9` leader failovers in **10,503**, **15,039**, and **12,074 ms**
+    (`leaseTransitions` `1 -> 4`); 660 s churn + 120 s quiet settle **994/994
+    operations, 0 errors** (Pod Ready **`p50 988 ms`**, `p95 1,247 ms`,
+    `max 2,610 ms`, vs `v0.14.0` `p50 4,454 ms` / `299` ops); worst soak
+    server+agent peak RSS sum **65.7 MiB** (`67,232` KiB).
+  - **Honest RSS slope note:** under 3.32× higher churn, slopes were
+    `1,135–1,825 KiB/min` (servers) and `297–313 KiB/min` (agents); leader
+    `s2` peaked at `50,264` KiB and settled to median `45,888` KiB.
+- **Not in this release:** 50-node soak, official Kubernetes conformance
+  (`KP-41` Sonobuoy), cert hot-reload (`#40`), Firecracker, `libkrun`, macOS
+  `h3s agent`, and `v1.0.0`.
+
 ### v1.0.0 — M2 (reserved; contains the old “v0.3” and “v1.0” scopes)
 
 Not shipped. Nothing below is present tense.
@@ -1130,13 +1182,16 @@ Not shipped. Nothing below is present tense.
 - musl static release binaries, `amd64` + `arm64`, and the external lazy
   runtime installer shipped in v0.14.0 (`KP-39`). Offline `h3s backup`,
   `h3s restore`, and the written upgrade sentence shipped in v0.11.1.
-- Soak: 50 nodes, not 5,000. The v0.14.0 `KP-42` slice proves 2 agents + 3 HA
-  servers with 11-minute churn and 2-minute settle; it is not a 50-node run.
+- Soak: 50 nodes, not 5,000. The v0.14.0 and v0.15.0 `KP-42` slices prove 2
+  agents + 3 HA servers with 11-minute churn and 2-minute settle; they are not
+  a 50-node run.
 - Security baseline in §15 complete.
 - Idle single-node server+agent target: **≤ 250 MB RSS** excluding
   containerd and workloads (aspirational vs k3s ~300–500 MB after GOGC
   games). Publish the measured number; do not invent it. Measured on GCE in
   v0.14.0: server+agent median **35.6 MiB** idle; churn peak sum **41.8 MiB**.
+  Measured on GCE in v0.15.0: server+agent median **29.5 MiB** idle; churn peak
+  sum **65.7 MiB** (at 3.32× higher churn: 994 vs 299 ops).
 
 **DoD:** kill one server, `kubectl` still works, agents stay Ready.
 

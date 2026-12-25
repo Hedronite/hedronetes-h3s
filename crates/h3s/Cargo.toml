@@ -19,22 +19,22 @@ tokio.workspace = true
 tokio-util = { version = "0.7", features = ["rt"] }
 uuid = { version = "1", features = ["v4"] }
 k8s-openapi.workspace = true
-h3s-apiserver = { path = "../h3s-apiserver", version = "0.14.0" }
-h3s-certs = { path = "../h3s-certs", version = "0.14.0" }
-h3s-storage = { path = "../h3s-storage", version = "0.14.0" }
+h3s-apiserver = { path = "../h3s-apiserver", version = "0.15.0" }
+h3s-certs = { path = "../h3s-certs", version = "0.15.0" }
+h3s-storage = { path = "../h3s-storage", version = "0.15.0" }
 tempfile = "3"
-h3s-controllers = { path = "../h3s-controllers", version = "0.14.0" }
+h3s-controllers = { path = "../h3s-controllers", version = "0.15.0" }
 
-h3s-auth = { path = "../h3s-auth", version = "0.14.0" }
-h3s-kubelet = { path = "../h3s-kubelet", version = "0.14.0" }
-h3s-proxy = { path = "../h3s-proxy", version = "0.14.0" }
-h3s-cri = { path = "../h3s-cri", version = "0.14.0" }
+h3s-auth = { path = "../h3s-auth", version = "0.15.0" }
+h3s-kubelet = { path = "../h3s-kubelet", version = "0.15.0" }
+h3s-proxy = { path = "../h3s-proxy", version = "0.15.0" }
+h3s-cri = { path = "../h3s-cri", version = "0.15.0" }
 serde_json = "1"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
-h3s-scheduler = { path = "../h3s-scheduler", version = "0.14.0" }
+h3s-scheduler = { path = "../h3s-scheduler", version = "0.15.0" }
 hostname = "0.4"
-h3s-api = { path = "../h3s-api", version = "0.14.0" }
+h3s-api = { path = "../h3s-api", version = "0.15.0" }
 kube.workspace = true
 
 [dev-dependencies]

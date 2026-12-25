@@ -1,6 +1,6 @@
 # Hedronetes (h3s)
 
-> **Status:** In production use as daily-driver / dogfood agentic node beside K8s/k3s (v0.14.0). Static `musl` attested releases with an external lazy runtime installer (`KP-39`), native Postgres TLS, stock-Kubernetes/GKE Standard `v1.34` `h3s agent --kubeconfig` join, and a live GCE 3-server HA/TLS soak proof (2 agents + 3 HA servers) ship in 0.14.0. Further stress testing is needed before broad production recommend; 50-node soak, official conformance (`KP-41` Sonobuoy) and `v1.0.0` remain reserved. Not a toy reference.
+> **Status:** In production use as daily-driver / dogfood agentic node beside K8s/k3s (v0.15.0). Event-driven `WatchHub` and Postgres `LISTEN/NOTIFY` watches, watch-driven scheduler/controllers/proxy/kubelet, a pure typed Pod/Container FSM (`#46`), stripped static `musl` attested releases (`26.82 MiB` amd64 / `21.59 MiB` arm64, `KP-39`), native Postgres TLS, stock-Kubernetes/GKE Standard `v1.34` `h3s agent --kubeconfig` join, and a live GCE 3-server HA/TLS soak proof (2 agents + 3 HA servers: 29.5 MiB idle RSS, 994/994 ops, 0 errors, Pod Ready p50 988 ms) ship in 0.15.0. Further stress testing is needed before broad production recommend; 50-node soak, official conformance (`KP-41` Sonobuoy) and `v1.0.0` remain reserved. Not a toy reference.
 
 
 <p align="center">
@@ -9,7 +9,7 @@
 
 <p align="center">
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-Apache--2.0-C9A227?style=flat&colorA=111111" alt="Apache-2.0" /></a>
-  <a href="https://github.com/Hedronite/hedronetes-h3s/releases/tag/v0.14.0"><img src="https://img.shields.io/badge/Release-v0.14.0-C9A227?style=flat&colorA=111111" alt="Release v0.14.0" /></a>
+  <a href="https://github.com/Hedronite/hedronetes-h3s/releases/tag/v0.15.0"><img src="https://img.shields.io/badge/Release-v0.15.0-C9A227?style=flat&colorA=111111" alt="Release v0.15.0" /></a>
   <a href="https://github.com/VirtualMachinist/hedronetes-h3s/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/VirtualMachinist/hedronetes-h3s/ci.yml?style=flat&label=CI&colorA=111111&color=C9A227" alt="CI" /></a>
   <a href="https://www.rust-lang.org"><img src="https://img.shields.io/badge/Rust-0042DB?style=flat&colorA=111111&logo=rust&logoColor=C9A227" alt="Rust" /></a>
 </p>
@@ -24,7 +24,7 @@ Teams on EKS, GKE, AKS, or any stock kube API keep their control plane. They joi
 
 > Kubernetes-compatible. Rust-native. Built to sit **beside** your existing control plane — including k3s — not to replace it.
 
-Status: **0.14.0** · Apache-2.0 · API target Kubernetes **v1.34** · Linux amd64 / arm64
+Status: **0.15.0** · Apache-2.0 · API target Kubernetes **v1.34** · Linux amd64 / arm64
 
 ## What this is
 
@@ -151,8 +151,9 @@ through Kata Containers `4.4.0` `runtime-rs` (`kata-clh`) and `virtiofsd`.
   multi-server writes consistent. Native Postgres TLS (`--datastore-ca-file`,
   `sslmode=disable|require|verify-ca|verify-full`) shipped in 0.14.0; `sslmode=disable`
   stays plaintext for trusted private networks. There is no read-replica
-  auto-promotion, no Postgres `LISTEN/NOTIFY` watch cache, and no
-  `certificates.k8s.io/v1` CSR API.
+  auto-promotion and no `certificates.k8s.io/v1` CSR API. (Event-driven
+  `WatchHub` and Postgres `LISTEN/NOTIFY` watch wakeup shipped in 0.15.0 — see
+  below.)
 - **Leader election:** `kube-system/h3s-controller-leader` Lease with the seeded
   `system:h3s:leader-elector` Role/RoleBinding gates controllers, scheduler,
   Traefik gateway listener and periodic maintenance. API serving, `/metrics` and
@@ -248,6 +249,46 @@ through Kata Containers `4.4.0` `runtime-rs` (`kata-clh`) and `virtiofsd`.
 - **Not shipped:** Firecracker, `libkrun`, macOS `h3s agent`, official
   Kubernetes conformance (`KP-41` Sonobuoy), 50-node soak, and `v1.0.0`.
 
+## Event-driven performance and typed kubelet FSM (0.15.0)
+
+- **Event-driven control plane and data plane:** `WatchHub` broadcast replaces
+  50 ms MVCC polling loops on SQLite (with a WAL reader pool) and Postgres (with
+  a connection pool and `LISTEN h3s_registry` / `NOTIFY` wakeup plus reconnect
+  resync). RBAC, ServiceAccount, and Node-ref caches eliminate repeated per-call
+  scans. Scheduler, controllers, kube-proxy, and kubelet run watch-driven
+  reconciliation with zero idle polling wait, and `volumes::prepare` offloads
+  blocking filesystem I/O via `tokio::task::spawn_blocking`.
+- **Typed Pod/Container FSM (`#46`):** `h3s-kubelet::fsm` introduces pure,
+  `#[non_exhaustive]` `PodRuntimeState`, `ContainerState`, `PodEvent`, and
+  `PodEffect` transitions wired into `Runtime::sync` and service handlers.
+- **Measured `v0.14.0` → `v0.15.0` results** (static `musl` stripped binaries,
+  loopback SQLite/Postgres release benchmarks, and live GCE 3-server HA +
+  Postgres `18.7` TLS `verify-full` soak with **2 agents + 3 HA servers**):
+
+| Metric | `v0.14.0` | `v0.15.0` |
+| --- | :---: | :---: |
+| Static `musl` `linux-amd64` | ~40 MiB (unstripped) | **26.82 MiB** (`28,118,640` B, stripped) |
+| Static `musl` `linux-arm64` | — | **21.59 MiB** (`22,642,224` B, stripped) |
+| SQLite 10 idle watchers (`changes()` QPS) | `187.0/s` | **`0.00/s`** (`0.000` CPU s over 3 s) |
+| SQLite `PUT -> watch` (50 sequential) | `p50 53.1 ms` | **`p50 1.523 ms`** (`min 1.150`, `p95 3.196`, `max 4.749 ms`) |
+| Postgres `18.6` `TLSv1.3` `LISTEN/NOTIFY` | 50 ms poll | **`p50 1.708 ms`** (`p95/max 2.886 ms`) |
+| Scheduler Pod create→bind (20 sequential) | `p50 2,035.3 ms` | **`p50 2.279 ms`** (`min 1.721`, `p95 3.918`, `max 4.320 ms`) |
+| GCE Postgres `18.7` `pg_stat_ssl` | 3 rows `TLSv1.3` | **15 rows** (pooled, 5/server) `ssl=t, TLSv1.3` |
+| GCE idle server+agent median RSS sum | `35.6 MiB` | **`29.5 MiB`** (`30,220` KiB; target `<= 250 MiB`) |
+| GCE `3× kill -9` leader takeovers | `11,443` / `11,703` / `10,811` ms | `10,503` / `15,039` / `12,074` ms (`leaseTransitions 1 -> 4`) |
+| GCE 660 s churn + 120 s settle | `299` ops, `0` errors | **`994` ops, `994` successes, `0` errors** |
+| GCE Pod Ready latency | `p50 4,454` / `p95 5,123` / `max 6,124` ms | **`p50 988` / `p95 1,247` / `max 2,610` ms** |
+| GCE worst soak server+agent peak RSS sum | `41.8 MiB` | **`65.7 MiB`** (`67,232` KiB; target `<= 250 MiB`) |
+
+- **Honest RSS slope note:** Under 3.32× higher churn (`994` vs `299` ops in
+  660 s), observed soak RSS slopes were `1,135–1,825 KiB/min` on servers and
+  `297–313 KiB/min` on agents; leader `s2` peaked at `50,264` KiB and settled
+  to median `45,888` KiB during the 120 s quiet window. Monitor in any future
+  multi-hour or 50-node soak.
+- **Not in this release:** 50-node soak (tested topology is **2 agents + 3 HA
+  servers**), official Kubernetes conformance (`KP-41` Sonobuoy), cert
+  hot-reload (`#40`), Firecracker, `libkrun`, macOS `h3s agent`, and `v1.0.0`.
+
 ## Add-ons
 
 - Flavor follows k3s: optional cluster add-ons manifest-managed by the server, each skippable with `--disable=`.
@@ -305,19 +346,19 @@ Shipped on `e64c14c4fa9b00035a6f65fcf2ef974ed354464c` (graded `e64c14c`, merged 
 - **Startup compact.** After the store opens and before `Api::new`, `h3s server` awaits `store.maintain(1024)`. `maintain` reads the head. When `current - 1024` is above the compacted floor, it calls the existing `compact` with that revision; otherwise the floor stays. It never compacts to the head. A store error from this call fails server start. A throwaway SQLite server seeded to a head of at least 1026 answers `/readyz` with `ok` and returns HTTP 410 for `resourceVersion=1`.
 - **60 second task.** After that call, a spawned task calls `maintain(1024)` every 60 seconds. An error there is logged and does not stop the API.
 - **Lease-row GC.** `maintain` deletes `registry_leases` rows whose `expires_ms` is at or before now, on SQLite and on Postgres, and returns the count. It does not delete registry objects. Leases stay unattached to keys.
-- **Watch stays a 50ms poll.** SQLite and Postgres watches read the MVCC log and sleep 50ms when a page is short. At `e64c14c`, `crates/h3s-storage/src/sqlite.rs` line 448 is `if !full { tokio::time::sleep(Duration::from_millis(50)).await; }` and `crates/h3s-storage/src/postgres.rs` line 324 is `tokio::time::sleep(Duration::from_millis(50)).await;`. Those two call sites are why there is no watch cache. None ships.
+- **Watch (historical at `e64c14c`; replaced in `0.15.0`).** At `e64c14c`, SQLite and Postgres watches slept 50 ms on a short MVCC page. `0.15.0` replaces both polling loops with `WatchHub` broadcast and Postgres `LISTEN h3s_registry` / `NOTIFY` wakeup with reconnect resync.
 
 ## In Development
 
 - Full Kubernetes conformance (`KP-41` Sonobuoy), 50-node soak, and release
-  backlog beyond the shipped 0.14.0 GKE/GCE proofs (see [Status](#status)).
+  backlog beyond the shipped 0.14.0/0.15.0 GKE/GCE proofs (see [Status](#status)).
 - StatefulSet, Job, DaemonSet, and NetworkPolicy in core binary.
 - Ingress via Traefik shipped (see [Shipped](#shipped)); mesh and GitOps in development.
 - Seamless Kubernetes integration.
 
 ## Status
 
-**v0.9.0** is the first release that actually runs a cluster. **v0.9.1** is the structure substrate (split API dispatch, one PodRuntimeProfile, restarting supervisor). **v0.10.0** is the k3s-shaped single-server release: default Pods, bound ServiceAccount tokens, ClusterIP and NodePort, local-path PVC, and an API that survives controller death. One SQLite server. Not HA. **v0.11.0** adds Server-Side Apply, opt-in Geode secrets encryption, and default-on Traefik and ServiceLB. Store posture: one `h3s server` uses SQLite (shipped default); more than one `h3s server` shares one Postgres primary with `--store=postgres` plus `--datastore-endpoint` (shipped on `512f220de42ed989f937ad7625a7de732247797b`; `PostgresStore` on `tokio-postgres` shipped on `174367d34e643b78a3e5a654b02e460de5ada3bf`; two servers, no HA — no leader election, no automatic failover, no read replica); `--secrets-encryption` on that store seals Secret payloads with Geode; etcd, MySQL, and Xline stay not implemented; `h3s agent` has no datastore. Jev, HedronDB, and pgvector are companion products, not h3s store features. **v0.11.1** is the tag for that Postgres store and for `h3s token rotate`, `h3s backup`, and `h3s restore`. **v0.12.0** adds SQLite/Postgres GC maintenance, Rust-TOPS 0.7.0 adoption, the `node.k8s.io/v1` `RuntimeClass` API with admission, NodeAuthorizer read-only access and scheduler placement, dynamic kubelet CRI runtime handlers (`--default-runtime-handler`, `h3s runtime-info`), and Cloud Hypervisor microVM Pod packaging proven live on a nested-KVM `arm64` guest. **v0.13.0** adds three-server Postgres HA with shared PKI/token, CAS serialization and read-only replica refusal, `kube-system/h3s-controller-leader` Lease election and single-active gating, multi-endpoint agent failover with per-server WSS tunnel fanout, and default-deny `NodeRestriction` hardening, proven live on a zero-VM loopback 3-server Postgres 18 failover run. **v0.14.0** adds static `musl` `amd64`/`arm64` attested GitHub Release binaries (`KP-39`) with the opt-in external lazy runtime installer, native `rustls` Postgres TLS (`--datastore-ca-file`, `sslmode=disable|require|verify-ca|verify-full`), stock-Kubernetes/GKE Standard `v1.34` `h3s agent --kubeconfig` join mode with `status.nodeInfo`, `--node-labels` and default-omitted `TokenRequest` audience, `--max-nodes` (`1..=192`, default `64`), and live GKE Standard `v1.34` join plus GCE 3-server Postgres 18 TLS/soak proofs (3 servers + 2 agents; idle server+agent median 35.6 MiB, 3 `kill -9` failovers in 10.8–11.7 s, 299/299 churn operations over 11 minutes + 2 minute settle). Firecracker, `libkrun`, and macOS `h3s agent` are not shipped. Further stress testing is still needed before recommending it for production despite internal use. **Official Kubernetes conformance (`KP-41` Sonobuoy), 50-node soak, and `v1.0.0` remain reserved.**
+**v0.9.0** is the first release that actually runs a cluster. **v0.9.1** is the structure substrate (split API dispatch, one PodRuntimeProfile, restarting supervisor). **v0.10.0** is the k3s-shaped single-server release: default Pods, bound ServiceAccount tokens, ClusterIP and NodePort, local-path PVC, and an API that survives controller death. One SQLite server. Not HA. **v0.11.0** adds Server-Side Apply, opt-in Geode secrets encryption, and default-on Traefik and ServiceLB. Store posture: one `h3s server` uses SQLite (shipped default); more than one `h3s server` shares one Postgres primary with `--store=postgres` plus `--datastore-endpoint` (shipped on `512f220de42ed989f937ad7625a7de732247797b`; `PostgresStore` on `tokio-postgres` shipped on `174367d34e643b78a3e5a654b02e460de5ada3bf`; two servers, no HA — no leader election, no automatic failover, no read replica); `--secrets-encryption` on that store seals Secret payloads with Geode; etcd, MySQL, and Xline stay not implemented; `h3s agent` has no datastore. Jev, HedronDB, and pgvector are companion products, not h3s store features. **v0.11.1** is the tag for that Postgres store and for `h3s token rotate`, `h3s backup`, and `h3s restore`. **v0.12.0** adds SQLite/Postgres GC maintenance, Rust-TOPS 0.7.0 adoption, the `node.k8s.io/v1` `RuntimeClass` API with admission, NodeAuthorizer read-only access and scheduler placement, dynamic kubelet CRI runtime handlers (`--default-runtime-handler`, `h3s runtime-info`), and Cloud Hypervisor microVM Pod packaging proven live on a nested-KVM `arm64` guest. **v0.13.0** adds three-server Postgres HA with shared PKI/token, CAS serialization and read-only replica refusal, `kube-system/h3s-controller-leader` Lease election and single-active gating, multi-endpoint agent failover with per-server WSS tunnel fanout, and default-deny `NodeRestriction` hardening, proven live on a zero-VM loopback 3-server Postgres 18 failover run. **v0.14.0** adds static `musl` `amd64`/`arm64` attested GitHub Release binaries (`KP-39`) with the opt-in external lazy runtime installer, native `rustls` Postgres TLS (`--datastore-ca-file`, `sslmode=disable|require|verify-ca|verify-full`), stock-Kubernetes/GKE Standard `v1.34` `h3s agent --kubeconfig` join mode with `status.nodeInfo`, `--node-labels` and default-omitted `TokenRequest` audience, `--max-nodes` (`1..=192`, default `64`), and live GKE Standard `v1.34` join plus GCE 3-server Postgres 18 TLS/soak proofs (3 servers + 2 agents; idle server+agent median 35.6 MiB, 3 `kill -9` failovers in 10.8–11.7 s, 299/299 churn operations over 11 minutes + 2 minute settle). Firecracker, `libkrun`, and macOS `h3s agent` are not shipped. Further stress testing is still needed before recommending it for production despite internal use. **v0.15.0** replaces 50 ms MVCC polling loops with event-driven `WatchHub`, SQLite WAL reader pool, Postgres connection pool + `LISTEN/NOTIFY` wakeup with reconnect resync, RBAC/ServiceAccount/Node-ref caches, watch-driven scheduler/controllers/proxy/kubelet, `spawn_blocking` volume prep, and the `#46` typed Pod/Container FSM. Stripped static `musl` binaries measure **26.82 MiB** (`linux-amd64`) and **21.59 MiB** (`linux-arm64`). Loopback release benchmarks measure SQLite `PUT -> watch` `p50 1.523 ms` (`0.000` idle CPU s across 10 watchers; `187.0/s -> 0.00/s` DB `changes()` QPS), Postgres `18.6` `TLSv1.3` `LISTEN/NOTIFY` `p50 1.708 ms`, and scheduler Pod create→bind `p50 2.279 ms` (down from `2,035.3 ms`). Live GCE 3-server HA + Postgres `18.7` TLS `verify-full` soak (2 agents + 3 HA servers) measured **15** pooled `TLSv1.3` connections, **29.5 MiB** idle server+agent median RSS, 3 `kill -9` failovers in `10.5–15.0 s`, and **994/994** churn operations with **0** errors (Pod Ready `p50 988 ms`, `p95 1,247 ms`, `max 2,610 ms`; worst soak peak RSS sum **65.7 MiB**; observed churn RSS slopes `1,135–1,825 KiB/min` servers / `297–313 KiB/min` agents). **Official Kubernetes conformance (`KP-41` Sonobuoy), 50-node soak, cert hot-reload (`#40`), and `v1.0.0` remain reserved.**
 
 A multi-node h3s cluster — native `server` + separate `agent` — runs workloads with stock `kubectl` and Helm. Proven on Colima VMs running NixOS, Debian, and Fedora.
 

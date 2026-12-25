@@ -3,6 +3,90 @@
 All notable changes to h3s are recorded here. The version is the git tag,
 the Cargo workspace version, and `h3s --version`.
 
+## 0.15.0 — 2026-12-25
+
+Event-driven performance, structural decomposition, and typed kubelet FSM on 0.x.
+Not Kubernetes conformance. Not `v1.0.0`.
+
+### Added
+
+- **Event-driven watch and storage pools (`#42`):** `WatchHub` broadcast
+  eliminates 50 ms MVCC watch polling on SQLite (with a WAL reader pool) and
+  Postgres (with a connection pool and `LISTEN h3s_registry` / `NOTIFY` wakeup
+  plus reconnect resync).
+- **Control-plane caches and watch-driven loops:** RBAC, ServiceAccount, and
+  Node-ref caches remove repeated hot-path scans. Scheduler, controllers,
+  kube-proxy, and kubelet reconcile from watch events without idle polling
+  waits. `volumes::prepare` offloads blocking filesystem I/O onto
+  `tokio::task::spawn_blocking`.
+- **Typed kubelet Pod/Container FSM (`#46`):** pure `#[non_exhaustive]`
+  `PodRuntimeState`, `ContainerState`, `PodEvent`, and `PodEffect` state
+  machine wired into `Runtime::sync` and kubelet service handlers.
+- **`hot_paths` declared across all five hot crates:** `h3s-storage`,
+  `h3s-apiserver`, `h3s-scheduler`, `h3s-kubelet`, and `h3s-proxy`.
+
+### Changed
+
+- Workspace and internal `h3s-*` Cargo pins bumped from `0.14.0` to `0.15.0`
+  (external dependencies `tokio-postgres-rustls` and `yamux` remain pinned at
+  `0.14.0`); `h3s --version` reports `h3s 0.15.0`.
+- CRAP and coverage ratchets across all six hot crates (`fad090b8` →
+  `0b700632`):
+  - `h3s-storage`: `20 -> 3` baselined functions (`>9`: `19 -> 3` untouched
+    `geode.rs` only; `postgres.rs`/`sqlite.rs` max `6.0`, down from `342.0`).
+  - `h3s-apiserver`: `83 -> 53` (`>9`: `65 -> 30` non-hot tail only; hot paths
+    `<= 6.0`; crate coverage `96.0%` line / `95.0%` region).
+  - `h3s-scheduler`: `8 -> 0` (`0` functions above CRAP `6.0`; `cov_debt 1 -> 0`).
+  - `h3s-controllers`: `29 -> 11` (`>9`: `20 -> 0`; max `123.2 -> 8.6`;
+    `cov_debt 3 -> 0`).
+  - `h3s-proxy`: `14 -> 7` (`>9`: `11 -> 0`; max `380.0 -> 9.0`;
+    `cov_debt 3 -> 0`; `21 -> 0` `plan.rs` `unwrap()`s).
+  - `h3s-kubelet`: `55 -> 23` (`>9`: `42 -> 0`; max `2,652.0 -> 9.0`;
+    `cov_debt 3 -> 0`, `probe.rs` `9.8% -> >= 90%`).
+- Updated `README.md`, `SPEC.md` §16, and `docs/ha-control-plane.md` with
+  measured `0.15.0` numbers and honest boundaries.
+
+### Measured
+
+- **Stripped static `musl` binaries:** `linux-amd64` **`28,118,640` B
+  (`26.82 MiB`)**, `linux-arm64` **`22,642,224` B (`21.59 MiB`)** (both
+  `< 40 MiB`).
+- **Loopback release benchmarks (`0b700632`):**
+  - SQLite 10 idle watchers: **`0.000` CPU s** over 3 s (`changes()` tx rate
+    `187.0/s -> 0.00/s`).
+  - SQLite `PUT -> watch` (50 sequential): **`p50 1.523 ms`** (`min 1.150`,
+    `p95 3.196`, `max 4.749 ms`, vs `v0.14.0` `53.1 ms`).
+  - Postgres `18.6` `TLSv1.3` `verify-full` cross-client `LISTEN/NOTIFY`:
+    **`p50 1.708 ms`**, `p95/max 2.886 ms`.
+  - Scheduler Pod create→bind (20 sequential): **`p50 2.279 ms`** (`min 1.721`,
+    `p95 3.918`, `max 4.320 ms`, vs `v0.14.0` `2,035.3 ms`).
+- **Live GCE 3-server HA + Postgres `18.7` TLS `verify-full` soak
+  (2 agents + 3 HA servers):**
+  - `pg_stat_ssl`: **15 rows** (pooled, 5/server), all `ssl=t`, `TLSv1.3`.
+  - Idle RSS (60 s): server medians `23,842` / `16,928` / `16,932` KiB; agent
+    medians `13,108` / `13,468` KiB; single-node server+agent median sum
+    **`29.5 MiB`** (`30,220` KiB, vs `v0.14.0` `35.6 MiB`).
+  - Leader failover (`3× kill -9`): **`10,503`**, **`15,039`**, and
+    **`12,074` ms** (`leaseTransitions` `1 -> 4`); surviving `/readyz` and
+    node `proxy/healthz` stayed `ok`.
+  - Churn soak (660 s churn + 120 s quiet settle): **`994` ops, `994`
+    successes, `0` errors** (vs `v0.14.0` `299` ops); Pod Ready latency
+    **`p50 988 ms`**, `p95 1,247 ms`, `max 2,610 ms` (vs `v0.14.0`
+    `p50 4,454 ms`); worst soak server+agent peak RSS sum **`65.7 MiB`**
+    (`67,232` KiB, target `<= 250 MiB`).
+  - **Honest RSS slope note:** under 3.32× higher churn, slopes were
+    `1,193.8` / `1,824.5` (leader) / `1,135.1` KiB/min (servers) and
+    `297.1` / `312.8` KiB/min (agents); post-settle leader `s2` receded from
+    peak `50,264` to median `45,888` KiB. Watch in future multi-hour/50-node
+    soaks.
+
+### Not in this release
+
+No 50-node soak, no official Kubernetes conformance (`KP-41` Sonobuoy), no cert
+hot-reload (`#40`), no read-replica auto-promotion, no
+`certificates.k8s.io/v1` CSR API, no Firecracker, no `libkrun`, no macOS
+`h3s agent`, no crates.io upload, and no `v1.0.0`.
+
 ## 0.14.0 — 2026-12-20
 
 Compatible additions on 0.x. Not Kubernetes conformance. Not `v1.0.0`.

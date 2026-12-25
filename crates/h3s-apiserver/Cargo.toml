@@ -10,10 +10,10 @@ rust-version.workspace = true
 
 [dependencies]
 http-body-util = "0.1"
-h3s-supervisor = { path = "../h3s-supervisor", version = "0.14.0" }
+h3s-supervisor = { path = "../h3s-supervisor", version = "0.15.0" }
 tokio-util = { version = "0.7", features = ["rt"] }
-h3s-api = { path = "../h3s-api", version = "0.14.0" }
-h3s-certs = { path = "../h3s-certs", version = "0.14.0" }
+h3s-api = { path = "../h3s-api", version = "0.15.0" }
+h3s-certs = { path = "../h3s-certs", version = "0.15.0" }
 axum = { version = "0.8.9", features = ["http2", "ws"] }
 tokio.workspace = true
 rustls.workspace = true
@@ -30,8 +30,8 @@ base64 = "0.22"
 uuid = { version = "1", features = ["v4"] }
 time = { version = "0.3", features = ["formatting"] }
 k8s-openapi.workspace = true
-h3s-auth = { path = "../h3s-auth", version = "0.14.0" }
-h3s-storage = { path = "../h3s-storage", version = "0.14.0" }
+h3s-auth = { path = "../h3s-auth", version = "0.15.0" }
+h3s-storage = { path = "../h3s-storage", version = "0.15.0" }
 
 prost-reflect = "0.16.5"
 prost = "0.14"
@@ -40,14 +40,14 @@ ipnet = "2"
 percent-encoding = "2.3.2"
 
 [dev-dependencies]
-h3s-scheduler = { path = "../h3s-scheduler", version = "0.14.0" }
+h3s-scheduler = { path = "../h3s-scheduler", version = "0.15.0" }
 tokio-tungstenite = { version = "0.29.0", default-features = false, features = ["connect", "rustls-tls-webpki-roots"] }
-h3s-kubelet = { path = "../h3s-kubelet", version = "0.14.0" }
+h3s-kubelet = { path = "../h3s-kubelet", version = "0.15.0" }
 rcgen = { version = "0.14.10", default-features = false, features = ["aws_lc_rs", "pem", "x509-parser"] }
 tempfile = "3"
 # tests/ncl_profile.rs posts examples/supported-pod.yaml as written; already in the lock via kube.
 serde_yaml = "0.9"
-h3s-controllers = { path = "../h3s-controllers", version = "0.14.0" }
+h3s-controllers = { path = "../h3s-controllers", version = "0.15.0" }
 kube.workspace = true
 
 [lints]

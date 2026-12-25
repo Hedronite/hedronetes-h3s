@@ -10,7 +10,7 @@ rust-version.workspace = true
 
 [dependencies]
 sha2 = "0.10.9"
-h3s-api = { path = "../h3s-api", version = "0.14.0" }
+h3s-api = { path = "../h3s-api", version = "0.15.0" }
 rcgen = { version = "0.14.10", default-features = false, features = ["aws_lc_rs", "pem", "x509-parser", "zeroize"] }
 rustls.workspace = true
 serde = { version = "1", features = ["derive"] }
