@@ -40,6 +40,10 @@ use std::{
 };
 
 pub const CRATE_NAME: &str = env!("CARGO_PKG_NAME");
+/// Whether a cached snapshot timestamp is still within its TTL.
+pub(crate) fn fresh(at: Instant, ttl: Duration) -> bool {
+    at.elapsed().as_secs() < ttl.as_secs()
+}
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
     #[error(transparent)]
@@ -493,7 +497,7 @@ impl Agent {
         let cache = self.input_cache.lock().ok()?;
         cache
             .get(key)
-            .filter(|entry| entry.at.elapsed() < ttl)
+            .filter(|entry| fresh(entry.at, ttl))
             .map(|entry| entry.value.clone())
     }
     pub(crate) fn store_input(&self, key: String, value: BTreeMap<String, Vec<u8>>) {
@@ -511,7 +515,7 @@ impl Agent {
         let cache = self.token_cache.lock().ok()?;
         cache
             .get(key)
-            .filter(|entry| entry.at.elapsed() < ttl)
+            .filter(|entry| fresh(entry.at, ttl))
             .map(|entry| entry.value.clone())
     }
     pub(crate) fn store_token(&self, key: String, value: String) {
@@ -913,17 +917,9 @@ async fn apply_watch_queue(
     queue: &mut watch::WorkQueue,
 ) {
     for (uid, pod) in queue.drain() {
-        reconcile_watched(runtime, agent, &uid, pod.as_ref()).await;
-    }
-}
-async fn reconcile_watched(
-    runtime: &runtime::Runtime,
-    agent: &Agent,
-    uid: &str,
-    pod: Option<&serde_json::Value>,
-) {
-    if let Err(error) = runtime.reconcile_watched(agent, uid, pod).await {
-        eprintln!("h3s Pod {uid}: {error}; retrying");
+        if let Err(error) = runtime.reconcile_watched(agent, &uid, pod.as_ref()).await {
+            eprintln!("h3s Pod {uid}: {error}; retrying");
+        }
     }
 }
 fn now() -> String {
@@ -1420,5 +1416,80 @@ mod tests {
         queue.enqueue("pod-1", None);
         apply_watch_queue(&runtime, &agent, &mut queue).await;
         assert!(queue.drain().is_empty());
+    }
+
+    #[test]
+    /// # Panics
+    fn fresh_ttl_enforces_boundary_and_expiry() {
+        let ttl = Duration::from_secs(60);
+        assert!(fresh(Instant::now(), ttl));
+        assert!(fresh(Instant::now() - Duration::from_secs(59), ttl));
+        assert!(!fresh(Instant::now() - Duration::from_secs(60), ttl));
+        assert!(!fresh(Instant::now() - Duration::from_secs(61), ttl));
+    }
+
+    #[test]
+    /// # Panics
+    fn input_and_token_caches_round_trip_and_expire() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let client = client().expect("client");
+        let agent = test_agent(dir.path(), None, client).expect("agent");
+        let value = BTreeMap::from([("key".into(), b"value".to_vec())]);
+        assert!(agent
+            .cached_input("input", Duration::from_secs(300))
+            .is_none());
+        agent.store_input("input".into(), value.clone());
+        assert_eq!(
+            agent.cached_input("input", Duration::from_secs(300)),
+            Some(value)
+        );
+        assert!(agent
+            .cached_token("token", Duration::from_secs(300))
+            .is_none());
+        agent.store_token("token".into(), "issued".into());
+        assert_eq!(
+            agent
+                .cached_token("token", Duration::from_secs(300))
+                .as_deref(),
+            Some("issued")
+        );
+    }
+
+    #[tokio::test]
+    /// # Panics
+    async fn watch_session_processes_queue_and_honors_relist() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let runtime = runtime::Runtime::new(
+            "unix:///tmp/h3s-missing-g3-watch.sock".into(),
+            dir.path().join("pods"),
+            None,
+            "youki".into(),
+        )
+        .expect("runtime");
+        let client = client().expect("client");
+        let agent = test_agent(dir.path(), None, client).expect("agent");
+        let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+        let mut queue = watch::WorkQueue::default();
+        let mut task = None;
+        let mut tick = tokio::time::interval(Duration::from_secs(30));
+        tick.tick().await;
+        tx.send(watch::Message::Deleted {
+            uid: "pod-1".into(),
+        })
+        .await
+        .expect("send delete");
+        let pending = tokio::time::timeout(
+            Duration::from_millis(50),
+            agent.watch_session(&runtime, &mut rx, &mut queue, &mut task, &mut tick),
+        )
+        .await;
+        assert!(pending.is_err(), "watch session stays live after an event");
+        tx.send(watch::Message::Relist).await.expect("send relist");
+        let done = tokio::time::timeout(
+            Duration::from_secs(1),
+            agent.watch_session(&runtime, &mut rx, &mut queue, &mut task, &mut tick),
+        )
+        .await;
+        assert!(done.is_ok(), "relist ends the watch session");
     }
 }

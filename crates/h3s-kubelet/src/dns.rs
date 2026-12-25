@@ -24,22 +24,18 @@ pub struct ClusterDns {
     server: Ipv4Addr,
     domain: String,
 }
-fn reserved_cluster_ip(server: Ipv4Addr) -> bool {
-    server.is_unspecified()
-        || server.is_loopback()
-        || server.is_multicast()
-        || server.is_link_local()
-        || server.is_broadcast()
-}
-fn valid_cluster_ip(server: Ipv4Addr) -> bool {
-    let first = u32::from(server) >> 24;
-    !reserved_cluster_ip(server) && first != 0 && first < 240
-}
 impl ClusterDns {
-    /// # Errors
-    /// Returns invalid when the server IP or cluster domain is unusable.
     pub fn new(server: Ipv4Addr, domain: String) -> Result<Self> {
-        if !valid_cluster_ip(server) || !domain_name(&domain) || domain.ends_with('.') {
+        if server.is_unspecified()
+            || server.is_loopback()
+            || server.is_multicast()
+            || server.is_link_local()
+            || server.is_broadcast()
+            || server.octets()[0] >= 240
+            || server.octets()[0] == 0
+            || !domain_name(&domain)
+            || domain.ends_with('.')
+        {
             return Err(invalid(
                 "cluster DNS requires a unicast IPv4 address and canonical DNS domain",
             ));
@@ -54,14 +50,12 @@ impl ClusterDns {
     }
 }
 fn label(s: &str) -> bool {
-    let bytes = s.as_bytes();
     !s.is_empty()
-        && bytes.len() <= 63
-        && bytes.first().is_some_and(u8::is_ascii_alphanumeric)
-        && bytes.last().is_some_and(u8::is_ascii_alphanumeric)
-        && bytes
-            .iter()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'-')
+        && s.len() <= 63
+        && s.as_bytes()[0].is_ascii_alphanumeric()
+        && s.as_bytes()[s.len() - 1].is_ascii_alphanumeric()
+        && s.bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
 }
 fn domain_name(s: &str) -> bool {
     let s = s.strip_suffix('.').unwrap_or(s);
@@ -321,7 +315,7 @@ impl HostResolver {
     fn fresh(&self) -> Option<String> {
         let cached = self.cached.lock().ok()?;
         let (at, text) = cached.as_ref()?;
-        (at.elapsed() < RESOLVER_REFRESH).then(|| text.clone())
+        crate::fresh(*at, RESOLVER_REFRESH).then(|| text.clone())
     }
     fn store(&self, text: &str) {
         if let Ok(mut cached) = self.cached.lock() {
@@ -450,6 +444,10 @@ mod tests {
         .is_ok());
         let too_many: Vec<_> = (0..33).map(|_| json!({"name":"ndots"})).collect();
         assert!(apply_options(Some(&too_many), &mut Vec::new()).is_err());
+        let max: Vec<_> = (0..32).map(|n| json!({"name":format!("o{n}")})).collect();
+        let mut allowed = Vec::new();
+        assert!(apply_options(Some(&max), &mut allowed).is_ok());
+        assert_eq!(allowed.len(), 32);
         assert!(apply_option_item(&json!({"name":"timeout","value":1}), &mut Vec::new()).is_err());
         assert!(apply_host_line("options bad=name", &mut DnsConfig::default()).is_err());
     }
@@ -461,6 +459,7 @@ mod tests {
             "169.254.1.1",
             "224.0.0.1",
             "255.255.255.255",
+            "240.0.0.1",
         ] {
             assert!(ClusterDns::new(ip.parse().unwrap(), "cluster.local".into()).is_err());
         }
@@ -503,5 +502,13 @@ mod tests {
         assert!(!sync_result.servers.is_empty());
         let bad = HostResolver::new(dir.path().join("missing"));
         assert!(for_pod_cached(&pod, None, &bad).await.is_err());
+    }
+    #[test]
+    /// # Panics
+    fn read_limited_reads_one_byte_over_the_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("resolv.conf");
+        std::fs::write(&path, "abcdef").unwrap();
+        assert_eq!(read_limited(&path, 4).unwrap(), "abcde");
     }
 }

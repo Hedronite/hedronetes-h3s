@@ -148,6 +148,9 @@ fn payload(source: &Source<'_>, mut data: BTreeMap<String, Vec<u8>>) -> Result<P
     }
     Ok(out)
 }
+fn optional_field(v: &Value) -> bool {
+    v.get("optional") == Some(&Value::Bool(true))
+}
 /// A projected volume whose sources are the bound token, the cluster CA and the
 /// namespace the API injects for `automountServiceAccountToken`.
 async fn projected_files(
@@ -182,7 +185,7 @@ async fn projected_files(
         } else if !source["configMap"].is_null() {
             let config = &source["configMap"];
             let name = pod::text(config, "name")?;
-            let optional = config["optional"] == true;
+            let optional = optional_field(config);
             let data = inputs::data(
                 agent,
                 inputs::DataSpec {
@@ -896,5 +899,29 @@ mod tests {
         symlink(&target, active.join("keep")).unwrap();
         assert!(project(root.path(), &files(&[("keep", b"replace", 0o644)])).is_err());
         assert_eq!(fs::read(&target).unwrap(), b"untouched");
+    }
+    #[test]
+    /// # Panics
+    fn optional_projection_flag_matches_only_true() {
+        assert!(optional_field(&json!({"optional":true})));
+        assert!(!optional_field(&json!({"optional":false})));
+        assert!(!optional_field(&json!({})));
+    }
+
+    #[tokio::test]
+    /// # Panics
+    async fn prepare_and_projected_files_reject_invalid_sources() {
+        let dir = tempfile::tempdir().unwrap();
+        let client = reqwest::Client::builder().build().unwrap();
+        let agent = crate::test_agent(dir.path(), None, client).unwrap();
+        let pod = json!({"metadata":{"name":"p","namespace":"default","uid":"u"},"spec":{}});
+        let volume = json!({"projected":{"sources":[{"unsupported":{}}]}});
+        assert!(projected_files(&agent, &pod, "default", &volume, "scope")
+            .await
+            .is_err());
+        let bad = json!({"metadata":{"name":"p","namespace":"default","uid":"u"},"spec":{"volumes":[{"name":"x","configMap":{}}]}});
+        assert!(prepare(&agent, &bad, &dir.path().join("pod"))
+            .await
+            .is_err());
     }
 }

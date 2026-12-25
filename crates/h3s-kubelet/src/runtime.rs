@@ -354,7 +354,7 @@ impl Runtime {
             runtime_class::resolve_handler(agent, cri, p, &self.default_runtime_handler).await?;
         let dns_config = dns::for_pod_cached(p, self.cluster_dns.as_ref(), &self.resolver).await?;
         let uid = pod::text(p.at("metadata"), "uid")?;
-        let name = pod::text(p.at("metadata"), "name")?;
+        let name = pod::text(&p["metadata"], "name")?;
         let ns = pod::text(p.at("metadata"), "namespace")?;
         let root = self.root.join(uid);
         private::directory(&root)?;
@@ -838,13 +838,12 @@ fn cleanup_orphan_dirs(root: &Path, desired: &HashSet<String>) -> Result<()> {
 fn is_deleting(pod: &Value) -> bool {
     !pod.at("metadata").at("deletionTimestamp").is_null()
 }
-/// # Errors
 async fn pull(cri: &Cri, c: &Value, sandbox: &PodSandboxConfig) -> Result<()> {
     let image = ImageSpec {
         image: pod::text(c, "image")?.into(),
         ..Default::default()
     };
-    let policy = c.at("imagePullPolicy").as_str().unwrap_or("IfNotPresent");
+    let policy = c["imagePullPolicy"].as_str().unwrap_or("IfNotPresent");
     if policy != "Always"
         && rpc!(cri.images().image_status(ImageStatusRequest {
             image: Some(image.clone()),
@@ -881,20 +880,16 @@ fn should_restart(s: Option<&ContainerStatus>, same: bool, policy: &str) -> bool
         Some(s) => s.state == ContainerState::ContainerUnknown as i32,
     }
 }
-/// # Errors
 async fn stop(cri: &Cri, id: &str, p: &Value) -> Result<()> {
     rpc!(cri.runtime().stop_container(StopContainerRequest {
         container_id: id.into(),
-        timeout: p
-            .at("spec")
-            .at("terminationGracePeriodSeconds")
+        timeout: p["spec"]["terminationGracePeriodSeconds"]
             .as_i64()
             .unwrap_or(30)
             .clamp(0, 30)
     }));
     Ok(())
 }
-/// # Errors
 async fn remove(cri: &Cri, s: &PodSandbox, node: &str) -> Result<()> {
     if !pod::owned(&s.labels, node) {
         return Err(invalid("refusing foreign sandbox cleanup"));
@@ -930,15 +925,14 @@ fn conditions(status: &mut Value, p: &Value, ready: bool, initialized: bool) {
     let values:Vec<_> = [("PodScheduled",true),("Initialized",initialized),("ContainersReady",ready),("Ready",ready)]
         .into_iter().map(|(kind,ok)|{
             let value=if ok{"True"}else{"False"};
-            let old=p.at("status").at("conditions").as_array().into_iter().flatten()
-                .find(|c|c.at("type")==kind && c.at("status")==value)
-                .and_then(|c|c.at("lastTransitionTime").as_str()).unwrap_or(&now);
+            let old=p["status"]["conditions"].as_array().into_iter().flatten()
+                .find(|c|c["type"]==kind&&c["status"]==value)
+                .and_then(|c|c["lastTransitionTime"].as_str()).unwrap_or(&now);
             json!({"type":kind,"status":value,"lastTransitionTime":old,"reason":if ok{"KubeletObservedReady"}else{"ContainersNotReady"}})
         }).collect();
     status["conditions"] = json!(values);
 }
 
-/// # Errors
 async fn publish(agent: &Agent, p: &Value, status: Value) -> Result<()> {
     if p["status"] == status {
         return Ok(());
@@ -947,7 +941,7 @@ async fn publish(agent: &Agent, p: &Value, status: Value) -> Result<()> {
     updated["status"] = status;
     let path = format!(
         "api/v1/namespaces/{}/pods/{}/status",
-        pod::text(p.at("metadata"), "namespace")?,
+        pod::text(&p["metadata"], "namespace")?,
         pod::text(p.at("metadata"), "name")?
     );
     let (code, _) = agent.request(Method::PUT, &path, Some(updated)).await?;
@@ -1181,6 +1175,9 @@ mod tests {
         containers: Vec<(String, v1::ContainerStatus)>,
         runs: Vec<String>,
         next: u64,
+        sandbox_configs: Vec<v1::PodSandboxConfig>,
+        container_configs: Vec<v1::ContainerConfig>,
+        status_conditions: Option<Vec<v1::RuntimeCondition>>,
     }
 
     impl FakeState {
@@ -1230,21 +1227,22 @@ mod tests {
                     ..Default::default()
                 })
                 .collect();
+            let conditions = state.status_conditions.clone().unwrap_or_else(|| {
+                vec![
+                    v1::RuntimeCondition {
+                        r#type: "RuntimeReady".into(),
+                        status: true,
+                        ..Default::default()
+                    },
+                    v1::RuntimeCondition {
+                        r#type: "NetworkReady".into(),
+                        status: true,
+                        ..Default::default()
+                    },
+                ]
+            });
             Ok(tonic::Response::new(v1::StatusResponse {
-                status: Some(v1::RuntimeStatus {
-                    conditions: vec![
-                        v1::RuntimeCondition {
-                            r#type: "RuntimeReady".into(),
-                            status: true,
-                            ..Default::default()
-                        },
-                        v1::RuntimeCondition {
-                            r#type: "NetworkReady".into(),
-                            status: true,
-                            ..Default::default()
-                        },
-                    ],
-                }),
+                status: Some(v1::RuntimeStatus { conditions }),
                 runtime_handlers,
                 ..Default::default()
             }))
@@ -1270,6 +1268,7 @@ mod tests {
             state.runs.push(request.runtime_handler.clone());
             let id = state.allocate("sandbox");
             let config = request.config.unwrap_or_default();
+            state.sandbox_configs.push(config.clone());
             let sandbox = v1::PodSandbox {
                 id: id.clone(),
                 metadata: config.metadata,
@@ -1358,6 +1357,7 @@ mod tests {
             let mut state = self.lock();
             let id = state.allocate("container");
             let config = request.config.unwrap_or_default();
+            state.container_configs.push(config.clone());
             state.containers.push((
                 request.pod_sandbox_id,
                 v1::ContainerStatus {
@@ -2001,34 +2001,86 @@ mod tests {
 
     #[tokio::test]
     /// # Panics
-    async fn cached_cri_health_exec_and_sweep_cleans_orphans() {
+    async fn cri_cache_invalidates_after_rpc_error() {
         let fixture = sweep_fixture().await;
-        let cri1 = fixture.runtime.cached_cri().await.unwrap();
-        let cri2 = fixture.runtime.cached_cri().await.unwrap();
-        assert!(Arc::ptr_eq(&cri1, &cri2));
+        let first = fixture.runtime.cached_cri().await.unwrap();
+        let second = fixture.runtime.cached_cri().await.unwrap();
+        assert!(Arc::ptr_eq(&first, &second));
         assert!(fixture.runtime.healthy().await);
-        assert!(fixture.runtime.exec_sync("", Vec::new(), 1).await.is_err());
         assert!(fixture
             .runtime
             .exec_sync("id", vec!["true".to_owned()], 1)
             .await
             .is_err());
+        let third = fixture.runtime.cached_cri().await.unwrap();
+        assert!(!Arc::ptr_eq(&first, &third));
+    }
+
+    #[tokio::test]
+    /// # Panics
+    async fn healthy_requires_both_runtime_conditions() {
+        let fixture = sweep_fixture().await;
+        fixture
+            .state
+            .lock()
+            .expect("fake cri state")
+            .status_conditions = Some(vec![
+            v1::RuntimeCondition {
+                r#type: "RuntimeReady".into(),
+                status: true,
+                ..Default::default()
+            },
+            v1::RuntimeCondition {
+                r#type: "Other".into(),
+                status: true,
+                ..Default::default()
+            },
+        ]);
+        assert!(!fixture.runtime.healthy().await);
+    }
+
+    #[tokio::test]
+    /// # Panics
+    async fn full_sweep_returns_and_stores_list_revision() {
+        let fixture = sweep_fixture().await;
+        assert_eq!(
+            fixture.agent.full_sweep(&fixture.runtime).await.as_deref(),
+            Some("7")
+        );
+        assert_eq!(fixture.runtime.pod_revision(), "7");
+    }
+
+    #[tokio::test]
+    /// # Panics
+    async fn sweep_keeps_desired_and_foreign_and_removes_orphans() {
+        let fixture = sweep_fixture().await;
+        let mut orphan = existing_sandbox("orphan", "youki");
+        orphan.id = "orphan-sandbox".into();
+        let mut gone = existing_sandbox("gone", "youki");
+        gone.id = "gone-sandbox".into();
+        let mut foreign = existing_sandbox("foreign", "youki");
+        foreign.id = "foreign-sandbox".into();
+        foreign.labels = pod::labels("other", "foreign");
         {
             let mut state = fixture.state.lock().expect("fake cri state");
-            state.sandboxes.push(existing_sandbox("orphan", "youki"));
-            state.sandboxes.push(existing_sandbox("gone", "youki"));
+            state.sandboxes.push(orphan);
+            state.sandboxes.push(gone);
+            state.sandboxes.push(foreign);
         }
         let orphan = fixture.runtime.root.join("orphan-dir");
         h3s_certs::private::directory(&orphan).unwrap();
         fixture.runtime.sweep(&fixture.agent).await.unwrap();
         assert!(!orphan.exists());
-        assert!(fixture
-            .state
-            .lock()
-            .expect("fake cri state")
+        let state = fixture.state.lock().expect("fake cri state");
+        assert!(state
             .sandboxes
             .iter()
-            .all(|s| s.labels.get(pod::UID).is_some_and(|uid| uid == "uid")));
+            .any(|s| s.labels.get(pod::UID).is_some_and(|uid| uid == "uid")));
+        assert!(state.sandboxes.iter().any(|s| s.id == "foreign-sandbox"));
+        assert!(state
+            .sandboxes
+            .iter()
+            .all(|s| s.id != "orphan-sandbox" && s.id != "gone-sandbox"));
     }
 
     #[tokio::test]
@@ -2227,5 +2279,111 @@ mod tests {
                 .await
                 .is_err());
         }
+    }
+
+    #[test]
+    /// # Panics
+    fn list_status_and_observed_collection_validate_inputs() {
+        assert!(ensure_list_status(200).is_ok());
+        assert!(ensure_list_status(500).is_err());
+        let a = HashSet::from(["a".to_owned()]);
+        let b = HashSet::from(["b".to_owned()]);
+        let result = collect_observed(vec![Ok(a), Ok(b)]).unwrap();
+        assert!(result.contains("a") && result.contains("b"));
+        assert!(collect_observed(vec![Err(invalid("failed"))]).is_err());
+    }
+
+    #[tokio::test]
+    /// # Panics
+    async fn sync_forwards_container_and_sandbox_configuration() {
+        let fixture = fixture("youki", &["youki"], vec![]).await;
+        let mut pod = test_pod("cfg", None);
+        pod["spec"]["hostname"] = json!("custom-host");
+        pod["spec"]["containers"][0]["command"] = json!(["sh"]);
+        pod["spec"]["containers"][0]["args"] = json!(["-c", "true"]);
+        pod["spec"]["containers"][0]["workingDir"] = json!("/app");
+        sync(&fixture, &pod, vec![]).await.unwrap();
+        let state = fixture.state.lock().expect("fake cri state");
+        let sandbox = state.sandbox_configs.first().expect("sandbox config");
+        assert_eq!(sandbox.hostname, "custom-host");
+        let metadata = sandbox.metadata.as_ref().expect("sandbox metadata");
+        assert_eq!(metadata.name, "pod-cfg");
+        assert_eq!(metadata.namespace, "default");
+        assert_eq!(metadata.uid, "cfg");
+        let config = state.container_configs.first().expect("container config");
+        assert_eq!(
+            config.image.as_ref().map(|i| i.image.as_str()),
+            Some("example.invalid/web:v1")
+        );
+        assert_eq!(config.command, ["sh"]);
+        assert_eq!(config.args, ["-c", "true"]);
+        assert_eq!(config.working_dir, "/app");
+    }
+
+    #[tokio::test]
+    /// # Panics
+    async fn sync_uses_restart_count_for_the_matching_container() {
+        let fixture = fixture("youki", &["youki"], vec![]).await;
+        let mut pod = test_pod("restart", None);
+        pod["status"] = json!({"containerStatuses":[{"name":"other","restartCount":9},{"name":"web","restartCount":2}]});
+        sync(&fixture, &pod, vec![]).await.unwrap();
+        let state = fixture.state.lock().expect("fake cri state");
+        let metadata = state
+            .containers
+            .first()
+            .and_then(|(_, status)| status.metadata.as_ref())
+            .expect("container metadata");
+        assert_eq!(metadata.attempt, 2);
+    }
+
+    #[tokio::test]
+    /// # Panics
+    async fn sync_ignores_containers_with_foreign_uid() {
+        let fixture = fixture("youki", &["youki"], vec![]).await;
+        let sandbox = existing_sandbox("restart", "youki");
+        fixture
+            .state
+            .lock()
+            .expect("fake cri state")
+            .sandboxes
+            .push(sandbox.clone());
+        let pod = test_pod("restart", None);
+        sync(&fixture, &pod, vec![sandbox.clone()]).await.unwrap();
+        let original_id;
+        {
+            let mut state = fixture.state.lock().expect("fake cri state");
+            let (sb, original) = state.containers[0].clone();
+            original_id = original.id.clone();
+            let mut foreign = original.clone();
+            foreign.id = "foreign".into();
+            foreign.labels = pod::labels("worker", "other");
+            if let Some(hash) = original.labels.get(pod::HASH) {
+                foreign.labels.insert(pod::HASH.into(), hash.clone());
+            }
+            state.containers.clear();
+            state.containers.push((sb.clone(), foreign));
+            state.containers.push((sb, original));
+        }
+        let second = sync(&fixture, &pod, vec![sandbox]).await.unwrap();
+        let expected = format!("containerd://{original_id}");
+        assert_eq!(
+            second
+                .pointer("/containerStatuses/0/containerID")
+                .and_then(Value::as_str),
+            Some(expected.as_str())
+        );
+    }
+
+    #[tokio::test]
+    /// # Panics
+    async fn pull_stop_and_publish_fail_closed() {
+        let fixture = fixture("youki", &["youki"], vec![]).await;
+        let mut pod = test_pod("pull", None);
+        pod["spec"]["containers"][0]["imagePullPolicy"] = json!("Always");
+        assert!(sync(&fixture, &pod, vec![]).await.is_err());
+        assert!(stop(&fixture.cri, "container-1", &json!({})).await.is_err());
+        let status = json!({"phase":"Running"});
+        let pod = json!({"metadata":{"namespace":"default","name":"pod"}});
+        assert!(publish(&fake_agent_no_api(), &pod, status).await.is_err());
     }
 }

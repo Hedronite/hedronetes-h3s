@@ -326,4 +326,12 @@ mod tests {
         watch_pods(&client, &unreachable, "worker", "1", &tx).await;
         assert_eq!(rx.recv().await, Some(Message::Relist));
     }
+    #[test]
+    /// # Panics
+    fn watch_path_encodes_node_revision_and_bookmarks() {
+        assert_eq!(
+            watch_path("worker", "7"),
+            "api/v1/pods?watch=true&fieldSelector=spec.nodeName%3Dworker&resourceVersion=7&allowWatchBookmarks=true"
+        );
+    }
 }

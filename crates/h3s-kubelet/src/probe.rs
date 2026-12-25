@@ -93,7 +93,7 @@ impl State {
         let entries = self.entries.lock().expect("probe state");
         entries
             .get(id)
-            .filter(|entry| entry.checked.elapsed() < period)
+            .filter(|entry| crate::fresh(entry.checked, period))
             .map(|entry| entry.ready)
     }
     /// # Panics
@@ -435,5 +435,111 @@ mod tests {
         assert!(check(&cri, &client, "cid", &tcp, "127.0.0.1")
             .await
             .is_err());
+    }
+    #[test]
+    /// # Panics
+    fn cached_reuses_young_entries_and_rejects_expired_entries() {
+        let state = State::default();
+        state.entries.lock().expect("state").insert(
+            "id".into(),
+            Entry {
+                checked: Instant::now(),
+                success: 0,
+                failure: 0,
+                ready: false,
+            },
+        );
+        assert_eq!(state.cached("id", Duration::from_secs(10)), Some(false));
+        state
+            .entries
+            .lock()
+            .expect("state")
+            .get_mut("id")
+            .unwrap()
+            .checked = Instant::now() - Duration::from_secs(10);
+        assert_eq!(state.cached("id", Duration::from_secs(10)), None);
+    }
+
+    #[tokio::test]
+    /// # Panics
+    async fn readiness_delay_boundaries_and_exec_checks() {
+        let (_dir, cri, _server) = probe_cri().await;
+        let state = State::default();
+        let started_ago = |nanos: i64| -> i64 {
+            (time::OffsetDateTime::now_utc().unix_timestamp_nanos() as i64) - nanos
+        };
+        let delayed =
+            json!({"readinessProbe":{"exec":{"command":["true"]},"initialDelaySeconds":60}});
+        assert!(!state
+            .ready(
+                &cri,
+                "delayed",
+                &delayed,
+                "10.0.0.2",
+                started_ago(5_500_000_000)
+            )
+            .await
+            .unwrap());
+        let at_delay =
+            json!({"readinessProbe":{"exec":{"command":["true"]},"initialDelaySeconds":1}});
+        assert!(state
+            .ready(
+                &cri,
+                "boundary",
+                &at_delay,
+                "10.0.0.2",
+                started_ago(1_000_000_000)
+            )
+            .await
+            .unwrap());
+    }
+
+    #[tokio::test]
+    /// # Panics
+    async fn http_check_requires_2xx_or_3xx_without_redirect_following() {
+        for (status, expected) in [
+            (199, false),
+            (200, true),
+            (399, true),
+            (400, false),
+            (500, false),
+        ] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let server = tokio::spawn(async move {
+                if let Ok((mut stream, _)) = listener.accept().await {
+                    let mut req = [0u8; 512];
+                    let _read = stream.read(&mut req).await;
+                    let response = format!("HTTP/1.1 {status} X\r\ncontent-length: 0\r\n\r\n");
+                    let _write = stream.write_all(response.as_bytes()).await;
+                }
+            });
+            let url = reqwest::Url::parse(&format!("http://{address}/")).unwrap();
+            assert_eq!(
+                http_check(&probe_client(), &url).await,
+                expected,
+                "status {status}"
+            );
+            server.await.unwrap();
+        }
+        let closed = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            if let Ok((mut stream, _)) = listener.accept().await {
+                let mut req = [0u8; 512];
+                let _read = stream.read(&mut req).await;
+                let response = format!("HTTP/1.1 302 Found\r\nlocation: http://127.0.0.1:{closed}/\r\ncontent-length: 0\r\n\r\n");
+                let _write = stream.write_all(response.as_bytes()).await;
+            }
+        });
+        let url = reqwest::Url::parse(&format!("http://{address}/")).unwrap();
+        assert!(http_check(&probe_client(), &url).await);
+        server.await.unwrap();
     }
 }

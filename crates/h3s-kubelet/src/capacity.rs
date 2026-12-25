@@ -24,10 +24,16 @@ impl Cache {
         if let Some(value) = self.fresh() {
             return Some(value);
         }
-        let value = tokio::task::spawn_blocking(observe_now)
-            .await
-            .ok()
-            .flatten();
+        let value = tokio::task::spawn_blocking(|| {
+            observe_now(
+                Path::new("/proc/meminfo"),
+                Path::new("/proc/self/cgroup"),
+                Path::new(CGROUP_ROOT),
+            )
+        })
+        .await
+        .ok()
+        .flatten();
         if let Ok(mut cached) = self.cached.lock() {
             *cached = Some(Snapshot {
                 at: Instant::now(),
@@ -39,17 +45,13 @@ impl Cache {
     fn fresh(&self) -> Option<(Value, Value)> {
         let cached = self.cached.lock().ok()?;
         let snapshot = cached.as_ref()?;
-        (snapshot.at.elapsed() < REFRESH)
+        crate::fresh(snapshot.at, REFRESH)
             .then(|| snapshot.value.clone())
             .flatten()
     }
 }
-fn observe_now() -> Option<(Value, Value)> {
-    observe_host(
-        Path::new("/proc/meminfo"),
-        Path::new("/proc/self/cgroup"),
-        Path::new(CGROUP_ROOT),
-    )
+fn observe_now(meminfo: &Path, cgroup: &Path, root: &Path) -> Option<(Value, Value)> {
+    observe_host(meminfo, cgroup, root)
 }
 fn observe_host(meminfo: &Path, cgroup: &Path, root: &Path) -> Option<(Value, Value)> {
     let cpu = i64::try_from(std::thread::available_parallelism().ok()?.get())
@@ -228,5 +230,48 @@ mod tests {
             Path::new(CGROUP_ROOT)
         )
         .is_none());
+    }
+    #[test]
+    /// # Panics
+    fn cache_fresh_returns_only_young_snapshots() {
+        let cache = Cache::default();
+        assert_eq!(cache.fresh(), None);
+        let value = Some((json!({"cpu":"1000m"}), json!({"cpu":"900m"})));
+        *cache.cached.lock().expect("cache") = Some(Snapshot {
+            at: Instant::now(),
+            value: value.clone(),
+        });
+        assert_eq!(cache.fresh(), value);
+    }
+
+    #[tokio::test]
+    /// # Panics
+    async fn observe_returns_cached_snapshot_and_observe_now_matches_host() {
+        let cache = Cache::default();
+        let value = Some((json!({"cpu":"1000m"}), json!({"cpu":"900m"})));
+        *cache.cached.lock().expect("cache") = Some(Snapshot {
+            at: Instant::now(),
+            value: value.clone(),
+        });
+        assert_eq!(cache.observe().await, value);
+    }
+
+    #[test]
+    /// # Panics
+    fn observe_now_reads_supplied_host_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("cgroup");
+        let leaf = root.join("pod");
+        std::fs::create_dir_all(&leaf).unwrap();
+        std::fs::write(root.join("cgroup.controllers"), "cpu memory\n").unwrap();
+        std::fs::write(leaf.join("cpu.max"), "max 100000\n").unwrap();
+        std::fs::write(leaf.join("memory.max"), "max\n").unwrap();
+        let mem = dir.path().join("meminfo");
+        let cg = dir.path().join("proc.cgroup");
+        std::fs::write(&mem, "MemTotal: 4194304 kB\n").unwrap();
+        std::fs::write(&cg, "0::/pod\n").unwrap();
+        let (capacity, _) = observe_now(&mem, &cg, &root).unwrap();
+        assert_eq!(capacity.pointer("/pods"), Some(&json!("110")));
+        assert!(capacity.pointer("/cpu").and_then(Value::as_str).is_some());
     }
 }

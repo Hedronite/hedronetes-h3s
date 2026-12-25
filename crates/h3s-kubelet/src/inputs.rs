@@ -241,10 +241,9 @@ pub(super) async fn token(
     agent.store_token(key, token.clone());
     Ok(token)
 }
-/// # Errors
 fn decode_data(v: &Value, secret: bool, binary: bool) -> Result<BTreeMap<String, Vec<u8>>> {
     let mut out = BTreeMap::new();
-    for (key, value) in v.at("data").as_object().into_iter().flatten() {
+    for (key, value) in v["data"].as_object().into_iter().flatten() {
         let value = value
             .as_str()
             .ok_or_else(|| invalid("invalid referenced data"))?;
@@ -258,7 +257,7 @@ fn decode_data(v: &Value, secret: bool, binary: bool) -> Result<BTreeMap<String,
         out.insert(key.clone(), bytes);
     }
     if binary && !secret {
-        for (key, value) in v.at("binaryData").as_object().into_iter().flatten() {
+        for (key, value) in v["binaryData"].as_object().into_iter().flatten() {
             let bytes = STANDARD
                 .decode(
                     value
@@ -276,7 +275,7 @@ fn decode_data(v: &Value, secret: bool, binary: bool) -> Result<BTreeMap<String,
 fn env_name(s: &str) -> bool {
     !s.is_empty()
         && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
-        && !s.as_bytes().first().is_some_and(u8::is_ascii_digit)
+        && !s.as_bytes()[0].is_ascii_digit()
 }
 /// # Errors
 fn env_value(bytes: Vec<u8>) -> Result<String> {
@@ -703,5 +702,15 @@ mod tests {
         assert!(local_volume_path(&serde_json::json!({"spec":{"local":{"path":"rel"}}})).is_err());
         assert!(env_name("A_B"));
         assert!(!env_name("1A"));
+    }
+
+    #[test]
+    /// # Panics
+    fn input_scope_binds_uid_and_spec_fingerprint() {
+        let a = serde_json::json!({"metadata":{"uid":"u1"},"spec":{"containers":[]}});
+        let b = serde_json::json!({"metadata":{"uid":"u1"},"spec":{"containers":[{"name":"web"}]}});
+        let scope = input_scope(&a).unwrap();
+        assert!(scope.starts_with("u1:"));
+        assert_ne!(scope, input_scope(&b).unwrap());
     }
 }
