@@ -31,9 +31,7 @@
     "src/volumes.rs::relative": 7.0,
     "src/volumes.rs::sources": 9.0
   },
-  "coverage": {
-    "files": {}
-  },
+  "coverage": {},
   "lints": {
     "src/capacity.rs::clippy::missing_panics_doc": 1,
     "src/dns.rs::clippy::indexing_slicing": 4,
