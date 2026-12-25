@@ -3315,6 +3315,14 @@ mod tests {
             .is_err());
         f.runtime.record_seen("u-rc", &run_s);
         assert!(f.runtime.seen.lock().expect("seen").contains("c-rc"));
+    }
+
+    /// Panics if publish_sync_ok, publish_sync_err, or stop_previous regress.
+    #[tokio::test]
+    async fn publish_sync_and_stop_previous_cover_errors() {
+        let f = sweep_fixture().await;
+        let cri = f.runtime.cached_cri().await.expect("cri");
+        let p = test_pod("u-rc", None);
         let no_api = fake_agent_no_api();
         assert!(publish_sync_err(&no_api, &p, "u-rc", &invalid("boom"))
             .await
