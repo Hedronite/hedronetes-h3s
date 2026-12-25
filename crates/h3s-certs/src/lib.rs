@@ -442,7 +442,7 @@ impl ClusterPki {
             return Err(Error::Invalid("CA constraint or validity".into()));
         }
         ca.verify_signature(None)
-            .map_err(|_| Error::Invalid("CA self-signature".into()))
+            .map_err(|error| Error::Invalid(format!("CA self-signature: {error}")))
     }
 
     /// # Errors
@@ -703,7 +703,7 @@ fn verify_all_server_names(
     use rustls::client::danger::ServerCertVerifier;
     for name in server_names {
         let name = ServerName::try_from(name.as_str())
-            .map_err(|_| Error::Invalid("serving SAN".into()))?;
+            .map_err(|error| Error::Invalid(format!("serving SAN: {error}")))?;
         verifier.verify_server_cert(der, &[], &name, &[], UnixTime::now())?;
     }
     Ok(())
@@ -863,7 +863,7 @@ fn legacy_serving_params(cert: &X509Certificate<'_>) -> Result<CertificateParams
 fn extract_legacy_sans(cert: &X509Certificate<'_>) -> Result<Vec<String>> {
     let san = cert
         .subject_alternative_name()
-        .map_err(|_| Error::Invalid("legacy serving SAN".into()))?
+        .map_err(|error| Error::Invalid(format!("legacy serving SAN: {error}")))?
         .ok_or_else(|| Error::Invalid("legacy serving SAN absent".into()))?;
     san.value
         .general_names
@@ -876,7 +876,7 @@ fn extract_legacy_sans(cert: &X509Certificate<'_>) -> Result<Vec<String>> {
 fn parse_ca_roots(ca_pem: &str, label: &str) -> Result<RootCertStore> {
     let mut roots = RootCertStore::empty();
     let ca = CertificateDer::from_pem_slice(ca_pem.as_bytes())
-        .map_err(|_| Error::Invalid(label.to_owned()))?;
+        .map_err(|error| Error::Invalid(format!("{label}: {error}")))?;
     roots.add(ca)?;
     Ok(roots)
 }
@@ -900,7 +900,7 @@ fn verify_node_subject(cert: &X509Certificate<'_>, node: &str) -> Result<()> {
 fn verify_node_client_chain(roots: &RootCertStore, der: &CertificateDer<'_>) -> Result<()> {
     let verifier = WebPkiClientVerifier::builder_with_provider(Arc::new(roots.clone()), provider())
         .build()
-        .map_err(|_| Error::Invalid("node CA".into()))?;
+        .map_err(|error| Error::Invalid(format!("node CA: {error}")))?;
     verifier.verify_client_cert(der, &[], UnixTime::now())?;
     Ok(())
 }
@@ -918,7 +918,7 @@ pub fn validate_node_client_identity(
     let der = identity.certificate_der()?;
     verify_node_client_chain(&roots, &der)?;
     let (_, cert) = X509Certificate::from_der(der.as_ref())
-        .map_err(|_| Error::Invalid("node certificate DER".into()))?;
+        .map_err(|error| Error::Invalid(format!("node certificate DER: {error}")))?;
     verify_node_subject(&cert, node)?;
     Ok(roots)
 }

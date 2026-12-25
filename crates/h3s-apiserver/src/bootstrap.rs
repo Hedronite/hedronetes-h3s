@@ -498,12 +498,18 @@ async fn read_json_body(request: Request<Body>) -> Result<axum::body::Bytes> {
         to_bytes(request.into_body(), 16 * 1024),
     )
     .await
-    .map_err(|_| Failure::new(408, "Timeout", "certificate body timed out"))?
-    .map_err(|_| {
+    .map_err(|error| {
+        Failure::new(
+            408,
+            "Timeout",
+            format!("certificate body timed out: {error}"),
+        )
+    })?
+    .map_err(|error| {
         Failure::new(
             413,
             "RequestEntityTooLarge",
-            "certificate body exceeds limit",
+            format!("certificate body exceeds limit: {error}"),
         )
     })
 }
@@ -528,11 +534,11 @@ async fn require_registered_node(api: &Api, node: &str) -> Result<()> {
 
 /// # Errors
 fn acquire_signer_slot(state: &Bootstrap) -> Result<tokio::sync::SemaphorePermit<'_>> {
-    state.slots.try_acquire().map_err(|_| {
+    state.slots.try_acquire().map_err(|error| {
         Failure::new(
             429,
             "TooManyRequests",
-            "certificate signer capacity reached",
+            format!("certificate signer capacity reached: {error}"),
         )
     })
 }
@@ -541,8 +547,13 @@ fn acquire_signer_slot(state: &Bootstrap) -> Result<tokio::sync::SemaphorePermit
 async fn parse_renew_request(node: &str, request: Request<Body>) -> Result<RenewRequest> {
     require_json_post(&request, "node renewal")?;
     let bytes = read_json_body(request).await?;
-    let req: RenewRequest = serde_json::from_slice(&bytes)
-        .map_err(|_| Failure::new(400, "BadRequest", "invalid renewal certificate request"))?;
+    let req: RenewRequest = serde_json::from_slice(&bytes).map_err(|error| {
+        Failure::new(
+            400,
+            "BadRequest",
+            format!("invalid renewal certificate request: {error}"),
+        )
+    })?;
     check_renew_request(node, &req)?;
     Ok(req)
 }
@@ -555,8 +566,10 @@ async fn sign_renewed_node_cert(
 ) -> Result<Response> {
     let certificate_pem = tokio::task::spawn_blocking(move || pki.sign_node_csr(&node, &csr_pem))
         .await
-        .map_err(|_| Failure::new(500, "InternalError", "signer unavailable"))?
-        .map_err(|_| Failure::new(400, "BadRequest", "invalid node CSR"))?;
+        .map_err(|error| {
+            Failure::new(500, "InternalError", format!("signer unavailable: {error}"))
+        })?
+        .map_err(|error| Failure::new(400, "BadRequest", format!("invalid node CSR: {error}")))?;
     Ok((
         [("cache-control", "no-store")],
         Json(h3s_api::ServingResponse { certificate_pem }),
