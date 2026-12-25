@@ -153,6 +153,7 @@ fn optional_field(v: &Value) -> bool {
 }
 /// A projected volume whose sources are the bound token, the cluster CA and the
 /// namespace the API injects for `automountServiceAccountToken`.
+/// # Errors
 async fn projected_files(
     agent: &Agent,
     p: &Value,

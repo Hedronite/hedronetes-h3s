@@ -330,7 +330,7 @@ impl HostResolver {
         let path = self.path.clone();
         let text = tokio::task::spawn_blocking(move || read_limited(&path, 65536))
             .await
-            .map_err(|_| invalid("host resolver read task failed"))??;
+            .map_err(std::io::Error::other)??;
         self.store(&text);
         Ok(text)
     }

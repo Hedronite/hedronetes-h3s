@@ -116,8 +116,8 @@ pub(crate) fn parse_message(line: &str, node: &str) -> Result<Option<Message>> {
     if line.is_empty() {
         return Ok(None);
     }
-    let event: Value =
-        serde_json::from_str(line).map_err(|_| invalid("invalid watch event JSON"))?;
+    let event: Value = serde_json::from_str(line)
+        .map_err(|error| crate::Error::Io(std::io::Error::other(error)))?;
     parse_event(&event, node)
 }
 fn watch_path(node: &str, revision: &str) -> String {
@@ -154,7 +154,7 @@ fn drain_buffer(buffer: &mut Vec<u8>, node: &str) -> Result<Vec<Message>> {
 async fn send_message(tx: &mpsc::Sender<Message>, message: Message) -> Result<()> {
     tx.send(message)
         .await
-        .map_err(|_| invalid("watch queue closed"))
+        .map_err(|error| crate::Error::Io(std::io::Error::other(error)))
 }
 /// # Errors
 async fn stream_watch(
@@ -163,11 +163,7 @@ async fn stream_watch(
     tx: &mpsc::Sender<Message>,
 ) -> Result<()> {
     let mut buffer = Vec::new();
-    while let Some(chunk) = response
-        .chunk()
-        .await
-        .map_err(|_| invalid("watch stream interrupted"))?
-    {
+    while let Some(chunk) = response.chunk().await? {
         buffer.extend_from_slice(&chunk);
         for message in drain_buffer(&mut buffer, node)? {
             send_message(tx, message).await?;

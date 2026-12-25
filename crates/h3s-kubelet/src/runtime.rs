@@ -160,11 +160,8 @@ impl Runtime {
         }
     }
     /// # Errors
-    async fn runtime_ready(&self) -> std::result::Result<bool, h3s_cri::Error> {
-        let cri = self
-            .cached_cri()
-            .await
-            .map_err(|_| h3s_cri::Error::Connect)?;
+    async fn runtime_ready(&self) -> Result<bool> {
+        let cri = self.cached_cri().await?;
         let status = cri
             .runtime()
             .status(StatusRequest { verbose: false })
@@ -260,7 +257,7 @@ impl Runtime {
         let desired = desired.clone();
         tokio::task::spawn_blocking(move || cleanup_orphan_dirs(&root, &desired))
             .await
-            .map_err(|_| invalid("orphan directory cleanup task failed"))??;
+            .map_err(std::io::Error::other)??;
         Ok(())
     }
     /// # Errors
@@ -318,7 +315,7 @@ impl Runtime {
             let cleanup = dir.clone();
             tokio::task::spawn_blocking(move || cleanup_pod_dir(&cleanup))
                 .await
-                .map_err(|_| invalid("Pod directory cleanup task failed"))??;
+                .map_err(std::io::Error::other)??;
         }
         Ok(())
     }
@@ -513,8 +510,7 @@ impl Runtime {
                 .flatten()
                 .find(|s| s["name"] == container_name)
                 .and_then(|s| s.at("restartCount").as_u64())
-                .unwrap_or(0)
-                .min(u32::MAX as u64) as u32;
+                .map_or(0, |count| u32::try_from(count).unwrap_or(u32::MAX));
             let same = matches
                 .first()
                 .is_some_and(|r| r.labels.get(pod::HASH) == config.labels.get(pod::HASH));
@@ -1945,10 +1941,14 @@ mod tests {
         assert!(validate_assigned_pod(&pod, "worker").is_ok());
         assert!(validate_assigned_pod(&test_pod("uid", None), "other").is_err());
         let mut bad_name = test_pod("uid", None);
-        bad_name["metadata"]["name"] = json!("bad/name");
+        if let Some(slot) = bad_name.pointer_mut("/metadata/name") {
+            *slot = json!("bad/name");
+        }
         assert!(validate_assigned_pod(&bad_name, "worker").is_err());
         let mut bad_uid = test_pod("uid", None);
-        bad_uid["metadata"]["uid"] = json!("../bad");
+        if let Some(slot) = bad_uid.pointer_mut("/metadata/uid") {
+            *slot = json!("../bad");
+        }
         assert!(validate_assigned_pod(&bad_uid, "worker").is_err());
         assert!(pod_uids(std::slice::from_ref(&pod)).is_ok());
         assert!(pod_uids(&[pod.clone(), pod]).is_err());
@@ -1980,7 +1980,9 @@ mod tests {
     /// # Panics
     fn assigned_list() -> Value {
         let mut deleting = test_pod("gone", None);
-        deleting["metadata"]["deletionTimestamp"] = json!("2026-01-01T00:00:00Z");
+        if let Some(metadata) = deleting.get_mut("metadata").and_then(Value::as_object_mut) {
+            metadata.insert("deletionTimestamp".into(), json!("2026-01-01T00:00:00Z"));
+        }
         json!({"metadata":{"resourceVersion":"7"},"items":[test_pod("uid", None), deleting]})
     }
 
@@ -2125,7 +2127,9 @@ mod tests {
         .await;
         assert!(list_assigned_pods(&continuing.agent).await.is_err());
         let mut bad = test_pod("uid", None);
-        bad["spec"]["nodeName"] = json!("elsewhere");
+        if let Some(slot) = bad.pointer_mut("/spec/nodeName") {
+            *slot = json!("elsewhere");
+        }
         let foreign = fixture(
             "youki",
             &["youki"],
@@ -2298,10 +2302,19 @@ mod tests {
     async fn sync_forwards_container_and_sandbox_configuration() {
         let fixture = fixture("youki", &["youki"], vec![]).await;
         let mut pod = test_pod("cfg", None);
-        pod["spec"]["hostname"] = json!("custom-host");
-        pod["spec"]["containers"][0]["command"] = json!(["sh"]);
-        pod["spec"]["containers"][0]["args"] = json!(["-c", "true"]);
-        pod["spec"]["containers"][0]["workingDir"] = json!("/app");
+        if let Some(spec) = pod.get_mut("spec").and_then(Value::as_object_mut) {
+            spec.insert("hostname".into(), json!("custom-host"));
+            if let Some(container) = spec
+                .get_mut("containers")
+                .and_then(Value::as_array_mut)
+                .and_then(|containers| containers.first_mut())
+                .and_then(Value::as_object_mut)
+            {
+                container.insert("command".into(), json!(["sh"]));
+                container.insert("args".into(), json!(["-c", "true"]));
+                container.insert("workingDir".into(), json!("/app"));
+            }
+        }
         sync(&fixture, &pod, vec![]).await.unwrap();
         let state = fixture.state.lock().expect("fake cri state");
         let sandbox = state.sandbox_configs.first().expect("sandbox config");
@@ -2325,7 +2338,12 @@ mod tests {
     async fn sync_uses_restart_count_for_the_matching_container() {
         let fixture = fixture("youki", &["youki"], vec![]).await;
         let mut pod = test_pod("restart", None);
-        pod["status"] = json!({"containerStatuses":[{"name":"other","restartCount":9},{"name":"web","restartCount":2}]});
+        if let Some(map) = pod.as_object_mut() {
+            map.insert(
+                "status".into(),
+                json!({"containerStatuses":[{"name":"other","restartCount":9},{"name":"web","restartCount":2}]}),
+            );
+        }
         sync(&fixture, &pod, vec![]).await.unwrap();
         let state = fixture.state.lock().expect("fake cri state");
         let metadata = state
@@ -2352,7 +2370,11 @@ mod tests {
         let original_id;
         {
             let mut state = fixture.state.lock().expect("fake cri state");
-            let (sb, original) = state.containers[0].clone();
+            let (sb, original) = state
+                .containers
+                .first()
+                .cloned()
+                .expect("created container");
             original_id = original.id.clone();
             let mut foreign = original.clone();
             foreign.id = "foreign".into();
@@ -2379,7 +2401,15 @@ mod tests {
     async fn pull_stop_and_publish_fail_closed() {
         let fixture = fixture("youki", &["youki"], vec![]).await;
         let mut pod = test_pod("pull", None);
-        pod["spec"]["containers"][0]["imagePullPolicy"] = json!("Always");
+        if let Some(container) = pod
+            .get_mut("spec")
+            .and_then(|spec| spec.get_mut("containers"))
+            .and_then(Value::as_array_mut)
+            .and_then(|containers| containers.first_mut())
+            .and_then(Value::as_object_mut)
+        {
+            container.insert("imagePullPolicy".into(), json!("Always"));
+        }
         assert!(sync(&fixture, &pod, vec![]).await.is_err());
         assert!(stop(&fixture.cri, "container-1", &json!({})).await.is_err());
         let status = json!({"phase":"Running"});

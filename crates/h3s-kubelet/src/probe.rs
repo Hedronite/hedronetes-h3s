@@ -185,7 +185,7 @@ async fn tcp_check(address: IpAddr, port: u16) -> bool {
 fn http_url(address: IpAddr, port: u16, p: &Value) -> Result<reqwest::Url> {
     let endpoint = SocketAddr::new(address, port);
     let mut url = reqwest::Url::parse(&format!("http://{endpoint}/"))
-        .map_err(|_| invalid("invalid probe URL"))?;
+        .map_err(|error| crate::Error::Io(std::io::Error::other(error)))?;
     let path = p.at("httpGet").at("path").as_str().unwrap_or("/");
     if let Some((path, query)) = path.split_once('?') {
         url.set_path(path);
@@ -259,6 +259,7 @@ mod tests {
             }))
         }
     }
+    /// # Panics
     async fn probe_cri() -> (tempfile::TempDir, Cri, Arc<ProbeCri>) {
         let dir = tempfile::tempdir().expect("tempdir");
         let socket = dir.path().join("cri.sock");
@@ -282,8 +283,10 @@ mod tests {
             .expect("connect");
         (dir, cri, server)
     }
+    /// # Panics
     fn started() -> i64 {
-        (time::OffsetDateTime::now_utc().unix_timestamp_nanos() - 5_000_000_000) as i64
+        i64::try_from(time::OffsetDateTime::now_utc().unix_timestamp_nanos() - 5_000_000_000)
+            .expect("timestamp fits i64")
     }
 
     #[tokio::test]
@@ -466,7 +469,9 @@ mod tests {
         let (_dir, cri, _server) = probe_cri().await;
         let state = State::default();
         let started_ago = |nanos: i64| -> i64 {
-            (time::OffsetDateTime::now_utc().unix_timestamp_nanos() as i64) - nanos
+            i64::try_from(time::OffsetDateTime::now_utc().unix_timestamp_nanos())
+                .expect("timestamp fits i64")
+                - nanos
         };
         let delayed =
             json!({"readinessProbe":{"exec":{"command":["true"]},"initialDelaySeconds":60}});
