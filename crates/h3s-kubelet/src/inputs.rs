@@ -4,73 +4,177 @@ use base64::{engine::general_purpose::STANDARD, Engine};
 use h3s_cri::v1::KeyValue;
 use reqwest::Method;
 use serde_json::Value;
-use std::collections::BTreeMap;
-pub(super) async fn data(
-    agent: &Agent,
-    ns: &str,
-    kind: &str,
-    name: &str,
-    optional: bool,
-    binary: bool,
-) -> Result<BTreeMap<String, Vec<u8>>> {
-    if !pod::safe_component(name) {
-        return Err(invalid("invalid referenced object name"));
-    }
-    let (code, v) = agent
-        .request(
-            Method::GET,
-            &format!("api/v1/namespaces/{ns}/{kind}/{name}"),
-            None,
-        )
-        .await?;
-    if code == 404 && optional {
-        return Ok(BTreeMap::new());
-    }
-    if code != 200 {
-        return Err(crate::Error::Status(code));
-    }
-    decode_data(&v, kind == "secrets", binary)
+use sha2::{Digest, Sha256};
+use std::{collections::BTreeMap, time::Duration};
+const INPUT_REFRESH: Duration = Duration::from_secs(300);
+const TOKEN_REFRESH: Duration = Duration::from_secs(2400);
+trait ValueAt {
+    fn at(&self, key: &str) -> &Value;
 }
-/// The local directory a bound claim's volume publishes. Only the API's own
-/// local-path provisioner publishes one, so an unbound claim fails here.
-pub(super) async fn claim(agent: &Agent, ns: &str, claim: &str) -> Result<String> {
-    if !pod::safe_component(ns) || !pod::safe_component(claim) {
-        return Err(invalid("invalid claim reference"));
+impl ValueAt for Value {
+    fn at(&self, key: &str) -> &Value {
+        self.get(key).unwrap_or(&Value::Null)
     }
-    let (code, v) = agent
-        .request(
-            Method::GET,
-            &format!("api/v1/namespaces/{ns}/persistentvolumeclaims/{claim}"),
-            None,
-        )
-        .await?;
-    if code != 200 {
-        return Err(crate::Error::Status(code));
+}
+pub(super) struct DataSpec<'a> {
+    pub(super) namespace: &'a str,
+    pub(super) kind: &'a str,
+    pub(super) name: &'a str,
+    pub(super) scope: &'a str,
+    pub(super) optional: bool,
+    pub(super) binary: bool,
+}
+fn cached_path(agent: &Agent, key: &str) -> Option<String> {
+    let cached = agent.cached_input(key, INPUT_REFRESH)?;
+    cached
+        .get("path")
+        .and_then(|value| std::str::from_utf8(value).ok())
+        .map(str::to_owned)
+}
+fn store_path(agent: &Agent, key: String, path: &str) {
+    agent.store_input(
+        key,
+        BTreeMap::from([("path".to_owned(), path.as_bytes().to_vec())]),
+    );
+}
+/// # Errors
+pub(crate) fn input_scope(p: &Value) -> Result<String> {
+    let uid = pod::text(p.at("metadata"), "uid")?;
+    let fingerprint = format!("{:x}", Sha256::digest(p.at("spec").to_string().as_bytes()));
+    Ok(format!("{uid}:{fingerprint}"))
+}
+/// # Errors
+fn validate_data_spec(spec: &DataSpec<'_>) -> Result<()> {
+    if pod::safe_component(spec.name) {
+        Ok(())
+    } else {
+        Err(invalid("invalid referenced object name"))
     }
-    let volume = v["spec"]["volumeName"]
+}
+fn data_key(spec: &DataSpec<'_>) -> String {
+    format!(
+        "{}:{}:{}:{}:{}:{}",
+        spec.scope, spec.namespace, spec.kind, spec.name, spec.optional, spec.binary
+    )
+}
+fn optional_missing(code: u16, optional: bool) -> Option<BTreeMap<String, Vec<u8>>> {
+    (code == 404 && optional).then(BTreeMap::new)
+}
+/// # Errors
+fn ensure_data_success(code: u16) -> Result<()> {
+    if code == 200 {
+        Ok(())
+    } else {
+        Err(crate::Error::Status(code))
+    }
+}
+/// # Errors
+async fn fetch_data(
+    agent: &Agent,
+    spec: &DataSpec<'_>,
+    key: String,
+) -> Result<BTreeMap<String, Vec<u8>>> {
+    let path = format!(
+        "api/v1/namespaces/{}/{}/{}",
+        spec.namespace, spec.kind, spec.name
+    );
+    let (code, v) = agent.request(Method::GET, &path, None).await?;
+    if let Some(empty) = optional_missing(code, spec.optional) {
+        return Ok(empty);
+    }
+    ensure_data_success(code)?;
+    let decoded = decode_data(&v, spec.kind == "secrets", spec.binary)?;
+    agent.store_input(key, decoded.clone());
+    Ok(decoded)
+}
+/// # Errors
+pub(super) async fn data(agent: &Agent, spec: DataSpec<'_>) -> Result<BTreeMap<String, Vec<u8>>> {
+    validate_data_spec(&spec)?;
+    let key = data_key(&spec);
+    if let Some(cached) = agent.cached_input(&key, INPUT_REFRESH) {
+        return Ok(cached);
+    }
+    fetch_data(agent, &spec, key).await
+}
+/// # Errors
+fn ensure_claim_ref(ns: &str, claim: &str) -> Result<()> {
+    if pod::safe_component(ns) && pod::safe_component(claim) {
+        Ok(())
+    } else {
+        Err(invalid("invalid claim reference"))
+    }
+}
+/// # Errors
+fn ensure_claim_success(code: u16) -> Result<()> {
+    if code == 200 {
+        Ok(())
+    } else {
+        Err(crate::Error::Status(code))
+    }
+}
+/// # Errors
+fn volume_binding(v: &Value) -> Result<String> {
+    v.at("spec")
+        .at("volumeName")
         .as_str()
         .filter(|v| pod::safe_component(v))
-        .ok_or_else(|| invalid("the claim is not bound to a volume"))?;
-    let (code, volume) = agent
-        .request(
-            Method::GET,
-            &format!("api/v1/persistentvolumes/{volume}"),
-            None,
-        )
-        .await?;
-    if code != 200 {
-        return Err(crate::Error::Status(code));
-    }
-    if volume["spec"]["local"].is_null() {
-        return Err(invalid(
+        .map(str::to_owned)
+        .ok_or_else(|| invalid("the claim is not bound to a volume"))
+}
+/// # Errors
+fn ensure_local_volume(volume: &Value) -> Result<()> {
+    if volume.at("spec").at("local").is_null() {
+        Err(invalid(
             "only local volumes are mounted by the native kubelet",
-        ));
+        ))
+    } else {
+        Ok(())
     }
-    volume["spec"]["local"]["path"]
+}
+/// # Errors
+fn local_volume_path(volume: &Value) -> Result<String> {
+    volume
+        .at("spec")
+        .at("local")
+        .at("path")
         .as_str()
         .filter(|p| p.starts_with('/') && p.len() <= 4096 && !p.contains(".."))
         .map(str::to_owned)
         .ok_or_else(|| invalid("invalid local volume path"))
+}
+/// # Errors
+async fn bound_volume(agent: &Agent, ns: &str, claim: &str) -> Result<String> {
+    let claim_path = format!("api/v1/namespaces/{ns}/persistentvolumeclaims/{claim}");
+    let (code, v) = agent.request(Method::GET, &claim_path, None).await?;
+    ensure_claim_success(code)?;
+    volume_binding(&v)
+}
+/// # Errors
+async fn local_volume(agent: &Agent, volume_name: &str) -> Result<Value> {
+    let path = format!("api/v1/persistentvolumes/{volume_name}");
+    let (code, volume) = agent.request(Method::GET, &path, None).await?;
+    ensure_claim_success(code)?;
+    ensure_local_volume(&volume)?;
+    Ok(volume)
+}
+/// # Errors
+async fn fetch_claim_path(agent: &Agent, ns: &str, claim: &str, key: &str) -> Result<String> {
+    let volume_name = bound_volume(agent, ns, claim).await?;
+    let volume = local_volume(agent, &volume_name).await?;
+    let path = local_volume_path(&volume)?;
+    store_path(agent, key.to_owned(), &path);
+    Ok(path)
+}
+/// The local directory a bound claim's volume publishes. Only the API's own
+/// local-path provisioner publishes one, so an unbound claim fails here.
+/// # Errors
+pub(super) async fn claim(agent: &Agent, ns: &str, claim: &str, scope: &str) -> Result<String> {
+    ensure_claim_ref(ns, claim)?;
+    let key = format!("{scope}:claim:{ns}:{claim}");
+    if let Some(path) = cached_path(agent, &key) {
+        return Ok(path);
+    }
+    fetch_claim_path(agent, ns, claim, &key).await
 }
 
 /// Build a TokenRequest body; omitted audiences let Kubernetes/GKE use its
@@ -97,6 +201,7 @@ fn token_request_body(agent: &Agent, pod_name: &str, uid: &str) -> Value {
 }
 
 /// A bound token for this Pod, minted through the API as the node identity.
+/// # Errors
 pub(super) async fn token(
     agent: &Agent,
     ns: &str,
@@ -111,6 +216,10 @@ pub(super) async fn token(
     {
         return Err(invalid("invalid token subject"));
     }
+    let key = format!("{ns}:{account}:{pod_name}:{uid}:{:?}", agent.token_audience);
+    if let Some(token) = agent.cached_token(&key, TOKEN_REFRESH) {
+        return Ok(token);
+    }
     let body = token_request_body(agent, pod_name, uid);
     let (code, v) = agent
         .request(
@@ -122,11 +231,15 @@ pub(super) async fn token(
     if !matches!(code, 200 | 201) {
         return Err(crate::Error::Status(code));
     }
-    v["status"]["token"]
+    let token = v
+        .at("status")
+        .at("token")
         .as_str()
         .filter(|t| !t.is_empty())
         .map(str::to_owned)
-        .ok_or_else(|| invalid("the API returned no token"))
+        .ok_or_else(|| invalid("the API returned no token"))?;
+    agent.store_token(key, token.clone());
+    Ok(token)
 }
 fn decode_data(v: &Value, secret: bool, binary: bool) -> Result<BTreeMap<String, Vec<u8>>> {
     let mut out = BTreeMap::new();
@@ -164,100 +277,259 @@ fn env_name(s: &str) -> bool {
         && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
         && !s.as_bytes()[0].is_ascii_digit()
 }
+/// # Errors
 fn env_value(bytes: Vec<u8>) -> Result<String> {
     String::from_utf8(bytes)
         .ok()
         .filter(|s| !s.contains('\0'))
         .ok_or_else(|| invalid("environment data must be UTF-8 without NUL"))
 }
-pub async fn env(agent: &Agent, p: &Value, c: &Value) -> Result<Vec<KeyValue>> {
-    let ns = pod::text(&p["metadata"], "namespace")?;
-    let mut vars = BTreeMap::new();
-    for source in c["envFrom"].as_array().into_iter().flatten() {
-        pod::fields(source, &["prefix", "configMapRef", "secretRef"])?;
-        let (key, kind) = if source["secretRef"].is_null() {
-            ("configMapRef", "configmaps")
-        } else {
-            ("secretRef", "secrets")
-        };
-        if !source["secretRef"].is_null() && !source["configMapRef"].is_null() {
-            return Err(invalid("ambiguous environment reference"));
-        }
-        pod::fields(&source[key], &["name", "optional"])?;
-        for (name, value) in data(
-            agent,
-            ns,
+/// # Errors
+fn ref_kind(source: &Value) -> Result<(&'static str, &'static str)> {
+    let secret = !source.at("secretRef").is_null();
+    let config = !source.at("configMapRef").is_null();
+    if secret && config {
+        return Err(invalid("ambiguous environment reference"));
+    }
+    if secret {
+        Ok(("secretRef", "secrets"))
+    } else {
+        Ok(("configMapRef", "configmaps"))
+    }
+}
+/// # Errors
+fn env_ref(source: &Value) -> Result<(&'static str, &'static str)> {
+    pod::fields(source, &["prefix", "configMapRef", "secretRef"])?;
+    let (key, kind) = ref_kind(source)?;
+    pod::fields(&source[key], &["name", "optional"])?;
+    Ok((key, kind))
+}
+/// # Errors
+async fn env_data(
+    agent: &Agent,
+    context: (&str, &str),
+    source: &Value,
+    key: &str,
+    kind: &str,
+) -> Result<BTreeMap<String, Vec<u8>>> {
+    let (ns, scope) = context;
+    let name = pod::text(&source[key], "name")?;
+    data(
+        agent,
+        DataSpec {
+            namespace: ns,
             kind,
-            pod::text(&source[key], "name")?,
-            source[key]["optional"] == true,
-            false,
-        )
-        .await?
-        {
-            let name = format!("{}{name}", source["prefix"].as_str().unwrap_or(""));
-            if env_name(&name) {
-                vars.insert(name, env_value(value)?);
-            }
+            name,
+            scope,
+            optional: source[key].at("optional") == true,
+            binary: false,
+        },
+    )
+    .await
+}
+/// # Errors
+fn apply_env_values(
+    source: &Value,
+    values: BTreeMap<String, Vec<u8>>,
+    vars: &mut BTreeMap<String, String>,
+) -> Result<()> {
+    for (name, value) in values {
+        let name = format!("{}{name}", source.at("prefix").as_str().unwrap_or(""));
+        if env_name(&name) {
+            vars.insert(name, env_value(value)?);
         }
     }
-    for e in c["env"].as_array().into_iter().flatten() {
-        let name = pod::text(e, "name")?;
-        if !env_name(name) {
-            return Err(invalid("unsupported environment name"));
+    Ok(())
+}
+/// # Errors
+async fn env_source(
+    agent: &Agent,
+    context: (&str, &str),
+    source: &Value,
+    vars: &mut BTreeMap<String, String>,
+) -> Result<()> {
+    let (key, kind) = env_ref(source)?;
+    let values = env_data(agent, context, source, key, kind).await?;
+    apply_env_values(source, values, vars)
+}
+/// # Errors
+fn field_path(source: &Value) -> Result<&str> {
+    pod::fields(source.at("fieldRef"), &["fieldPath", "apiVersion"])?;
+    Ok(pod::text(source.at("fieldRef"), "fieldPath")?)
+}
+/// # Errors
+fn pod_name(pod: &Value) -> Result<String> {
+    Ok(pod::text(pod.at("metadata"), "name")?.into())
+}
+/// # Errors
+fn pod_uid_string(pod: &Value) -> Result<String> {
+    Ok(pod::text(pod.at("metadata"), "uid")?.into())
+}
+/// # Errors
+fn metadata_field(field: &str, pod: &Value) -> Result<String> {
+    if field == "metadata.name" {
+        return pod_name(pod);
+    }
+    if field == "metadata.uid" {
+        return pod_uid_string(pod);
+    }
+    Err(invalid("unsupported downward API field"))
+}
+/// # Errors
+fn field_value(field: &str, agent: &Agent, pod: &Value, ns: &str) -> Result<String> {
+    if field == "metadata.namespace" {
+        return Ok(ns.into());
+    }
+    if field == "spec.nodeName" {
+        return Ok(agent.name.clone());
+    }
+    metadata_field(field, pod)
+}
+/// # Errors
+fn downward_value(agent: &Agent, pod: &Value, ns: &str, source: &Value) -> Result<String> {
+    let field = field_path(source)?;
+    field_value(field, agent, pod, ns)
+}
+fn key_ref_kind(source: &Value) -> (&Value, &'static str) {
+    if source.at("secretKeyRef").is_null() {
+        (source.at("configMapKeyRef"), "configmaps")
+    } else {
+        (source.at("secretKeyRef"), "secrets")
+    }
+}
+/// # Errors
+fn key_ref(source: &Value) -> Result<(&Value, &'static str)> {
+    let (item, kind) = key_ref_kind(source);
+    pod::fields(item, &["name", "key", "optional"])?;
+    Ok((item, kind))
+}
+fn optional_key(source: &Value) -> bool {
+    source.at("optional") == true
+}
+/// # Errors
+fn missing_key(source: &Value) -> Result<Option<String>> {
+    if optional_key(source) {
+        Ok(None)
+    } else {
+        Err(invalid("referenced environment key is missing"))
+    }
+}
+/// # Errors
+fn key_value(source: &Value, mut values: BTreeMap<String, Vec<u8>>) -> Result<Option<String>> {
+    let key = pod::text(source, "key")?;
+    match values.remove(key) {
+        Some(v) => Ok(Some(env_value(v)?)),
+        None => missing_key(source),
+    }
+}
+/// # Errors
+async fn key_ref_value(
+    agent: &Agent,
+    context: (&str, &str),
+    source: &Value,
+) -> Result<Option<String>> {
+    let (item, kind) = key_ref(source)?;
+    let (ns, scope) = context;
+    let name = pod::text(item, "name")?;
+    let values = data(
+        agent,
+        DataSpec {
+            namespace: ns,
+            kind,
+            name,
+            scope,
+            optional: optional_key(item),
+            binary: false,
+        },
+    )
+    .await?;
+    key_value(item, values)
+}
+/// # Errors
+async fn value_source(
+    agent: &Agent,
+    pod: &Value,
+    context: (&str, &str),
+    source: &Value,
+) -> Result<Option<String>> {
+    pod::fields(source, &["configMapKeyRef", "secretKeyRef", "fieldRef"])?;
+    if ["configMapKeyRef", "secretKeyRef", "fieldRef"]
+        .iter()
+        .filter(|k| source.get(*k).is_some_and(|v| !v.is_null()))
+        .count()
+        != 1
+    {
+        return Err(invalid("invalid environment value source"));
+    }
+    if source.at("fieldRef").is_null() {
+        key_ref_value(agent, context, source).await
+    } else {
+        downward_value(agent, pod, context.0, source).map(Some)
+    }
+}
+fn ambiguous_env_value(e: &Value) -> bool {
+    !e.at("valueFrom").is_null() && e.at("value").as_str().is_some_and(|s| !s.is_empty())
+}
+/// # Errors
+fn env_entry_name(e: &Value) -> Result<String> {
+    let name = pod::text(e, "name")?;
+    if !env_name(name) {
+        return Err(invalid("unsupported environment name"));
+    }
+    if ambiguous_env_value(e) {
+        return Err(invalid("ambiguous environment value"));
+    }
+    Ok(name.into())
+}
+/// # Errors
+fn check_env_nul(value: String) -> Result<String> {
+    if value.contains('\0') {
+        Err(invalid("environment value contains NUL"))
+    } else {
+        Ok(value)
+    }
+}
+/// # Errors
+async fn entry_value(
+    agent: &Agent,
+    pod: &Value,
+    context: (&str, &str),
+    vars: &BTreeMap<String, String>,
+    e: &Value,
+) -> Result<Option<String>> {
+    if e.at("valueFrom").is_null() {
+        return Ok(Some(expand(e.at("value").as_str().unwrap_or(""), vars)));
+    }
+    value_source(agent, pod, context, e.at("valueFrom")).await
+}
+/// # Errors
+async fn env_entry(
+    agent: &Agent,
+    pod: &Value,
+    context: (&str, &str),
+    vars: &BTreeMap<String, String>,
+    e: &Value,
+) -> Result<Option<(String, String)>> {
+    let name = env_entry_name(e)?;
+    let Some(value) = entry_value(agent, pod, context, vars, e).await? else {
+        return Ok(None);
+    };
+    let value = check_env_nul(value)?;
+    Ok(Some((name, value)))
+}
+/// # Errors
+pub async fn env(agent: &Agent, p: &Value, c: &Value) -> Result<Vec<KeyValue>> {
+    let ns = pod::text(p.at("metadata"), "namespace")?;
+    let scope = input_scope(p)?;
+    let context = (ns, scope.as_str());
+    let mut vars = BTreeMap::new();
+    for source in c.at("envFrom").as_array().into_iter().flatten() {
+        env_source(agent, context, source, &mut vars).await?;
+    }
+    for e in c.at("env").as_array().into_iter().flatten() {
+        if let Some((name, value)) = env_entry(agent, p, context, &vars, e).await? {
+            vars.insert(name, value);
         }
-        if !e["valueFrom"].is_null() && e["value"].as_str().is_some_and(|s| !s.is_empty()) {
-            return Err(invalid("ambiguous environment value"));
-        }
-        let value = if e["valueFrom"].is_null() {
-            expand(e["value"].as_str().unwrap_or(""), &vars)
-        } else {
-            let source = &e["valueFrom"];
-            pod::fields(source, &["configMapKeyRef", "secretKeyRef", "fieldRef"])?;
-            if ["configMapKeyRef", "secretKeyRef", "fieldRef"]
-                .iter()
-                .filter(|k| !source[**k].is_null())
-                .count()
-                != 1
-            {
-                return Err(invalid("invalid environment value source"));
-            }
-            if !source["fieldRef"].is_null() {
-                pod::fields(&source["fieldRef"], &["fieldPath", "apiVersion"])?;
-                match pod::text(&source["fieldRef"], "fieldPath")? {
-                    "metadata.name" => pod::text(&p["metadata"], "name")?.into(),
-                    "metadata.namespace" => ns.into(),
-                    "metadata.uid" => pod::text(&p["metadata"], "uid")?.into(),
-                    "spec.nodeName" => agent.name.clone(),
-                    _ => return Err(invalid("unsupported downward API field")),
-                }
-            } else {
-                let (key, kind) = if source["secretKeyRef"].is_null() {
-                    ("configMapKeyRef", "configmaps")
-                } else {
-                    ("secretKeyRef", "secrets")
-                };
-                let source = &source[key];
-                pod::fields(source, &["name", "key", "optional"])?;
-                let mut values = data(
-                    agent,
-                    ns,
-                    kind,
-                    pod::text(source, "name")?,
-                    source["optional"] == true,
-                    false,
-                )
-                .await?;
-                match values.remove(pod::text(source, "key")?) {
-                    Some(v) => env_value(v)?,
-                    None if source["optional"] == true => continue,
-                    None => return Err(invalid("referenced environment key is missing")),
-                }
-            }
-        };
-        if value.contains('\0') {
-            return Err(invalid("environment value contains NUL"));
-        }
-        vars.insert(name.into(), value);
     }
     Ok(vars
         .into_iter()
@@ -303,7 +575,6 @@ pub fn expand(value: &str, vars: &BTreeMap<String, String>) -> String {
     }
     out
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -313,9 +584,12 @@ mod tests {
         let env = decode_data(&v, false, false).unwrap();
         assert_eq!(env.len(), 1);
         let files = decode_data(&v, false, true).unwrap();
-        assert_eq!(files["bytes"], [0, 255]);
+        assert_eq!(files.get("bytes"), Some(&vec![0, 255]));
         let v = serde_json::json!({"data":{"bytes":"AP8="}});
-        assert_eq!(decode_data(&v, true, true).unwrap()["bytes"], [0, 255]);
+        assert_eq!(
+            decode_data(&v, true, true).unwrap().get("bytes"),
+            Some(&vec![0, 255])
+        );
         assert!(decode_data(
             &serde_json::json!({"data":{"bytes":"invalid base64"}}),
             true,
@@ -376,5 +650,67 @@ mod tests {
             body.pointer("/spec/audiences"),
             Some(&serde_json::json!(["https://issuer.example/cluster"]))
         );
+    }
+    #[test]
+    /// # Panics
+    fn cache_and_validation_helpers_cover_success_and_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let client = reqwest::Client::builder()
+            .https_only(true)
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap();
+        let agent = crate::test_agent(dir.path(), None, client).unwrap();
+        let spec = DataSpec {
+            namespace: "default",
+            kind: "configmaps",
+            name: "good",
+            scope: "scope",
+            optional: false,
+            binary: false,
+        };
+        assert!(validate_data_spec(&spec).is_ok());
+        let bad = DataSpec {
+            name: "bad/name",
+            ..spec
+        };
+        assert!(validate_data_spec(&bad).is_err());
+        assert!(data_key(&spec).contains(":configmaps:good:"));
+        assert!(optional_missing(404, true).is_some());
+        assert!(optional_missing(404, false).is_none());
+        assert!(ensure_data_success(200).is_ok());
+        assert!(ensure_data_success(500).is_err());
+        store_path(&agent, "k".into(), "/tmp/path");
+        assert_eq!(cached_path(&agent, "k").as_deref(), Some("/tmp/path"));
+        assert!(cached_path(&agent, "missing").is_none());
+        assert!(ensure_claim_ref("default", "claim").is_ok());
+        assert!(ensure_claim_ref("bad/ns", "claim").is_err());
+        assert!(ensure_claim_success(200).is_ok());
+        assert!(ensure_claim_success(404).is_err());
+        assert_eq!(
+            volume_binding(&serde_json::json!({"spec":{"volumeName":"pv-1"}})).unwrap(),
+            "pv-1"
+        );
+        assert!(volume_binding(&serde_json::json!({"spec":{"volumeName":"bad/name"}})).is_err());
+        assert!(ensure_local_volume(&serde_json::json!({"spec":{"local":{}}})).is_ok());
+        assert!(ensure_local_volume(&serde_json::json!({"spec":{}})).is_err());
+        assert_eq!(
+            local_volume_path(&serde_json::json!({"spec":{"local":{"path":"/data"}}})).unwrap(),
+            "/data"
+        );
+        assert!(local_volume_path(&serde_json::json!({"spec":{"local":{"path":"rel"}}})).is_err());
+        assert!(env_name("A_B"));
+        assert!(!env_name("1A"));
+    }
+
+    #[test]
+    /// # Panics
+    fn input_scope_binds_uid_and_spec_fingerprint() {
+        let a = serde_json::json!({"metadata":{"uid":"u1"},"spec":{"containers":[]}});
+        let b = serde_json::json!({"metadata":{"uid":"u1"},"spec":{"containers":[{"name":"web"}]}});
+        let scope = input_scope(&a).unwrap();
+        assert!(scope.starts_with("u1:"));
+        assert_ne!(scope, input_scope(&b).unwrap());
     }
 }
