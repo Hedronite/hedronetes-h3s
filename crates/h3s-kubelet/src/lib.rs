@@ -20,6 +20,7 @@ pub mod runtime_class;
 mod servers;
 mod service;
 mod volumes;
+mod watch;
 use h3s_api::endpoint::EndpointSelector;
 use h3s_api::{JoinRequest, JoinResponse};
 use h3s_auth::bootstrap::{random_secret, valid_password, valid_token};
@@ -29,13 +30,13 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use servers::{failover_request, retryable_method, Endpoints};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashMap},
     fs,
     io::Read,
     net::IpAddr,
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 pub const CRATE_NAME: &str = env!("CARGO_PKG_NAME");
@@ -111,6 +112,14 @@ struct Enrollment {
     password: String,
     certificate_pem: Option<String>,
 }
+pub(crate) struct CachedInput {
+    pub(crate) value: BTreeMap<String, Vec<u8>>,
+    pub(crate) at: Instant,
+}
+pub(crate) struct CachedToken {
+    pub(crate) value: String,
+    pub(crate) at: Instant,
+}
 pub struct Agent {
     _lock: fs::File,
     client: Client,
@@ -130,6 +139,9 @@ pub struct Agent {
     join_mode: JoinMode,
     node_labels: BTreeMap<String, String>,
     token_audience: Option<String>,
+    capacity_cache: capacity::Cache,
+    pub(crate) input_cache: Mutex<HashMap<String, CachedInput>>,
+    pub(crate) token_cache: Mutex<HashMap<String, CachedToken>>,
 }
 fn invalid(message: &'static str) -> Error {
     Error::Configuration(message)
@@ -315,6 +327,9 @@ async fn connect_kubeconfig(config: Config) -> Result<Agent> {
         join_mode: JoinMode::Kubeconfig,
         node_labels: config.node_labels,
         token_audience: config.token_audience,
+        capacity_cache: capacity::Cache::default(),
+        input_cache: Mutex::new(HashMap::new()),
+        token_cache: Mutex::new(HashMap::new()),
     })
 }
 impl Agent {
@@ -464,9 +479,52 @@ impl Agent {
             join_mode: JoinMode::H3s,
             node_labels: config.node_labels,
             token_audience: config.token_audience,
+            capacity_cache: capacity::Cache::default(),
+            input_cache: Mutex::new(HashMap::new()),
+            token_cache: Mutex::new(HashMap::new()),
         })
     }
 
+    pub(crate) fn cached_input(
+        &self,
+        key: &str,
+        ttl: Duration,
+    ) -> Option<BTreeMap<String, Vec<u8>>> {
+        let cache = self.input_cache.lock().ok()?;
+        cache
+            .get(key)
+            .filter(|entry| entry.at.elapsed() < ttl)
+            .map(|entry| entry.value.clone())
+    }
+    pub(crate) fn store_input(&self, key: String, value: BTreeMap<String, Vec<u8>>) {
+        if let Ok(mut cache) = self.input_cache.lock() {
+            cache.insert(
+                key,
+                CachedInput {
+                    value,
+                    at: Instant::now(),
+                },
+            );
+        }
+    }
+    pub(crate) fn cached_token(&self, key: &str, ttl: Duration) -> Option<String> {
+        let cache = self.token_cache.lock().ok()?;
+        cache
+            .get(key)
+            .filter(|entry| entry.at.elapsed() < ttl)
+            .map(|entry| entry.value.clone())
+    }
+    pub(crate) fn store_token(&self, key: String, value: String) {
+        if let Ok(mut cache) = self.token_cache.lock() {
+            cache.insert(
+                key,
+                CachedToken {
+                    value,
+                    at: Instant::now(),
+                },
+            );
+        }
+    }
     /// Request a bound ServiceAccount token for a Pod assigned to this node.
     ///
     /// # Errors
@@ -577,7 +635,7 @@ impl Agent {
             .as_array_mut()
             .expect("condition array")
             .extend(other_conditions);
-        if let Some((capacity, allocatable)) = capacity::observe() {
+        if let Some((capacity, allocatable)) = self.capacity_cache.observe().await {
             node["status"]["capacity"] = capacity;
             node["status"]["allocatable"] = allocatable;
         }
@@ -721,11 +779,79 @@ impl Agent {
         let Some(runtime) = &self.runtime else {
             return std::future::pending::<()>().await;
         };
+        let (tx, mut rx) = tokio::sync::mpsc::channel(64);
+        let mut queue = watch::WorkQueue::default();
+        let mut tick = tokio::time::interval(Duration::from_secs(30));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        tick.tick().await;
+        let mut task: Option<tokio::task::JoinHandle<()>> = None;
         loop {
-            if let Err(error) = runtime.sweep(self).await {
+            let Some(revision) = self.full_sweep(runtime).await else {
+                continue;
+            };
+            self.ensure_watch(&revision, &tx, &mut task);
+            self.watch_session(runtime, &mut rx, &mut queue, &mut task, &mut tick)
+                .await;
+        }
+    }
+    async fn full_sweep(&self, runtime: &runtime::Runtime) -> Option<String> {
+        match runtime.sweep(self).await {
+            Ok(()) => Some(runtime.pod_revision()),
+            Err(error) => {
                 eprintln!("h3s Pod reconciliation: {error}; retrying");
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                None
             }
-            tokio::time::sleep(Duration::from_secs(2)).await;
+        }
+    }
+    fn ensure_watch(
+        &self,
+        revision: &str,
+        tx: &tokio::sync::mpsc::Sender<watch::Message>,
+        task: &mut Option<tokio::task::JoinHandle<()>>,
+    ) {
+        if task.is_some() {
+            return;
+        }
+        if let Some(endpoint) = self.endpoints.first().cloned() {
+            let client = self.client.clone();
+            let node = self.name.clone();
+            let sender = tx.clone();
+            let revision = revision.to_owned();
+            *task = Some(tokio::spawn(async move {
+                watch::watch_pods(&client, &endpoint, &node, &revision, &sender).await;
+            }));
+        }
+    }
+    async fn watch_session(
+        &self,
+        runtime: &runtime::Runtime,
+        rx: &mut tokio::sync::mpsc::Receiver<watch::Message>,
+        queue: &mut watch::WorkQueue,
+        task: &mut Option<tokio::task::JoinHandle<()>>,
+        tick: &mut tokio::time::Interval,
+    ) {
+        loop {
+            tokio::select! {
+                _ = tick.tick() => {
+                    abort_watch(task);
+                    return;
+                }
+                message = rx.recv() => {
+                    let Some(first) = message else {
+                        abort_watch(task);
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                        return;
+                    };
+                    let relist = handle_watch_message(first, queue) || drain_watch(rx, queue);
+                    if relist {
+                        queue.clear();
+                        abort_watch(task);
+                        return;
+                    }
+                    apply_watch_queue(runtime, self, queue).await;
+                }
+            }
         }
     }
     /// Run the optional native Service proxy until it fails or the agent stops.
@@ -755,6 +881,49 @@ impl Agent {
         )
         .await?;
         Ok(())
+    }
+}
+fn handle_watch_message(message: watch::Message, queue: &mut watch::WorkQueue) -> bool {
+    match message {
+        watch::Message::Changed { uid, pod } => queue.enqueue(&uid, Some(pod)),
+        watch::Message::Deleted { uid } => queue.enqueue(&uid, None),
+        watch::Message::Bookmark(_) => {}
+        watch::Message::Relist => return true,
+    }
+    false
+}
+fn abort_watch(task: &mut Option<tokio::task::JoinHandle<()>>) {
+    if let Some(handle) = task.take() {
+        handle.abort();
+    }
+}
+fn drain_watch(
+    rx: &mut tokio::sync::mpsc::Receiver<watch::Message>,
+    queue: &mut watch::WorkQueue,
+) -> bool {
+    let mut relist = false;
+    while let Ok(extra) = rx.try_recv() {
+        relist |= handle_watch_message(extra, queue);
+    }
+    relist
+}
+async fn apply_watch_queue(
+    runtime: &runtime::Runtime,
+    agent: &Agent,
+    queue: &mut watch::WorkQueue,
+) {
+    for (uid, pod) in queue.drain() {
+        reconcile_watched(runtime, agent, &uid, pod.as_ref()).await;
+    }
+}
+async fn reconcile_watched(
+    runtime: &runtime::Runtime,
+    agent: &Agent,
+    uid: &str,
+    pod: Option<&serde_json::Value>,
+) {
+    if let Err(error) = runtime.reconcile_watched(agent, uid, pod).await {
+        eprintln!("h3s Pod {uid}: {error}; retrying");
     }
 }
 fn now() -> String {
@@ -807,6 +976,9 @@ pub(crate) fn test_agent(
         join_mode: JoinMode::H3s,
         node_labels: BTreeMap::new(),
         token_audience: None,
+        capacity_cache: capacity::Cache::default(),
+        input_cache: Mutex::new(HashMap::new()),
+        token_cache: Mutex::new(HashMap::new()),
     })
 }
 
@@ -1176,5 +1348,77 @@ mod tests {
             samples.len() > 1,
             "clock advances across samples: {samples:?}"
         );
+    }
+    #[tokio::test]
+    /// # Panics
+    async fn watch_helpers_enqueue_drain_and_relist() {
+        let mut queue = watch::WorkQueue::default();
+        let pod = json!({"metadata":{"uid":"pod-1"}});
+        assert!(!handle_watch_message(
+            watch::Message::Changed {
+                uid: "pod-1".into(),
+                pod
+            },
+            &mut queue
+        ));
+        assert!(!handle_watch_message(
+            watch::Message::Deleted {
+                uid: "pod-2".into()
+            },
+            &mut queue
+        ));
+        assert!(!handle_watch_message(
+            watch::Message::Bookmark("7".into()),
+            &mut queue
+        ));
+        assert!(handle_watch_message(watch::Message::Relist, &mut queue));
+        let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+        tx.send(watch::Message::Deleted {
+            uid: "pod-3".into(),
+        })
+        .await
+        .expect("send delete");
+        assert!(!drain_watch(&mut rx, &mut queue));
+        tx.send(watch::Message::Relist).await.expect("send relist");
+        assert!(drain_watch(&mut rx, &mut queue));
+        assert_eq!(queue.drain().len(), 3);
+    }
+
+    #[tokio::test]
+    /// # Panics
+    async fn ensure_watch_requires_endpoint_and_aborts_started_task() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let client = client().expect("client");
+        let (tx, _rx) = tokio::sync::mpsc::channel(8);
+        let mut task = None;
+        let agent = test_agent(dir.path(), None, client.clone()).expect("agent");
+        agent.ensure_watch("7", &tx, &mut task);
+        assert!(task.is_none(), "missing endpoint skips watch task");
+        let agent = test_agent(dir.path(), Some("https://127.0.0.1:1/"), client).expect("agent");
+        agent.ensure_watch("7", &tx, &mut task);
+        assert!(task.is_some(), "endpoint spawns watch task");
+        agent.ensure_watch("7", &tx, &mut task);
+        abort_watch(&mut task);
+        assert!(task.is_none());
+    }
+
+    #[tokio::test]
+    /// # Panics
+    async fn apply_watch_queue_reports_runtime_errors() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().join("pods");
+        let runtime = runtime::Runtime::new(
+            "unix:///tmp/h3s-missing-g3-queue.sock".into(),
+            root,
+            None,
+            "youki".into(),
+        )
+        .expect("runtime");
+        let client = client().expect("client");
+        let agent = test_agent(dir.path(), None, client).expect("agent");
+        let mut queue = watch::WorkQueue::default();
+        queue.enqueue("pod-1", None);
+        apply_watch_queue(&runtime, &agent, &mut queue).await;
+        assert!(queue.drain().is_empty());
     }
 }

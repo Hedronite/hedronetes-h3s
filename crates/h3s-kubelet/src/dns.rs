@@ -5,25 +5,41 @@ use serde_json::Value;
 use std::{
     io::Read,
     net::{IpAddr, Ipv4Addr},
+    path::{Path, PathBuf},
+    sync::Mutex,
+    time::{Duration, Instant},
 };
+const RESOLVER_REFRESH: Duration = Duration::from_secs(60);
+trait ValueAt {
+    fn at(&self, key: &str) -> &Value;
+}
+impl ValueAt for Value {
+    fn at(&self, key: &str) -> &Value {
+        self.get(key).unwrap_or(&Value::Null)
+    }
+}
 
 #[derive(Clone, Debug)]
 pub struct ClusterDns {
     server: Ipv4Addr,
     domain: String,
 }
+fn reserved_cluster_ip(server: Ipv4Addr) -> bool {
+    server.is_unspecified()
+        || server.is_loopback()
+        || server.is_multicast()
+        || server.is_link_local()
+        || server.is_broadcast()
+}
+fn valid_cluster_ip(server: Ipv4Addr) -> bool {
+    let first = u32::from(server) >> 24;
+    !reserved_cluster_ip(server) && first != 0 && first < 240
+}
 impl ClusterDns {
+    /// # Errors
+    /// Returns invalid when the server IP or cluster domain is unusable.
     pub fn new(server: Ipv4Addr, domain: String) -> Result<Self> {
-        if server.is_unspecified()
-            || server.is_loopback()
-            || server.is_multicast()
-            || server.is_link_local()
-            || server.is_broadcast()
-            || server.octets()[0] >= 240
-            || server.octets()[0] == 0
-            || !domain_name(&domain)
-            || domain.ends_with('.')
-        {
+        if !valid_cluster_ip(server) || !domain_name(&domain) || domain.ends_with('.') {
             return Err(invalid(
                 "cluster DNS requires a unicast IPv4 address and canonical DNS domain",
             ));
@@ -38,12 +54,14 @@ impl ClusterDns {
     }
 }
 fn label(s: &str) -> bool {
+    let bytes = s.as_bytes();
     !s.is_empty()
-        && s.len() <= 63
-        && s.as_bytes()[0].is_ascii_alphanumeric()
-        && s.as_bytes()[s.len() - 1].is_ascii_alphanumeric()
-        && s.bytes()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        && bytes.len() <= 63
+        && bytes.first().is_some_and(u8::is_ascii_alphanumeric)
+        && bytes.last().is_some_and(u8::is_ascii_alphanumeric)
+        && bytes
+            .iter()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'-')
 }
 fn domain_name(s: &str) -> bool {
     let s = s.strip_suffix('.').unwrap_or(s);
@@ -55,6 +73,7 @@ fn token(s: &str) -> bool {
         && s.bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
 }
+/// # Errors
 fn option(name: &str, value: Option<&str>) -> Result<String> {
     let value = value.filter(|v| !v.is_empty());
     if !token(name) || value.is_some_and(|v| !token(v)) {
@@ -67,7 +86,7 @@ fn unique(values: &mut Vec<String>) {
     values.retain(|s| seen.insert(s.clone()));
 }
 fn set_option(options: &mut Vec<String>, value: String) {
-    let name = value.split(':').next().unwrap();
+    let name = value.split(':').next().unwrap_or("");
     if let Some(old) = options
         .iter_mut()
         .find(|v| v.split(':').next() == Some(name))
@@ -77,7 +96,8 @@ fn set_option(options: &mut Vec<String>, value: String) {
         options.push(value);
     }
 }
-fn bounded(config: &mut DnsConfig) -> Result<()> {
+/// # Errors
+fn normalize_servers(config: &mut DnsConfig) -> Result<()> {
     for server in &mut config.servers {
         let ip: IpAddr = server
             .parse()
@@ -87,11 +107,19 @@ fn bounded(config: &mut DnsConfig) -> Result<()> {
         }
         *server = ip.to_string();
     }
+    unique(&mut config.servers);
+    Ok(())
+}
+/// # Errors
+fn validate_searches(config: &mut DnsConfig) -> Result<()> {
     if config.searches.iter().any(|s| s != "." && !domain_name(s)) {
         return Err(invalid("invalid DNS search domain"));
     }
-    unique(&mut config.servers);
     unique(&mut config.searches);
+    Ok(())
+}
+/// # Errors
+fn within_limits(config: &DnsConfig) -> Result<()> {
     if config.servers.len() > 3
         || config.searches.len() > 32
         || config.searches.join(" ").len() > 2048
@@ -102,101 +130,242 @@ fn bounded(config: &mut DnsConfig) -> Result<()> {
     }
     Ok(())
 }
+/// # Errors
+fn bounded(config: &mut DnsConfig) -> Result<()> {
+    normalize_servers(config)?;
+    validate_searches(config)?;
+    within_limits(config)
+}
+/// # Errors
+fn apply_option_item(item: &Value, target: &mut Vec<String>) -> Result<()> {
+    pod::fields(item, &["name", "value"])?;
+    let name = pod::text(item, "name")?;
+    let value = item.at("value");
+    if !value.is_null() && !value.is_string() {
+        return Err(invalid("DNS option value must be a string"));
+    }
+    set_option(target, option(name, value.as_str())?);
+    Ok(())
+}
+/// # Errors
+fn apply_options(options: Option<&Vec<Value>>, target: &mut Vec<String>) -> Result<()> {
+    if options.is_some_and(|v| v.len() > 32) {
+        return Err(invalid("too many DNS options"));
+    }
+    for item in options.into_iter().flatten() {
+        apply_option_item(item, target)?;
+    }
+    Ok(())
+}
+/// # Errors
 fn overrides(config: &mut DnsConfig, value: &Value) -> Result<()> {
     if !value.is_null() && !value.is_object() {
         return Err(invalid("dnsConfig must be an object"));
     }
     pod::fields(value, &["nameservers", "searches", "options"])?;
-    config.servers.extend(pod::strings(&value["nameservers"])?);
-    config.searches.extend(pod::strings(&value["searches"])?);
-    if !value["options"].is_null() && !value["options"].is_array() {
+    config
+        .servers
+        .extend(pod::strings(value.at("nameservers"))?);
+    config.searches.extend(pod::strings(value.at("searches"))?);
+    if !value.at("options").is_null() && !value.at("options").is_array() {
         return Err(invalid("DNS options must be an array"));
     }
-    let options = value["options"].as_array();
-    if options.is_some_and(|v| v.len() > 32) {
-        return Err(invalid("too many DNS options"));
-    }
-    for item in options.into_iter().flatten() {
-        pod::fields(item, &["name", "value"])?;
-        let name = pod::text(item, "name")?;
-        if !item["value"].is_null() && !item["value"].is_string() {
-            return Err(invalid("DNS option value must be a string"));
-        }
-        set_option(&mut config.options, option(name, item["value"].as_str())?);
-    }
+    apply_options(value.at("options").as_array(), &mut config.options)?;
     bounded(config)
 }
+/// # Errors
+fn push_host_option(word: &str, config: &mut DnsConfig) -> Result<()> {
+    let (name, value) = word
+        .split_once(':')
+        .map_or((word, None), |(n, v)| (n, Some(v)));
+    set_option(&mut config.options, option(name, value)?);
+    Ok(())
+}
+/// # Errors
+fn apply_nameserver(
+    mut words: std::str::SplitWhitespace<'_>,
+    config: &mut DnsConfig,
+) -> Result<()> {
+    if let Some(server) = words.next() {
+        config.servers.push(server.into());
+    }
+    Ok(())
+}
+/// # Errors
+fn apply_host_options(words: std::str::SplitWhitespace<'_>, config: &mut DnsConfig) -> Result<()> {
+    for word in words {
+        push_host_option(word, config)?;
+    }
+    Ok(())
+}
+/// # Errors
+fn apply_directive(
+    kind: &str,
+    words: std::str::SplitWhitespace<'_>,
+    config: &mut DnsConfig,
+) -> Result<()> {
+    if kind == "nameserver" {
+        return apply_nameserver(words, config);
+    }
+    if kind == "search" {
+        config.searches = words.map(str::to_owned).collect();
+        return Ok(());
+    }
+    if kind == "domain" {
+        config.searches = words.take(1).map(str::to_owned).collect();
+        return Ok(());
+    }
+    if kind == "options" {
+        return apply_host_options(words, config);
+    }
+    Ok(())
+}
+/// # Errors
+fn apply_host_line(line: &str, config: &mut DnsConfig) -> Result<()> {
+    let mut words = line
+        .split(['#', ';'])
+        .next()
+        .unwrap_or("")
+        .split_whitespace();
+    let Some(kind) = words.next() else {
+        return Ok(());
+    };
+    apply_directive(kind, words, config)
+}
+/// # Errors
 fn host(text: &str) -> Result<DnsConfig> {
     if text.len() > 65536 {
         return Err(invalid("host resolver file exceeds limit"));
     }
     let mut config = DnsConfig::default();
     for line in text.lines() {
-        let mut words = line
-            .split(['#', ';'])
-            .next()
-            .unwrap_or("")
-            .split_whitespace();
-        match words.next() {
-            Some("nameserver") => {
-                if let Some(server) = words.next() {
-                    config.servers.push(server.into());
-                }
-            }
-            Some("search") => config.searches = words.map(str::to_owned).collect(),
-            Some("domain") => config.searches = words.take(1).map(str::to_owned).collect(),
-            Some("options") => {
-                for word in words {
-                    let (name, value) = word
-                        .split_once(':')
-                        .map_or((word, None), |(n, v)| (n, Some(v)));
-                    set_option(&mut config.options, option(name, value)?);
-                }
-            }
-            _ => {}
-        }
+        apply_host_line(line, &mut config)?;
     }
     bounded(&mut config)?;
     Ok(config)
 }
+/// # Errors
+fn cluster_first(
+    p: &Value,
+    cluster: Option<&ClusterDns>,
+    host_resolver: &str,
+) -> Result<DnsConfig> {
+    let cluster = cluster.ok_or_else(|| invalid("ClusterFirst requires --cluster-dns"))?;
+    let namespace = pod::text(p.at("metadata"), "namespace")?;
+    if !label(namespace) {
+        return Err(invalid("invalid DNS namespace"));
+    }
+    let mut searches = vec![
+        format!("{namespace}.svc.{}", cluster.domain),
+        format!("svc.{}", cluster.domain),
+        cluster.domain.clone(),
+    ];
+    searches.extend(host(host_resolver)?.searches);
+    Ok(DnsConfig {
+        servers: vec![cluster.server.to_string()],
+        searches,
+        options: vec!["ndots:5".into()],
+    })
+}
+/// # Errors
+fn policy_config(
+    policy: &str,
+    p: &Value,
+    cluster: Option<&ClusterDns>,
+    host_resolver: &str,
+) -> Result<DnsConfig> {
+    match policy {
+        "Default" => host(host_resolver),
+        "None" => Ok(DnsConfig::default()),
+        "ClusterFirst" => cluster_first(p, cluster, host_resolver),
+        _ => Err(invalid("unsupported DNS policy")),
+    }
+}
+/// # Errors
 fn resolve(p: &Value, cluster: Option<&ClusterDns>, host_resolver: &str) -> Result<DnsConfig> {
-    let policy = p["spec"]["dnsPolicy"].as_str().unwrap_or("ClusterFirst");
-    let mut config = match policy {
-        "Default" => host(host_resolver)?,
-        "None" => DnsConfig::default(),
-        "ClusterFirst" => {
-            let cluster = cluster.ok_or_else(|| invalid("ClusterFirst requires --cluster-dns"))?;
-            let namespace = pod::text(&p["metadata"], "namespace")?;
-            if !label(namespace) {
-                return Err(invalid("invalid DNS namespace"));
-            }
-            let mut searches = vec![
-                format!("{namespace}.svc.{}", cluster.domain),
-                format!("svc.{}", cluster.domain),
-                cluster.domain.clone(),
-            ];
-            searches.extend(host(host_resolver)?.searches);
-            DnsConfig {
-                servers: vec![cluster.server.to_string()],
-                searches,
-                options: vec!["ndots:5".into()],
-            }
-        }
-        _ => return Err(invalid("unsupported DNS policy")),
-    };
-    overrides(&mut config, &p["spec"]["dnsConfig"])?;
+    let policy = p
+        .at("spec")
+        .at("dnsPolicy")
+        .as_str()
+        .unwrap_or("ClusterFirst");
+    let mut config = policy_config(policy, p, cluster, host_resolver)?;
+    overrides(&mut config, p.at("spec").at("dnsConfig"))?;
     if policy == "None" && config.servers.is_empty() {
         return Err(invalid("dnsPolicy None requires at least one nameserver"));
     }
     Ok(config)
 }
+/// # Errors
+fn read_limited(path: &Path, limit: usize) -> Result<String> {
+    let mut text = String::new();
+    std::fs::File::open(path)?
+        .take((limit + 1) as u64)
+        .read_to_string(&mut text)?;
+    Ok(text)
+}
+/// Cached host resolver file used by the async Pod reconciler.
+pub(crate) struct HostResolver {
+    path: PathBuf,
+    cached: Mutex<Option<(Instant, String)>>,
+}
+impl HostResolver {
+    pub(crate) fn new(path: impl Into<PathBuf>) -> Self {
+        Self {
+            path: path.into(),
+            cached: Mutex::new(None),
+        }
+    }
+    pub(crate) fn system() -> Self {
+        Self::new("/etc/resolv.conf")
+    }
+    fn fresh(&self) -> Option<String> {
+        let cached = self.cached.lock().ok()?;
+        let (at, text) = cached.as_ref()?;
+        (at.elapsed() < RESOLVER_REFRESH).then(|| text.clone())
+    }
+    fn store(&self, text: &str) {
+        if let Ok(mut cached) = self.cached.lock() {
+            *cached = Some((Instant::now(), text.to_owned()));
+        }
+    }
+    /// # Errors
+    async fn text(&self) -> Result<String> {
+        if let Some(text) = self.fresh() {
+            return Ok(text);
+        }
+        let path = self.path.clone();
+        let text = tokio::task::spawn_blocking(move || read_limited(&path, 65536))
+            .await
+            .map_err(|_| invalid("host resolver read task failed"))??;
+        self.store(&text);
+        Ok(text)
+    }
+}
+#[cfg(test)]
+/// # Errors
 pub(crate) fn for_pod(p: &Value, cluster: Option<&ClusterDns>) -> Result<DnsConfig> {
     let mut text = String::new();
-    if p["spec"]["dnsPolicy"] != "None" {
-        std::fs::File::open("/etc/resolv.conf")?
-            .take(65537)
-            .read_to_string(&mut text)?;
+    if p.at("spec").at("dnsPolicy") != "None" {
+        text = read_limited(Path::new("/etc/resolv.conf"), 65536)?;
     }
+    resolve(p, cluster, &text)
+}
+/// # Errors
+pub(crate) async fn for_pod_cached(
+    p: &Value,
+    cluster: Option<&ClusterDns>,
+    resolver: &HostResolver,
+) -> Result<DnsConfig> {
+    let policy = p
+        .at("spec")
+        .at("dnsPolicy")
+        .as_str()
+        .unwrap_or("ClusterFirst");
+    let text = if policy == "None" {
+        String::new()
+    } else {
+        resolver.text().await?
+    };
     resolve(p, cluster, &text)
 }
 
@@ -230,8 +399,9 @@ mod tests {
         assert_eq!(c.options, ["ndots:2", "single-request-reopen"]);
         assert!(resolve(&p, None, "").is_err());
         let mut implicit = p.clone();
-        implicit["spec"]
-            .as_object_mut()
+        implicit
+            .pointer_mut("/spec")
+            .and_then(Value::as_object_mut)
             .unwrap()
             .remove("dnsPolicy");
         assert_eq!(
@@ -274,6 +444,14 @@ mod tests {
         let p = json!({"metadata":{"namespace":"apps"},"spec":{"dnsPolicy":"ClusterFirst","dnsConfig":{"searches":(0..30).map(|n|format!("d{n}.example")).collect::<Vec<_>>()}}});
         assert!(resolve(&p, Some(&cluster()), "").is_err());
         assert!(host(&"x".repeat(65537)).is_err());
+        assert!(host(
+            "nameserver\nsearch\ndomain\noptions\noptions timeout:1\n; comment\nunknown value\n\n"
+        )
+        .is_ok());
+        let too_many: Vec<_> = (0..33).map(|_| json!({"name":"ndots"})).collect();
+        assert!(apply_options(Some(&too_many), &mut Vec::new()).is_err());
+        assert!(apply_option_item(&json!({"name":"timeout","value":1}), &mut Vec::new()).is_err());
+        assert!(apply_host_line("options bad=name", &mut DnsConfig::default()).is_err());
     }
     #[test]
     fn cluster_configuration_rejects_unsafe_addresses_and_domains() {
@@ -297,5 +475,33 @@ mod tests {
         ] {
             assert!(ClusterDns::new("10.43.0.10".parse().unwrap(), domain.into()).is_err());
         }
+    }
+    /// # Panics
+    #[tokio::test]
+    async fn cached_host_resolver_reuses_fresh_and_refreshes_stale_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("resolv.conf");
+        std::fs::write(&path, "nameserver 10.0.0.2\n").unwrap();
+        let resolver = HostResolver::new(&path);
+        let pod = json!({"metadata":{"namespace":"apps"},"spec":{"dnsPolicy":"Default"}});
+        let first = for_pod_cached(&pod, None, &resolver).await.unwrap();
+        assert_eq!(first.servers, ["10.0.0.2"]);
+        std::fs::write(&path, "nameserver 10.0.0.3\n").unwrap();
+        let cached = for_pod_cached(&pod, None, &resolver).await.unwrap();
+        assert_eq!(cached.servers, ["10.0.0.2"]);
+        if let Ok(mut guard) = resolver.cached.lock() {
+            if let Some((at, _)) = guard.as_mut() {
+                *at = Instant::now() - Duration::from_secs(120);
+            }
+        }
+        let refreshed = for_pod_cached(&pod, None, &resolver).await.unwrap();
+        assert_eq!(refreshed.servers, ["10.0.0.3"]);
+        let none = json!({"spec":{"dnsPolicy":"None","dnsConfig":{"nameservers":["1.1.1.1"]}}});
+        let none_result = for_pod_cached(&none, None, &resolver).await.unwrap();
+        assert_eq!(none_result.servers, ["1.1.1.1"]);
+        let sync_result = for_pod(&pod, None).unwrap();
+        assert!(!sync_result.servers.is_empty());
+        let bad = HostResolver::new(dir.path().join("missing"));
+        assert!(for_pod_cached(&pod, None, &bad).await.is_err());
     }
 }

@@ -150,7 +150,13 @@ fn payload(source: &Source<'_>, mut data: BTreeMap<String, Vec<u8>>) -> Result<P
 }
 /// A projected volume whose sources are the bound token, the cluster CA and the
 /// namespace the API injects for `automountServiceAccountToken`.
-async fn projected_files(agent: &Agent, p: &Value, ns: &str, volume: &Value) -> Result<Payload> {
+async fn projected_files(
+    agent: &Agent,
+    p: &Value,
+    ns: &str,
+    volume: &Value,
+    scope: &str,
+) -> Result<Payload> {
     let mut files = Payload::new();
     for source in array(&volume["projected"]["sources"])? {
         if !source["serviceAccountToken"].is_null() {
@@ -177,7 +183,18 @@ async fn projected_files(agent: &Agent, p: &Value, ns: &str, volume: &Value) -> 
             let config = &source["configMap"];
             let name = pod::text(config, "name")?;
             let optional = config["optional"] == true;
-            let data = inputs::data(agent, ns, "configmaps", name, optional, true).await?;
+            let data = inputs::data(
+                agent,
+                inputs::DataSpec {
+                    namespace: ns,
+                    kind: "configmaps",
+                    name,
+                    scope,
+                    optional,
+                    binary: true,
+                },
+            )
+            .await?;
             let projected = Source {
                 name: "",
                 object: name,
@@ -211,18 +228,29 @@ pub async fn prepare(agent: &Agent, p: &Value, pod_root: &Path) -> Result<()> {
         return Ok(());
     }
     let ns = pod::text(&p["metadata"], "namespace")?;
+    let scope = inputs::input_scope(p)?;
     // Resolve all required inputs before mutating any mounted payload.
     let mut prepared = vec![];
     for source in &sources {
-        let data =
-            inputs::data(agent, ns, source.kind, source.object, source.optional, true).await?;
+        let data = inputs::data(
+            agent,
+            inputs::DataSpec {
+                namespace: ns,
+                kind: source.kind,
+                name: source.object,
+                scope: &scope,
+                optional: source.optional,
+                binary: true,
+            },
+        )
+        .await?;
         prepared.push((source.name.to_owned(), payload(source, data)?));
     }
     for volume in array(&p["spec"]["volumes"])? {
         if volume["projected"].is_null() {
             continue;
         }
-        let files = projected_files(agent, p, ns, volume).await?;
+        let files = projected_files(agent, p, ns, volume, &scope).await?;
         prepared.push((pod::text(volume, "name")?.to_owned(), files));
     }
     let account = match automount {
@@ -241,7 +269,7 @@ pub async fn prepare(agent: &Agent, p: &Value, pod_root: &Path) -> Result<()> {
     };
     // The provisioner names each claim's directory; the kubelet owns it here.
     for (_, claim, _) in &claims {
-        let path = inputs::claim(agent, ns, claim).await?;
+        let path = inputs::claim(agent, ns, claim, &scope).await?;
         if path != claim_path(ns, claim) {
             return Err(invalid(
                 "only the local-path provisioner's own directory is mounted",

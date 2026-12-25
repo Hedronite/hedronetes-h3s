@@ -5,6 +5,7 @@
 //! Desired Pods are fetched through the node-authorized API; CRI is authoritative
 //! for observed processes. A failed/incomplete LIST never triggers orphan GC.
 use crate::{dns, inputs, invalid, now, pod, probe, runtime_class, volumes, Agent, Error, Result};
+use futures_util::{stream, StreamExt};
 use h3s_certs::private;
 use h3s_cri::{v1::*, Cri};
 use reqwest::Method;
@@ -13,8 +14,17 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     path::{Path, PathBuf},
+    sync::Arc,
     time::Duration,
 };
+trait ValueAt {
+    fn at(&self, key: &str) -> &Value;
+}
+impl ValueAt for Value {
+    fn at(&self, key: &str) -> &Value {
+        self.get(key).unwrap_or(&Value::Null)
+    }
+}
 macro_rules! rpc {
     ($e:expr) => {
         $e.await.map_err(h3s_cri::Error::from)?.into_inner()
@@ -31,7 +41,10 @@ pub struct Runtime {
     cluster_dns: Option<dns::ClusterDns>,
     default_runtime_handler: String,
     root: PathBuf,
-    probes: tokio::sync::Mutex<probe::State>,
+    cri: tokio::sync::Mutex<Option<Arc<Cri>>>,
+    probes: probe::State,
+    resolver: dns::HostResolver,
+    revision: std::sync::Mutex<String>,
     seen: std::sync::Mutex<HashSet<String>>,
 }
 fn valid_endpoint_path(path: &str) -> bool {
@@ -42,6 +55,7 @@ fn valid_endpoint_path(path: &str) -> bool {
             .any(|component| matches!(component, std::path::Component::ParentDir))
 }
 impl Runtime {
+    /// # Errors
     pub fn new(
         endpoint: String,
         root: PathBuf,
@@ -63,9 +77,36 @@ impl Runtime {
             cluster_dns,
             default_runtime_handler,
             root,
-            probes: tokio::sync::Mutex::new(probe::State::default()),
+            cri: tokio::sync::Mutex::new(None),
+            probes: probe::State::default(),
+            resolver: dns::HostResolver::system(),
+            revision: std::sync::Mutex::new(String::new()),
             seen: std::sync::Mutex::new(HashSet::new()),
         })
+    }
+    /// # Errors
+    async fn cached_cri(&self) -> Result<Arc<Cri>> {
+        let mut cache = self.cri.lock().await;
+        if let Some(cri) = cache.as_ref() {
+            return Ok(Arc::clone(cri));
+        }
+        let cri = Arc::new(Cri::connect(&self.endpoint).await?);
+        *cache = Some(Arc::clone(&cri));
+        Ok(cri)
+    }
+    async fn invalidate_cri(&self) {
+        *self.cri.lock().await = None;
+    }
+    pub(crate) fn pod_revision(&self) -> String {
+        self.revision
+            .lock()
+            .map(|revision| revision.clone())
+            .unwrap_or_default()
+    }
+    fn set_revision(&self, revision: &str) {
+        if let Ok(mut current) = self.revision.lock() {
+            *current = revision.to_owned();
+        }
     }
     /// Absolute log file for a container attempt under this runtime root.
     pub fn container_log_file(&self, pod_uid: &str, container_name: &str, attempt: u32) -> PathBuf {
@@ -74,6 +115,7 @@ impl Runtime {
             .join("logs")
             .join(container_log_relpath(container_name, attempt))
     }
+    /// # Errors
     pub fn read_container_log(
         &self,
         pod_uid: &str,
@@ -83,6 +125,7 @@ impl Runtime {
         let path = self.container_log_file(pod_uid, container_name, attempt);
         std::fs::read(&path).map_err(Error::from)
     }
+    /// # Errors
     pub async fn exec_sync(
         &self,
         container_id: &str,
@@ -92,186 +135,242 @@ impl Runtime {
         if container_id.is_empty() || cmd.is_empty() {
             return Err(invalid("exec requires a container id and command"));
         }
-        let cri = Cri::connect(&self.endpoint).await?;
-        Ok(cri
+        let cri = self.cached_cri().await?;
+        let result = cri
             .runtime()
             .exec_sync(ExecSyncRequest {
                 container_id: container_id.into(),
                 cmd,
                 timeout,
             })
-            .await
-            .map_err(h3s_cri::Error::from)?
-            .into_inner())
+            .await;
+        if result.is_err() {
+            self.invalidate_cri().await;
+        }
+        Ok(result.map_err(h3s_cri::Error::from)?.into_inner())
     }
     pub async fn healthy(&self) -> bool {
-        tokio::time::timeout(Duration::from_secs(5), async {
-            let cri = Cri::connect(&self.endpoint).await?;
-            let status = cri
-                .runtime()
-                .status(StatusRequest { verbose: false })
-                .await
-                .map_err(h3s_cri::Error::from)?
-                .into_inner()
-                .status;
-            Ok::<bool, h3s_cri::Error>(status.is_some_and(|s| {
-                ["RuntimeReady", "NetworkReady"]
-                    .iter()
-                    .all(|kind| s.conditions.iter().any(|c| c.r#type == *kind && c.status))
-            }))
-        })
-        .await
-        .is_ok_and(|v| v.unwrap_or(false))
+        let outcome = tokio::time::timeout(Duration::from_secs(5), self.runtime_ready()).await;
+        match outcome {
+            Ok(Ok(ready)) => ready,
+            _ => {
+                self.invalidate_cri().await;
+                false
+            }
+        }
     }
-    pub async fn sweep(&self, agent: &Agent) -> Result<()> {
-        let path = format!("api/v1/pods?fieldSelector=spec.nodeName%3D{}", agent.name);
-        let (code, list) = agent.request(Method::GET, &path, None).await?;
-        if code != 200 {
-            return Err(Error::Status(code));
+    /// # Errors
+    async fn runtime_ready(&self) -> std::result::Result<bool, h3s_cri::Error> {
+        let cri = self
+            .cached_cri()
+            .await
+            .map_err(|_| h3s_cri::Error::Connect)?;
+        let status = cri
+            .runtime()
+            .status(StatusRequest { verbose: false })
+            .await
+            .map_err(h3s_cri::Error::from)?
+            .into_inner()
+            .status;
+        Ok(status.is_some_and(|s| {
+            ["RuntimeReady", "NetworkReady"]
+                .iter()
+                .all(|kind| s.conditions.iter().any(|c| c.r#type == *kind && c.status))
+        }))
+    }
+    /// # Errors
+    async fn sandboxes(
+        &self,
+        cri: &Cri,
+        agent: &Agent,
+        uid: Option<&str>,
+    ) -> Result<Vec<PodSandbox>> {
+        let mut labels = HashMap::from([(pod::NODE.into(), agent.name.clone())]);
+        if let Some(uid) = uid {
+            labels.insert(pod::UID.into(), uid.to_owned());
         }
-        if list["metadata"]["continue"]
-            .as_str()
-            .is_some_and(|s| !s.is_empty())
-        {
-            return Err(invalid("incomplete assigned Pod list"));
-        }
-        let pods = list["items"]
-            .as_array()
-            .filter(|p| p.len() <= 256)
-            .ok_or_else(|| invalid("invalid or oversized assigned Pod list"))?;
-        let mut desired = HashSet::new();
-        for p in pods {
-            if pod::text(&p["spec"], "nodeName")? != agent.name {
-                return Err(invalid("assigned list contains foreign Pod"));
-            }
-            for key in ["name", "namespace"] {
-                if !pod::safe_component(pod::text(&p["metadata"], key)?) {
-                    return Err(invalid("invalid Pod path identity"));
-                }
-            }
-            let uid = pod::text(&p["metadata"], "uid")?;
-            if !pod::safe_component(uid) || !desired.insert(uid.to_owned()) {
-                return Err(invalid("invalid or duplicate Pod UID"));
-            }
-        }
-        let cri = Cri::connect(&self.endpoint).await?;
         let filter = PodSandboxFilter {
-            label_selector: HashMap::from([(pod::NODE.into(), agent.name.clone())]),
+            label_selector: labels,
             ..Default::default()
         };
-        let sandboxes = rpc!(cri.runtime().list_pod_sandbox(ListPodSandboxRequest {
-            filter: Some(filter)
-        }))
-        .items;
-        let mut probes = self.probes.lock().await;
-        let mut observed_ids = HashSet::new();
-        for p in pods {
-            let uid = pod::text(&p["metadata"], "uid")?;
-            let own: Vec<_> = sandboxes
-                .iter()
-                .filter(|s| {
-                    pod::owned(&s.labels, &agent.name)
-                        && s.labels.get(pod::UID).is_some_and(|id| id == uid)
-                })
-                .cloned()
-                .collect();
-            if !p["metadata"]["deletionTimestamp"].is_null() {
-                for s in own {
-                    remove(&cri, &s, &agent.name).await?;
-                }
-                let dir = self.root.join(uid);
-                if dir.try_exists()? {
-                    private::directory(&dir)?;
-                    volumes::cleanup(&dir)?;
-                    std::fs::remove_dir_all(dir)?;
-                }
-                continue;
-            }
-            match self.sync(&cri, agent, p, own, &mut probes).await {
-                Ok(status) => {
-                    for c in status["containerStatuses"].as_array().into_iter().flatten() {
-                        if let Some(id) = c["containerID"]
-                            .as_str()
-                            .and_then(|s| s.strip_prefix("containerd://"))
-                        {
-                            observed_ids.insert(id.to_owned());
-                        }
-                    }
-                    publish(agent, p, status).await?;
-                }
-                Err(e) => {
-                    eprintln!("h3s Pod {uid}: {e}; retrying");
-                    let mut status = if p["status"].is_object() {
-                        p["status"].clone()
-                    } else {
-                        json!({})
-                    };
-                    if status["phase"].is_null() {
-                        status["phase"] = json!("Pending");
-                    }
-                    status["reason"] = json!("PodSyncError");
-                    status["message"] =
-                        json!("Pod configuration or runtime operation failed; retrying");
-                    conditions(&mut status, p, false, false);
-                    publish(agent, p, status).await?;
-                }
+        match cri
+            .runtime()
+            .list_pod_sandbox(ListPodSandboxRequest {
+                filter: Some(filter),
+            })
+            .await
+            .map_err(h3s_cri::Error::from)
+        {
+            Ok(result) => Ok(result.into_inner().items),
+            Err(error) => {
+                self.invalidate_cri().await;
+                Err(error.into())
             }
         }
-        // Only the complete, validated API snapshot can establish absence.
-        for s in &sandboxes {
-            if pod::owned(&s.labels, &agent.name) && !desired.contains(&s.labels[pod::UID]) {
-                remove(&cri, s, &agent.name).await?;
-            }
-        }
-        // Include directories left by a failed sync before sandbox creation.
-        // This runs only after successful CRI removal of all orphan sandboxes.
-        for entry in std::fs::read_dir(&self.root)? {
-            let entry = entry?;
-            let name = entry.file_name();
-            let uid = name
-                .to_str()
-                .filter(|s| pod::safe_component(s))
-                .ok_or_else(|| invalid("invalid local Pod directory identity"))?;
-            if !desired.contains(uid) {
-                private::directory(&entry.path())?;
-                volumes::cleanup(&entry.path())?;
-                std::fs::remove_dir_all(entry.path())?;
-            }
-        }
-        probes.retain(&observed_ids);
+    }
+    /// # Errors
+    /// # Panics
+    /// Panics when the runtime observation lock is poisoned.
+    pub async fn sweep(&self, agent: &Agent) -> Result<()> {
+        let (pods, revision) = list_assigned_pods(agent).await?;
+        self.set_revision(&revision);
+        let cri = self.cached_cri().await?;
+        let sandboxes = self.sandboxes(&cri, agent, None).await?;
+        let desired = pod_uids(&pods)?;
+        let results: Vec<Result<HashSet<String>>> = stream::iter(pods)
+            .map(|p| {
+                let cri = &cri;
+                let sandboxes = &sandboxes;
+                async move { self.reconcile_pod_once(cri, agent, &p, sandboxes).await }
+            })
+            .buffer_unordered(6)
+            .collect()
+            .await;
+        let observed_ids = collect_observed(results)?;
+        self.cleanup_sandboxes(&cri, agent, &sandboxes, &desired)
+            .await?;
+        self.cleanup_directories(&desired).await?;
+        self.probes.retain(&observed_ids);
         self.seen
             .lock()
             .expect("runtime observation lock")
             .retain(|id| observed_ids.contains(id));
         Ok(())
     }
+    /// # Errors
+    async fn cleanup_sandboxes(
+        &self,
+        cri: &Cri,
+        agent: &Agent,
+        sandboxes: &[PodSandbox],
+        desired: &HashSet<String>,
+    ) -> Result<()> {
+        // Only the complete, validated API snapshot can establish absence.
+        for s in sandboxes {
+            if pod::owned(&s.labels, &agent.name) && !desired.contains(&s.labels[pod::UID]) {
+                remove(cri, s, &agent.name).await?;
+            }
+        }
+        Ok(())
+    }
+    /// # Errors
+    async fn cleanup_directories(&self, desired: &HashSet<String>) -> Result<()> {
+        // Include directories left by a failed sync before sandbox creation.
+        let root = self.root.clone();
+        let desired = desired.clone();
+        tokio::task::spawn_blocking(move || cleanup_orphan_dirs(&root, &desired))
+            .await
+            .map_err(|_| invalid("orphan directory cleanup task failed"))??;
+        Ok(())
+    }
+    /// # Errors
+    async fn reconcile_pod_once(
+        &self,
+        cri: &Cri,
+        agent: &Agent,
+        p: &Value,
+        sandboxes: &[PodSandbox],
+    ) -> Result<HashSet<String>> {
+        let uid = pod::text(p.at("metadata"), "uid")?;
+        let own = owned_sandboxes(sandboxes, agent, uid);
+        if is_deleting(p) {
+            self.remove_pod_resources(cri, agent, uid, own).await?;
+            return Ok(HashSet::new());
+        }
+        self.sync_pod(cri, agent, p, uid, own).await
+    }
+    /// # Errors
+    async fn sync_pod(
+        &self,
+        cri: &Cri,
+        agent: &Agent,
+        p: &Value,
+        uid: &str,
+        own: Vec<PodSandbox>,
+    ) -> Result<HashSet<String>> {
+        match self.sync(cri, agent, p, own, &self.probes).await {
+            Ok(status) => {
+                let observed = observed_containers(&status);
+                publish(agent, p, status).await?;
+                Ok(observed)
+            }
+            Err(error) => {
+                eprintln!("h3s Pod {uid}: {error}; retrying");
+                publish(agent, p, failed_pod_status(p)).await?;
+                Ok(HashSet::new())
+            }
+        }
+    }
+    /// # Errors
+    async fn remove_pod_resources(
+        &self,
+        cri: &Cri,
+        agent: &Agent,
+        uid: &str,
+        sandboxes: Vec<PodSandbox>,
+    ) -> Result<()> {
+        for s in sandboxes {
+            remove(cri, &s, &agent.name).await?;
+        }
+        let dir = self.root.join(uid);
+        let exists = tokio::fs::try_exists(&dir).await.unwrap_or(false);
+        if exists {
+            let cleanup = dir.clone();
+            tokio::task::spawn_blocking(move || cleanup_pod_dir(&cleanup))
+                .await
+                .map_err(|_| invalid("Pod directory cleanup task failed"))??;
+        }
+        Ok(())
+    }
+    /// # Errors
+    pub(crate) async fn reconcile_watched(
+        &self,
+        agent: &Agent,
+        uid: &str,
+        pod: Option<&Value>,
+    ) -> Result<()> {
+        let cri = self.cached_cri().await?;
+        let sandboxes = self.sandboxes(&cri, agent, Some(uid)).await?;
+        let live = pod.filter(|p| p.at("metadata").at("deletionTimestamp").is_null());
+        if let Some(p) = live {
+            self.reconcile_pod_once(&cri, agent, p, &sandboxes).await?;
+        } else {
+            let own = owned_sandboxes(&sandboxes, agent, uid);
+            self.remove_pod_resources(&cri, agent, uid, own).await?;
+        }
+        Ok(())
+    }
+    /// # Errors
     async fn sync(
         &self,
         cri: &Cri,
         agent: &Agent,
         p: &Value,
         mut sandboxes: Vec<PodSandbox>,
-        probes: &mut probe::State,
+        probes: &probe::State,
     ) -> Result<Value> {
         pod::validate(p, &agent.name)?;
         let handler =
             runtime_class::resolve_handler(agent, cri, p, &self.default_runtime_handler).await?;
-        let dns_config = dns::for_pod(p, self.cluster_dns.as_ref())?;
-        let uid = pod::text(&p["metadata"], "uid")?;
-        let name = pod::text(&p["metadata"], "name")?;
-        let ns = pod::text(&p["metadata"], "namespace")?;
+        let dns_config = dns::for_pod_cached(p, self.cluster_dns.as_ref(), &self.resolver).await?;
+        let uid = pod::text(p.at("metadata"), "uid")?;
+        let name = pod::text(p.at("metadata"), "name")?;
+        let ns = pod::text(p.at("metadata"), "namespace")?;
         let root = self.root.join(uid);
         private::directory(&root)?;
         let logs = root.join("logs");
         private::directory(&logs)?;
         volumes::prepare(agent, p, &root).await?;
         let mut prepared = vec![];
-        for c in p["spec"]["containers"]
+        for c in p
+            .at("spec")
+            .at("containers")
             .as_array()
             .expect("validated containers")
         {
-            let mut identity = json!({"container":c,"podSecurityContext":p["spec"]["securityContext"],"runtimeProfile":h3s_api::pod_profile::PodRuntimeProfile::NAME,"runtimeHandler":handler.as_str()});
-            if p["spec"]["volumes"]
+            let mut identity = json!({"container":c,"podSecurityContext":p.at("spec").at("securityContext"),"runtimeProfile":h3s_api::pod_profile::PodRuntimeProfile::NAME,"runtimeHandler":handler.as_str()});
+            if p.at("spec")
+                .at("volumes")
                 .as_array()
                 .is_some_and(|v| !v.is_empty())
             {
@@ -292,9 +391,9 @@ impl Runtime {
                     image: pod::text(c, "image")?.into(),
                     ..Default::default()
                 }),
-                command: pod::strings(&c["command"])?,
-                args: pod::strings(&c["args"])?,
-                working_dir: c["workingDir"].as_str().unwrap_or("").into(),
+                command: pod::strings(c.at("command"))?,
+                args: pod::strings(c.at("args"))?,
+                working_dir: c.at("workingDir").as_str().unwrap_or("").into(),
                 mounts: volumes::mounts(p, c, &root)?,
                 labels,
                 linux: Some(LinuxContainerConfig {
@@ -328,7 +427,7 @@ impl Runtime {
                 uid: uid.into(),
                 attempt: sandbox_attempt,
             }),
-            hostname: p["spec"]["hostname"].as_str().unwrap_or(name).into(),
+            hostname: p.at("spec").at("hostname").as_str().unwrap_or(name).into(),
             log_directory: logs
                 .to_str()
                 .ok_or_else(|| invalid("non UTF-8 Pod log path"))?
@@ -406,12 +505,14 @@ impl Runtime {
                 }))
                 .status;
             }
-            let old_restart = p["status"]["containerStatuses"]
+            let old_restart = p
+                .at("status")
+                .at("containerStatuses")
                 .as_array()
                 .into_iter()
                 .flatten()
                 .find(|s| s["name"] == container_name)
-                .and_then(|s| s["restartCount"].as_u64())
+                .and_then(|s| s.at("restartCount").as_u64())
                 .unwrap_or(0)
                 .min(u32::MAX as u64) as u32;
             let same = matches
@@ -420,7 +521,10 @@ impl Runtime {
             let restart = should_restart(
                 current.as_ref(),
                 same,
-                p["spec"]["restartPolicy"].as_str().unwrap_or("Always"),
+                p.at("spec")
+                    .at("restartPolicy")
+                    .as_str()
+                    .unwrap_or("Always"),
             );
             if restart
                 && current.as_ref().is_none_or(|s| {
@@ -520,9 +624,13 @@ impl Runtime {
             } else {
                 json!({"waiting":{"reason":"ContainerCreating"}})
             };
-            statuses.push(json!({"name":container_name,"image":c["image"],"imageID":s.image_ref,"containerID":format!("containerd://{}",s.id),"ready":ready,"started":running,"restartCount":s.metadata.map(|m|m.attempt).unwrap_or(old_restart),"state":state}));
+            statuses.push(json!({"name":container_name,"image":c.at("image"),"imageID":s.image_ref,"containerID":format!("containerd://{}",s.id),"ready":ready,"started":running,"restartCount":s.metadata.map(|m|m.attempt).unwrap_or(old_restart),"state":state}));
         }
-        let policy = p["spec"]["restartPolicy"].as_str().unwrap_or("Always");
+        let policy = p
+            .at("spec")
+            .at("restartPolicy")
+            .as_str()
+            .unwrap_or("Always");
         let phase = if all_terminated && policy != "Always" && (policy == "Never" || all_success) {
             if all_success {
                 "Succeeded"
@@ -534,7 +642,7 @@ impl Runtime {
         } else {
             "Pending"
         };
-        let mut status = json!({"phase":phase,"hostIP":agent.ip.to_string(),"containerStatuses":statuses,"startTime":p["status"]["startTime"].as_str().map(str::to_owned).unwrap_or_else(now)});
+        let mut status = json!({"phase":phase,"hostIP":agent.ip.to_string(),"containerStatuses":statuses,"startTime":p.at("status").at("startTime").as_str().map(str::to_owned).unwrap_or_else(now)});
         if !ip.is_empty() {
             status["podIP"] = json!(ip);
             status["podIPs"] = json!([{"ip":ip}]);
@@ -543,12 +651,200 @@ impl Runtime {
         Ok(status)
     }
 }
+/// # Errors
+fn pod_uid(pod: &Value) -> Result<&str> {
+    Ok(pod::text(pod.at("metadata"), "uid")?)
+}
+/// # Errors
+fn pod_uids(pods: &[Value]) -> Result<HashSet<String>> {
+    let mut uids = HashSet::new();
+    for pod in pods {
+        let uid = pod_uid(pod)?;
+        if !pod::safe_component(uid) || !uids.insert(uid.to_owned()) {
+            return Err(invalid("invalid or duplicate Pod UID"));
+        }
+    }
+    Ok(uids)
+}
+/// # Errors
+fn ensure_pod_node(pod: &Value, node: &str) -> Result<()> {
+    if pod::text(pod.at("spec"), "nodeName")? == node {
+        Ok(())
+    } else {
+        Err(invalid("assigned list contains foreign Pod"))
+    }
+}
+/// # Errors
+fn ensure_safe_meta(pod: &Value, key: &str) -> Result<()> {
+    if pod::safe_component(pod::text(pod.at("metadata"), key)?) {
+        Ok(())
+    } else {
+        Err(invalid("invalid Pod path identity"))
+    }
+}
+/// # Errors
+fn validate_assigned_pod(pod: &Value, node: &str) -> Result<()> {
+    ensure_pod_node(pod, node)?;
+    ensure_safe_meta(pod, "name")?;
+    ensure_safe_meta(pod, "namespace")?;
+    let uid = pod_uid(pod)?;
+    if pod::safe_component(uid) {
+        Ok(())
+    } else {
+        Err(invalid("invalid or duplicate Pod UID"))
+    }
+}
+fn owned_sandboxes(sandboxes: &[PodSandbox], agent: &Agent, uid: &str) -> Vec<PodSandbox> {
+    sandboxes
+        .iter()
+        .filter(|s| {
+            pod::owned(&s.labels, &agent.name) && s.labels.get(pod::UID).is_some_and(|id| id == uid)
+        })
+        .cloned()
+        .collect()
+}
+fn observed_containers(status: &Value) -> HashSet<String> {
+    let mut observed = HashSet::new();
+    for c in status
+        .at("containerStatuses")
+        .as_array()
+        .into_iter()
+        .flatten()
+    {
+        if let Some(id) = c
+            .at("containerID")
+            .as_str()
+            .and_then(|value| value.strip_prefix("containerd://"))
+        {
+            observed.insert(id.to_owned());
+        }
+    }
+    observed
+}
+fn failed_pod_status(pod: &Value) -> Value {
+    let mut status = if pod.at("status").is_object() {
+        pod.at("status").clone()
+    } else {
+        json!({})
+    };
+    if let Value::Object(map) = &mut status {
+        if map.get("phase").is_none_or(Value::is_null) {
+            map.insert("phase".into(), json!("Pending"));
+        }
+        map.insert("reason".into(), json!("PodSyncError"));
+        map.insert(
+            "message".into(),
+            json!("Pod configuration or runtime operation failed; retrying"),
+        );
+    }
+    conditions(&mut status, pod, false, false);
+    status
+}
+/// # Errors
+fn collect_observed(results: Vec<Result<HashSet<String>>>) -> Result<HashSet<String>> {
+    let mut observed = HashSet::new();
+    for result in results {
+        observed.extend(result?);
+    }
+    Ok(observed)
+}
+/// # Errors
+fn cleanup_pod_dir(dir: &Path) -> Result<()> {
+    private::directory(dir)?;
+    volumes::cleanup(dir)?;
+    std::fs::remove_dir_all(dir)?;
+    Ok(())
+}
+/// # Errors
+fn ensure_list_status(code: u16) -> Result<()> {
+    if code == 200 {
+        Ok(())
+    } else {
+        Err(Error::Status(code))
+    }
+}
+/// # Errors
+fn ensure_complete_list(list: &Value) -> Result<()> {
+    if list
+        .at("metadata")
+        .at("continue")
+        .as_str()
+        .is_some_and(|s| !s.is_empty())
+    {
+        Err(invalid("incomplete assigned Pod list"))
+    } else {
+        Ok(())
+    }
+}
+/// # Errors
+fn validate_pod_list(pods: &[Value], node: &str) -> Result<()> {
+    for pod in pods {
+        validate_assigned_pod(pod, node)?;
+    }
+    pod_uids(pods)?;
+    Ok(())
+}
+/// # Errors
+fn parse_pod_list(list: &Value, node: &str) -> Result<Vec<Value>> {
+    let pods = list
+        .at("items")
+        .as_array()
+        .filter(|p| p.len() <= 256)
+        .ok_or_else(|| invalid("invalid or oversized assigned Pod list"))?
+        .clone();
+    validate_pod_list(&pods, node)?;
+    Ok(pods)
+}
+/// # Errors
+async fn list_assigned_pods(agent: &Agent) -> Result<(Vec<Value>, String)> {
+    let path = format!("api/v1/pods?fieldSelector=spec.nodeName%3D{}", agent.name);
+    let (code, list) = agent.request(Method::GET, &path, None).await?;
+    ensure_list_status(code)?;
+    ensure_complete_list(&list)?;
+    let pods = parse_pod_list(&list, &agent.name)?;
+    let revision = list
+        .at("metadata")
+        .at("resourceVersion")
+        .as_str()
+        .unwrap_or("")
+        .to_owned();
+    Ok((pods, revision))
+}
+fn safe_dir_uid(name: &std::ffi::OsStr) -> Option<&str> {
+    name.to_str().filter(|uid| pod::safe_component(uid))
+}
+/// # Errors
+fn dir_uid(name: &std::ffi::OsStr) -> Result<&str> {
+    safe_dir_uid(name).ok_or_else(|| invalid("invalid local Pod directory identity"))
+}
+/// # Errors
+fn remove_if_orphan(path: &Path, uid: &str, desired: &HashSet<String>) -> Result<()> {
+    if desired.contains(uid) {
+        Ok(())
+    } else {
+        cleanup_pod_dir(path)
+    }
+}
+/// # Errors
+fn cleanup_orphan_dirs(root: &Path, desired: &HashSet<String>) -> Result<()> {
+    for entry in std::fs::read_dir(root)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let uid = dir_uid(&name)?;
+        remove_if_orphan(&entry.path(), uid, desired)?;
+    }
+    Ok(())
+}
+fn is_deleting(pod: &Value) -> bool {
+    !pod.at("metadata").at("deletionTimestamp").is_null()
+}
+/// # Errors
 async fn pull(cri: &Cri, c: &Value, sandbox: &PodSandboxConfig) -> Result<()> {
     let image = ImageSpec {
         image: pod::text(c, "image")?.into(),
         ..Default::default()
     };
-    let policy = c["imagePullPolicy"].as_str().unwrap_or("IfNotPresent");
+    let policy = c.at("imagePullPolicy").as_str().unwrap_or("IfNotPresent");
     if policy != "Always"
         && rpc!(cri.images().image_status(ImageStatusRequest {
             image: Some(image.clone()),
@@ -585,16 +881,20 @@ fn should_restart(s: Option<&ContainerStatus>, same: bool, policy: &str) -> bool
         Some(s) => s.state == ContainerState::ContainerUnknown as i32,
     }
 }
+/// # Errors
 async fn stop(cri: &Cri, id: &str, p: &Value) -> Result<()> {
     rpc!(cri.runtime().stop_container(StopContainerRequest {
         container_id: id.into(),
-        timeout: p["spec"]["terminationGracePeriodSeconds"]
+        timeout: p
+            .at("spec")
+            .at("terminationGracePeriodSeconds")
             .as_i64()
             .unwrap_or(30)
             .clamp(0, 30)
     }));
     Ok(())
 }
+/// # Errors
 async fn remove(cri: &Cri, s: &PodSandbox, node: &str) -> Result<()> {
     if !pod::owned(&s.labels, node) {
         return Err(invalid("refusing foreign sandbox cleanup"));
@@ -630,14 +930,15 @@ fn conditions(status: &mut Value, p: &Value, ready: bool, initialized: bool) {
     let values:Vec<_> = [("PodScheduled",true),("Initialized",initialized),("ContainersReady",ready),("Ready",ready)]
         .into_iter().map(|(kind,ok)|{
             let value=if ok{"True"}else{"False"};
-            let old=p["status"]["conditions"].as_array().into_iter().flatten()
-                .find(|c|c["type"]==kind&&c["status"]==value)
-                .and_then(|c|c["lastTransitionTime"].as_str()).unwrap_or(&now);
+            let old=p.at("status").at("conditions").as_array().into_iter().flatten()
+                .find(|c|c.at("type")==kind && c.at("status")==value)
+                .and_then(|c|c.at("lastTransitionTime").as_str()).unwrap_or(&now);
             json!({"type":kind,"status":value,"lastTransitionTime":old,"reason":if ok{"KubeletObservedReady"}else{"ContainersNotReady"}})
         }).collect();
     status["conditions"] = json!(values);
 }
 
+/// # Errors
 async fn publish(agent: &Agent, p: &Value, status: Value) -> Result<()> {
     if p["status"] == status {
         return Ok(());
@@ -646,8 +947,8 @@ async fn publish(agent: &Agent, p: &Value, status: Value) -> Result<()> {
     updated["status"] = status;
     let path = format!(
         "api/v1/namespaces/{}/pods/{}/status",
-        pod::text(&p["metadata"], "namespace")?,
-        pod::text(&p["metadata"], "name")?
+        pod::text(p.at("metadata"), "namespace")?,
+        pod::text(p.at("metadata"), "name")?
     );
     let (code, _) = agent.request(Method::PUT, &path, Some(updated)).await?;
     if !matches!(code, 200 | 404 | 409) {
@@ -1313,6 +1614,9 @@ mod tests {
             join_mode: crate::JoinMode::H3s,
             node_labels: std::collections::BTreeMap::new(),
             token_audience: None,
+            capacity_cache: crate::capacity::Cache::default(),
+            input_cache: std::sync::Mutex::new(std::collections::HashMap::new()),
+            token_cache: std::sync::Mutex::new(std::collections::HashMap::new()),
         }
     }
 
@@ -1408,10 +1712,10 @@ mod tests {
     /// # Errors
     /// Propagates Pod validation, RuntimeClass lookup or CRI reconciliation errors.
     async fn sync(fixture: &Fixture, pod: &Value, sandboxes: Vec<v1::PodSandbox>) -> Result<Value> {
-        let mut probes = probe::State::default();
+        let probes = probe::State::default();
         fixture
             .runtime
-            .sync(&fixture.cri, &fixture.agent, pod, sandboxes, &mut probes)
+            .sync(&fixture.cri, &fixture.agent, pod, sandboxes, &probes)
             .await
     }
 
@@ -1624,5 +1928,304 @@ mod tests {
             vec![(route, runtime_class_json("kata-clh", "kata-clh"))],
         )
         .await
+    }
+    #[test]
+    /// # Panics
+    fn runtime_helpers_cover_identity_status_and_orphan_dirs() {
+        let status = json!({"containerStatuses":[{"containerID":"containerd://abc"},{"containerID":"other"}]});
+        let observed = observed_containers(&status);
+        assert_eq!(observed.len(), 1);
+        assert!(observed.contains("abc"));
+        let failed = failed_pod_status(&json!({"status":{"phase":null}}));
+        assert_eq!(failed.pointer("/phase"), Some(&json!("Pending")));
+        assert_eq!(failed.pointer("/reason"), Some(&json!("PodSyncError")));
+        let running = failed_pod_status(&json!({"status":{"phase":"Running"}}));
+        assert_eq!(running.pointer("/phase"), Some(&json!("Running")));
+        let pod = test_pod("uid", None);
+        assert!(validate_assigned_pod(&pod, "worker").is_ok());
+        assert!(validate_assigned_pod(&test_pod("uid", None), "other").is_err());
+        let mut bad_name = test_pod("uid", None);
+        bad_name["metadata"]["name"] = json!("bad/name");
+        assert!(validate_assigned_pod(&bad_name, "worker").is_err());
+        let mut bad_uid = test_pod("uid", None);
+        bad_uid["metadata"]["uid"] = json!("../bad");
+        assert!(validate_assigned_pod(&bad_uid, "worker").is_err());
+        assert!(pod_uids(std::slice::from_ref(&pod)).is_ok());
+        assert!(pod_uids(&[pod.clone(), pod]).is_err());
+        let sandbox = existing_sandbox("uid", "youki");
+        let agent = fake_agent_no_api();
+        assert_eq!(owned_sandboxes(&[sandbox], &agent, "uid").len(), 1);
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("pods");
+        h3s_certs::private::directory(&root.join("keep")).unwrap();
+        h3s_certs::private::directory(&root.join("drop")).unwrap();
+        let desired: HashSet<String> = ["keep".into()].into_iter().collect();
+        cleanup_orphan_dirs(&root, &desired).unwrap();
+        assert!(root.join("keep").exists() && !root.join("drop").exists());
+        std::fs::create_dir_all(root.join("BAD NAME")).unwrap();
+        assert!(cleanup_orphan_dirs(&root, &desired).is_err());
+    }
+
+    /// # Panics
+    fn fake_agent_no_api() -> Agent {
+        let dir = tempfile::tempdir().unwrap();
+        let pki =
+            h3s_certs::ClusterPki::open_or_create(&dir.path().join("tls"), &["localhost".into()])
+                .unwrap();
+        let agent = fake_agent(dir.path(), "https://127.0.0.1:1/", &pki);
+        std::mem::forget(dir);
+        agent
+    }
+
+    /// # Panics
+    fn assigned_list() -> Value {
+        let mut deleting = test_pod("gone", None);
+        deleting["metadata"]["deletionTimestamp"] = json!("2026-01-01T00:00:00Z");
+        json!({"metadata":{"resourceVersion":"7"},"items":[test_pod("uid", None), deleting]})
+    }
+
+    async fn sweep_fixture() -> Fixture {
+        fixture(
+            "youki",
+            &["youki"],
+            vec![
+                (
+                    "/api/v1/pods?fieldSelector=spec.nodeName%3Dworker",
+                    assigned_list(),
+                ),
+                ("/api/v1/namespaces/default/pods/pod-uid/status", json!({})),
+            ],
+        )
+        .await
+    }
+
+    #[tokio::test]
+    /// # Panics
+    async fn cached_cri_health_exec_and_sweep_cleans_orphans() {
+        let fixture = sweep_fixture().await;
+        let cri1 = fixture.runtime.cached_cri().await.unwrap();
+        let cri2 = fixture.runtime.cached_cri().await.unwrap();
+        assert!(Arc::ptr_eq(&cri1, &cri2));
+        assert!(fixture.runtime.healthy().await);
+        assert!(fixture.runtime.exec_sync("", Vec::new(), 1).await.is_err());
+        assert!(fixture
+            .runtime
+            .exec_sync("id", vec!["true".to_owned()], 1)
+            .await
+            .is_err());
+        {
+            let mut state = fixture.state.lock().expect("fake cri state");
+            state.sandboxes.push(existing_sandbox("orphan", "youki"));
+            state.sandboxes.push(existing_sandbox("gone", "youki"));
+        }
+        let orphan = fixture.runtime.root.join("orphan-dir");
+        h3s_certs::private::directory(&orphan).unwrap();
+        fixture.runtime.sweep(&fixture.agent).await.unwrap();
+        assert!(!orphan.exists());
+        assert!(fixture
+            .state
+            .lock()
+            .expect("fake cri state")
+            .sandboxes
+            .iter()
+            .all(|s| s.labels.get(pod::UID).is_some_and(|uid| uid == "uid")));
+    }
+
+    #[tokio::test]
+    /// # Panics
+    async fn reconcile_watched_updates_and_removes_pod_resources() {
+        let fixture = sweep_fixture().await;
+        let pod = test_pod("uid", None);
+        fixture
+            .runtime
+            .reconcile_watched(&fixture.agent, "uid", Some(&pod))
+            .await
+            .unwrap();
+        let dir = fixture.runtime.root.join("empty-dir");
+        h3s_certs::private::directory(&dir).unwrap();
+        fixture
+            .runtime
+            .remove_pod_resources(&fixture.cri, &fixture.agent, "empty-dir", Vec::new())
+            .await
+            .unwrap();
+        assert!(!dir.exists());
+        assert!(fixture
+            .runtime
+            .reconcile_watched(&fixture.agent, "uid", None)
+            .await
+            .is_err());
+    }
+
+    #[tokio::test]
+    /// # Panics
+    async fn list_validation_errors_fail_closed() {
+        let route = "/api/v1/pods?fieldSelector=spec.nodeName%3Dworker";
+        let missing = fixture("youki", &["youki"], vec![]).await;
+        assert!(list_assigned_pods(&missing.agent).await.is_err());
+        let continuing = fixture(
+            "youki",
+            &["youki"],
+            vec![(
+                route,
+                json!({"metadata":{"continue":"next","resourceVersion":"1"},"items":[]}),
+            )],
+        )
+        .await;
+        assert!(list_assigned_pods(&continuing.agent).await.is_err());
+        let mut bad = test_pod("uid", None);
+        bad["spec"]["nodeName"] = json!("elsewhere");
+        let foreign = fixture(
+            "youki",
+            &["youki"],
+            vec![(
+                route,
+                json!({"metadata":{"resourceVersion":"1"},"items":[bad]}),
+            )],
+        )
+        .await;
+        assert!(list_assigned_pods(&foreign.agent).await.is_err());
+        let too_many =
+            json!({"metadata":{"resourceVersion":"1"},"items":vec![test_pod("uid", None); 257]});
+        let oversized = fixture("youki", &["youki"], vec![(route, too_many)]).await;
+        assert!(list_assigned_pods(&oversized.agent).await.is_err());
+    }
+
+    #[tokio::test]
+    /// # Panics
+    async fn missing_cri_health_exec_and_sweep_fail() {
+        let missing = fixture("youki", &["youki"], vec![]).await;
+        let missing_cri = Runtime::new(
+            "unix:///tmp/h3s-missing-g3.sock".into(),
+            missing.runtime.root.clone(),
+            None,
+            "youki".into(),
+        )
+        .unwrap();
+        assert!(!missing_cri.healthy().await);
+        assert!(missing_cri
+            .exec_sync("id", vec!["true".to_owned()], 1)
+            .await
+            .is_err());
+        assert!(missing_cri.sweep(&missing.agent).await.is_err());
+    }
+
+    fn env_pod() -> Value {
+        json!({"metadata":{"name":"pod-a","namespace":"default","uid":"uid-1"},"spec":{}})
+    }
+
+    fn env_container() -> Value {
+        json!({
+            "envFrom":[{"prefix":"CM_","configMapRef":{"name":"app"}},{"secretRef":{"name":"sec"}}],
+            "env":[
+                {"name":"LIT","value":"plain"},
+                {"name":"FROM_KEY","valueFrom":{"configMapKeyRef":{"name":"app","key":"A"}}},
+                {"name":"FROM_SECRET","valueFrom":{"secretKeyRef":{"name":"sec","key":"S"}}},
+                {"name":"POD_NAME","valueFrom":{"fieldRef":{"fieldPath":"metadata.name"}}},
+                {"name":"POD_NS","valueFrom":{"fieldRef":{"fieldPath":"metadata.namespace"}}},
+                {"name":"POD_UID","valueFrom":{"fieldRef":{"fieldPath":"metadata.uid"}}},
+                {"name":"NODE","valueFrom":{"fieldRef":{"fieldPath":"spec.nodeName"}}},
+                {"name":"OPT","valueFrom":{"configMapKeyRef":{"name":"app","key":"missing","optional":true}}}
+            ]
+        })
+    }
+
+    /// # Panics
+    async fn env_map(
+        agent: &Agent,
+        pod: &Value,
+        container: &Value,
+    ) -> std::collections::BTreeMap<String, String> {
+        crate::inputs::env(agent, pod, container)
+            .await
+            .expect("env")
+            .into_iter()
+            .map(|kv| (kv.key, kv.value))
+            .collect()
+    }
+
+    #[tokio::test]
+    /// # Panics
+    async fn input_env_caches_and_resolves_references() {
+        let routes = vec![
+            (
+                "/api/v1/namespaces/default/configmaps/app",
+                json!({"data":{"A":"alpha","B":"beta"}}),
+            ),
+            (
+                "/api/v1/namespaces/default/secrets/sec",
+                json!({"data":{"S":"c2VjcmV0"}}),
+            ),
+        ];
+        let fixture = fixture("youki", &["youki"], routes).await;
+        let (pod, container) = (env_pod(), env_container());
+        for _ in 0..2 {
+            let map = env_map(&fixture.agent, &pod, &container).await;
+            assert_eq!(map.get("CM_A").map(String::as_str), Some("alpha"));
+            assert_eq!(map.get("S").map(String::as_str), Some("secret"));
+            assert_eq!(map.get("LIT").map(String::as_str), Some("plain"));
+            assert_eq!(map.get("FROM_KEY").map(String::as_str), Some("alpha"));
+            assert_eq!(map.get("FROM_SECRET").map(String::as_str), Some("secret"));
+            assert_eq!(map.get("POD_NAME").map(String::as_str), Some("pod-a"));
+            assert_eq!(map.get("POD_NS").map(String::as_str), Some("default"));
+            assert_eq!(map.get("POD_UID").map(String::as_str), Some("uid-1"));
+            assert_eq!(map.get("NODE").map(String::as_str), Some("worker"));
+            assert!(!map.contains_key("OPT"));
+        }
+        let optional = json!({"envFrom":[{"configMapRef":{"name":"none","optional":true}}]});
+        assert!(crate::inputs::env(&fixture.agent, &pod, &optional)
+            .await
+            .unwrap()
+            .is_empty());
+    }
+
+    #[tokio::test]
+    /// # Panics
+    async fn input_claim_caches_claim_path() {
+        let routes = vec![
+            (
+                "/api/v1/namespaces/default/persistentvolumeclaims/claim",
+                json!({"spec":{"volumeName":"pv-1"}}),
+            ),
+            (
+                "/api/v1/persistentvolumes/pv-1",
+                json!({"spec":{"local":{"path":"/data/pv"}}}),
+            ),
+        ];
+        let fixture = fixture("youki", &["youki"], routes).await;
+        for _ in 0..2 {
+            let path = crate::inputs::claim(&fixture.agent, "default", "claim", "scope")
+                .await
+                .unwrap();
+            assert_eq!(path, "/data/pv");
+        }
+        assert!(
+            crate::inputs::claim(&fixture.agent, "bad/ns", "claim", "scope")
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    /// # Panics
+    async fn input_env_rejects_invalid_references() {
+        let routes = vec![(
+            "/api/v1/namespaces/default/configmaps/app",
+            json!({"data":{"A":"alpha"}}),
+        )];
+        let fixture = fixture("youki", &["youki"], routes).await;
+        let pod = env_pod();
+        let cases = [
+            json!({"env":[{"name":"BAD","valueFrom":{"fieldRef":{"fieldPath":"nope"}}}]}),
+            json!({"envFrom":[{"configMapRef":{"name":"app"},"secretRef":{"name":"sec"}}]}),
+            json!({"env":[{"name":"A","valueFrom":{"configMapKeyRef":{"name":"app","key":"A"},"secretKeyRef":{"name":"sec","key":"S"}}}]}),
+            json!({"env":[{"name":"MISS","valueFrom":{"configMapKeyRef":{"name":"app","key":"missing"}}}]}),
+            json!({"env":[{"name":"A","value":"x","valueFrom":{"fieldRef":{"fieldPath":"metadata.name"}}}]}),
+            json!({"env":[{"name":"bad=name","value":"x"}]}),
+        ];
+        for container in cases {
+            assert!(crate::inputs::env(&fixture.agent, &pod, &container)
+                .await
+                .is_err());
+        }
     }
 }
