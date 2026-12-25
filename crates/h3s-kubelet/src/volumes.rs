@@ -1197,19 +1197,13 @@ fn unmount_tmpfs(root: &Path) -> Result<()> {
     }
     Ok(())
 }
-#[cfg(target_os = "linux")]
 /// # Errors
 fn cleanup_volumes_dir(root: &Path) -> Result<()> {
     private::directory(root)?;
+    #[cfg(target_os = "linux")]
     if mounted(root)? {
         unmount_tmpfs(root)?;
     }
-    Ok(())
-}
-#[cfg(not(target_os = "linux"))]
-/// # Errors
-fn cleanup_volumes_dir(root: &Path) -> Result<()> {
-    private::directory(root)?;
     Ok(())
 }
 /// Called only after the complete assigned-Pod snapshot and CRI cleanup prove
