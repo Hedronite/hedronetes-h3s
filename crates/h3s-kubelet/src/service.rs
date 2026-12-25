@@ -41,55 +41,89 @@ async fn fetch_serving(agent: &Agent, csr_pem: &str) -> Result<h3s_api::ServingR
 /// Caller holds the agent directory's lifetime process lock.
 pub async fn configuration(agent: &Agent) -> Result<rustls::ServerConfig> {
     let path = agent.agent_dir.join("serving.json");
-    let mut state: Serving = if path.try_exists()? {
-        serde_json::from_slice(&private::read(&path, 1024 * 1024)?)
-            .map_err(|_| Error::Configuration("corrupt kubelet serving identity"))?
-    } else {
-        let (key, csr) = h3s_certs::node_key_and_csr()?;
-        let state = Serving {
-            version: 1,
-            node: agent.name.clone(),
-            ca_pem: agent.ca_pem.clone(),
-            private_key_pem: key,
-            csr_pem: csr,
-            certificate_pem: None,
-        };
-        private::write(
-            &path,
-            &serde_json::to_vec(&state).expect("serving identity serialization"),
-            false,
-        )?;
-        state
-    };
-    if state.version != 1 || state.node != agent.name || state.ca_pem != agent.ca_pem {
-        return Err(Error::Configuration(
-            "kubelet identity belongs to another node/CA or unsupported format",
-        ));
-    }
-    if state.certificate_pem.is_none() {
-        let certificate = fetch_serving(agent, &state.csr_pem).await?;
-        let identity = Identity::from_pem(
-            certificate.certificate_pem.clone(),
-            state.private_key_pem.clone(),
-        )?;
-        h3s_certs::kubelet_server_config(&agent.ca_pem, &identity, &agent.name)?;
-        state.certificate_pem = Some(certificate.certificate_pem);
-        private::write(
-            &path,
-            &serde_json::to_vec(&state).expect("serving identity serialization"),
-            true,
-        )?;
-    }
-    let identity = Identity::from_pem(
-        state.certificate_pem.expect("serving certificate"),
-        state.private_key_pem,
-    )?;
+    let mut state = load_or_create_serving(agent, &path)?;
+    validate_serving(agent, &state)?;
+    let cert_pem = ensure_serving_cert(agent, &path, &mut state).await?;
+    let identity = Identity::from_pem(cert_pem, state.private_key_pem)?;
     Ok(h3s_certs::kubelet_server_config(
         &agent.ca_pem,
         &identity,
         &agent.name,
     )?)
 }
+/// # Errors
+fn load_or_create_serving(agent: &Agent, path: &std::path::Path) -> Result<Serving> {
+    if path.try_exists()? {
+        read_serving(path)
+    } else {
+        create_serving(agent, path)
+    }
+}
+/// # Errors
+fn read_serving(path: &std::path::Path) -> Result<Serving> {
+    let bytes = private::read(path, 1024 * 1024)?;
+    serde_json::from_slice(&bytes)
+        .map_err(|error| Error::Io(std::io::Error::new(std::io::ErrorKind::InvalidData, error)))
+}
+/// # Errors
+fn create_serving(agent: &Agent, path: &std::path::Path) -> Result<Serving> {
+    let (key, csr) = h3s_certs::node_key_and_csr()?;
+    let state = Serving {
+        version: 1,
+        node: agent.name.clone(),
+        ca_pem: agent.ca_pem.clone(),
+        private_key_pem: key,
+        csr_pem: csr,
+        certificate_pem: None,
+    };
+    write_serving(path, &state, false)?;
+    Ok(state)
+}
+/// # Errors
+fn validate_serving(agent: &Agent, state: &Serving) -> Result<()> {
+    if state.version != 1 || state.node != agent.name || state.ca_pem != agent.ca_pem {
+        return Err(Error::Configuration(
+            "kubelet identity belongs to another node/CA or unsupported format",
+        ));
+    }
+    Ok(())
+}
+/// # Errors
+async fn ensure_serving_cert(
+    agent: &Agent,
+    path: &std::path::Path,
+    state: &mut Serving,
+) -> Result<String> {
+    if let Some(cert) = &state.certificate_pem {
+        return Ok(cert.clone());
+    }
+    fetch_and_store_serving(agent, path, state).await
+}
+/// # Errors
+async fn fetch_and_store_serving(
+    agent: &Agent,
+    path: &std::path::Path,
+    state: &mut Serving,
+) -> Result<String> {
+    let response = fetch_serving(agent, &state.csr_pem).await?;
+    verify_serving_cert(agent, &response.certificate_pem, &state.private_key_pem)?;
+    state.certificate_pem = Some(response.certificate_pem.clone());
+    write_serving(path, state, true)?;
+    Ok(response.certificate_pem)
+}
+/// # Errors
+fn verify_serving_cert(agent: &Agent, cert_pem: &str, key_pem: &str) -> Result<()> {
+    let identity = Identity::from_pem(cert_pem.to_owned(), key_pem.to_owned())?;
+    h3s_certs::kubelet_server_config(&agent.ca_pem, &identity, &agent.name)?;
+    Ok(())
+}
+/// # Errors
+fn write_serving(path: &std::path::Path, state: &Serving, replace: bool) -> Result<()> {
+    let bytes = serde_json::to_vec(state)
+        .map_err(|error| Error::Io(std::io::Error::new(std::io::ErrorKind::InvalidData, error)))?;
+    Ok(private::write(path, &bytes, replace)?)
+}
+
 pub async fn serve(
     listener: TcpListener,
     tls: rustls::ServerConfig,
@@ -144,6 +178,36 @@ fn valid_id(value: &str) -> bool {
             .bytes()
             .all(|c| c.is_ascii_alphanumeric() || b"-_.".contains(&c))
 }
+struct HttpReply {
+    status: u16,
+    content_type: &'static str,
+    body: Bytes,
+}
+impl HttpReply {
+    fn text(status: u16, body: &'static str) -> Self {
+        Self {
+            status,
+            content_type: "text/plain; charset=utf-8",
+            body: Bytes::from_static(body.as_bytes()),
+        }
+    }
+    fn into_response(self) -> Response<Full<Bytes>> {
+        reply(self.status, self.content_type, self.body)
+    }
+}
+struct HttpError(u16, &'static str);
+struct LogQuery<'a> {
+    uid: &'a str,
+    container: &'a str,
+    attempt: u32,
+    timestamps: bool,
+    tail_lines: Option<usize>,
+}
+struct ExecQuery {
+    container_id: String,
+    timeout: i64,
+    cmd: Vec<String>,
+}
 async fn handle(
     request: Request<Incoming>,
     allowed: bool,
@@ -151,164 +215,260 @@ async fn handle(
     ready: Arc<std::sync::atomic::AtomicBool>,
     runtime: Option<Arc<runtime::Runtime>>,
 ) -> std::result::Result<Response<Full<Bytes>>, Infallible> {
-    if !allowed
-        || request.headers().contains_key("authorization")
-        || request
-            .headers()
-            .keys()
-            .any(|k| k.as_str().starts_with("impersonate-"))
-    {
+    if !authorized_request(allowed, request.headers()) {
         return Ok(text(403, "kubelet client identity required\n"));
     }
     let path = request.uri().path().to_owned();
     let method = request.method().as_str().to_owned();
     let query = request.uri().query().unwrap_or("").to_owned();
     if matches!(path.as_str(), "/healthz" | "/readyz") {
-        if method != "GET" {
-            return Ok(text(405, "GET required\n"));
-        }
-        if !query.is_empty() {
-            return Ok(text(400, "query parameters are not supported\n"));
-        }
-        return Ok(match path.as_str() {
-            "/healthz" => {
-                eprintln!("h3s kubelet node={node}: GET /healthz -> 200");
-                text(200, "ok\n")
-            }
-            "/readyz" if ready.load(std::sync::atomic::Ordering::Relaxed) => {
-                eprintln!("h3s kubelet node={node}: GET /readyz -> 200");
-                text(200, "ok\n")
-            }
-            _ => {
-                eprintln!("h3s kubelet node={node}: GET /readyz -> 503");
-                text(
-                    503,
-                    "runtime not ready: CRI runtime is absent or not ready\n",
-                )
-            }
-        });
+        return Ok(health_response(&path, &method, &query, &node, &ready).into_response());
     }
     let pairs: Vec<(String, String)> = serde_urlencoded::from_str(&query).unwrap_or_default();
-    if path == "/containerLogs" {
-        return Ok(container_logs(method, &pairs, runtime.as_deref()));
-    }
-    if path == "/exec" {
-        return Ok(exec_sync(method, &pairs, runtime.as_deref()).await);
-    }
-    Ok(text(404, "kubelet endpoint is not implemented\n"))
+    Ok(dispatch_runtime(&path, &method, &pairs, runtime.as_deref())
+        .await
+        .into_response())
 }
-fn container_logs(
-    method: String,
+fn authorized_request(allowed: bool, headers: &hyper::HeaderMap) -> bool {
+    allowed
+        && !headers.contains_key("authorization")
+        && !headers
+            .keys()
+            .any(|k| k.as_str().starts_with("impersonate-"))
+}
+fn health_response(
+    path: &str,
+    method: &str,
+    query: &str,
+    node: &str,
+    ready: &std::sync::atomic::AtomicBool,
+) -> HttpReply {
+    if method != "GET" {
+        return HttpReply::text(405, "GET required\n");
+    }
+    if !query.is_empty() {
+        return HttpReply::text(400, "query parameters are not supported\n");
+    }
+    if path == "/healthz" {
+        eprintln!("h3s kubelet node={node}: GET /healthz -> 200");
+        return HttpReply::text(200, "ok\n");
+    }
+    if ready.load(std::sync::atomic::Ordering::Relaxed) {
+        eprintln!("h3s kubelet node={node}: GET /readyz -> 200");
+        return HttpReply::text(200, "ok\n");
+    }
+    eprintln!("h3s kubelet node={node}: GET /readyz -> 503");
+    HttpReply::text(
+        503,
+        "runtime not ready: CRI runtime is absent or not ready\n",
+    )
+}
+async fn dispatch_runtime(
+    path: &str,
+    method: &str,
     pairs: &[(String, String)],
     runtime: Option<&runtime::Runtime>,
-) -> Response<Full<Bytes>> {
+) -> HttpReply {
+    match path {
+        "/containerLogs" => container_logs(method, pairs, runtime),
+        "/exec" => exec_sync(method, pairs, runtime).await,
+        _ => HttpReply::text(404, "kubelet endpoint is not implemented\n"),
+    }
+}
+fn container_logs(
+    method: &str,
+    pairs: &[(String, String)],
+    runtime: Option<&runtime::Runtime>,
+) -> HttpReply {
     if method != "GET" {
-        return text(405, "GET required\n");
+        return HttpReply::text(405, "GET required\n");
     }
     let Some(runtime) = runtime else {
-        return text(501, "runtime is not configured\n");
+        return HttpReply::text(501, "runtime is not configured\n");
     };
+    let query = match parse_log_query(pairs) {
+        Ok(q) => q,
+        Err(HttpError(code, msg)) => return HttpReply::text(code, msg),
+    };
+    match runtime.read_container_log(query.uid, query.container, query.attempt) {
+        Ok(bytes) => HttpReply {
+            status: 200,
+            content_type: "text/plain; charset=utf-8",
+            body: Bytes::from(runtime::format_container_log(
+                &bytes,
+                query.timestamps,
+                query.tail_lines,
+            )),
+        },
+        Err(_) => HttpReply::text(404, "container log not found\n"),
+    }
+}
+/// # Errors
+/// Returns HTTP 400 for duplicate or unsupported query parameters.
+fn parse_log_params(
+    pairs: &[(String, String)],
+) -> std::result::Result<BTreeMap<&str, &str>, HttpError> {
     let mut q = BTreeMap::new();
     for (k, v) in pairs {
         if q.insert(k.as_str(), v.as_str()).is_some() {
-            return text(400, "duplicate query parameter\n");
+            return Err(HttpError(400, "duplicate query parameter\n"));
         }
         if !matches!(
             k.as_str(),
             "uid" | "container" | "attempt" | "timestamps" | "tailLines"
         ) {
-            return text(400, "unsupported log query parameter\n");
+            return Err(HttpError(400, "unsupported log query parameter\n"));
         }
     }
+    Ok(q)
+}
+/// # Errors
+/// Returns HTTP 400 for missing or malformed log query fields.
+fn parse_log_query(pairs: &[(String, String)]) -> std::result::Result<LogQuery<'_>, HttpError> {
+    let q = parse_log_params(pairs)?;
+    let (uid, container) = parse_log_ids(&q)?;
+    let attempt = parse_u32_param(q.get("attempt").copied())?;
+    let tail_lines = parse_tail_lines(q.get("tailLines").copied())?;
+    let timestamps = matches!(q.get("timestamps").copied(), Some("true" | "1"));
+    Ok(LogQuery {
+        uid,
+        container,
+        attempt,
+        timestamps,
+        tail_lines,
+    })
+}
+/// # Errors
+/// Returns HTTP 400 when `uid` or `container` is missing or invalid.
+fn parse_log_ids<'a>(
+    q: &BTreeMap<&'a str, &'a str>,
+) -> std::result::Result<(&'a str, &'a str), HttpError> {
     let uid = q.get("uid").copied().unwrap_or("");
     let container = q.get("container").copied().unwrap_or("");
     if !valid_id(uid) || !valid_id(container) {
-        return text(400, "uid and container are required\n");
+        return Err(HttpError(400, "uid and container are required\n"));
     }
-    let attempt = match q.get("attempt").copied().unwrap_or("0").parse::<u32>() {
-        Ok(n) => n,
-        Err(_) => return text(400, "invalid attempt\n"),
-    };
-    let timestamps = matches!(q.get("timestamps").copied(), Some("true") | Some("1"));
-    let tail_lines = match q.get("tailLines") {
-        None => None,
-        Some(v) => match v.parse::<usize>() {
-            Ok(n) => Some(n),
-            Err(_) => return text(400, "invalid tailLines\n"),
-        },
-    };
-    match runtime.read_container_log(uid, container, attempt) {
-        Ok(bytes) => reply(
-            200,
-            "text/plain; charset=utf-8",
-            Bytes::from(runtime::format_container_log(
-                &bytes, timestamps, tail_lines,
-            )),
-        ),
-        Err(_) => text(404, "container log not found\n"),
+    Ok((uid, container))
+}
+/// # Errors
+/// Returns HTTP 400 when `attempt` is not a valid unsigned 32-bit integer.
+fn parse_u32_param(value: Option<&str>) -> std::result::Result<u32, HttpError> {
+    match value.unwrap_or("0").parse::<u32>() {
+        Ok(n) => Ok(n),
+        Err(_error) => Err(HttpError(400, "invalid attempt\n")),
     }
 }
-async fn exec_sync(
-    method: String,
-    pairs: &[(String, String)],
-    runtime: Option<&runtime::Runtime>,
-) -> Response<Full<Bytes>> {
-    if method != "POST" {
-        return text(405, "POST required\n");
-    }
-    let Some(runtime) = runtime else {
-        return text(501, "runtime is not configured\n");
+/// # Errors
+/// Returns HTTP 400 when `tailLines` is not a valid non-negative integer.
+fn parse_tail_lines(value: Option<&str>) -> std::result::Result<Option<usize>, HttpError> {
+    let Some(raw) = value else {
+        return Ok(None);
     };
-    let mut container_id = "";
-    let mut timeout = 10i64;
-    let mut cmd = Vec::new();
+    match raw.parse::<usize>() {
+        Ok(n) => Ok(Some(n)),
+        Err(_error) => Err(HttpError(400, "invalid tailLines\n")),
+    }
+}
+/// # Errors
+/// Returns HTTP 400 for invalid or duplicate exec query parameters.
+fn parse_exec_query(pairs: &[(String, String)]) -> std::result::Result<ExecQuery, HttpError> {
+    let mut query = ExecQuery {
+        container_id: String::new(),
+        timeout: 10,
+        cmd: Vec::new(),
+    };
     let mut seen_id = false;
     let mut seen_timeout = false;
     for (k, v) in pairs {
-        match k.as_str() {
-            "containerId" => {
-                if seen_id {
-                    return text(400, "duplicate query parameter\n");
-                }
-                seen_id = true;
-                container_id = v;
-            }
-            "timeoutSeconds" => {
-                if seen_timeout {
-                    return text(400, "duplicate query parameter\n");
-                }
-                seen_timeout = true;
-                match v.parse::<i64>() {
-                    Ok(n) if (1..=30).contains(&n) => timeout = n,
-                    _ => return text(400, "invalid timeoutSeconds\n"),
-                }
-            }
-            "command" => {
-                if v.is_empty() {
-                    return text(400, "command must not be empty\n");
-                }
-                cmd.push(v.clone());
-            }
-            _ => return text(400, "unsupported exec query parameter\n"),
+        apply_exec_entry(&mut query, &mut seen_id, &mut seen_timeout, k, v)?;
+    }
+    if !valid_id(&query.container_id) || query.cmd.is_empty() {
+        return Err(HttpError(400, "containerId and command are required\n"));
+    }
+    Ok(query)
+}
+/// # Errors
+/// Returns HTTP 400 for invalid or duplicate exec query parameters.
+fn apply_exec_entry(
+    query: &mut ExecQuery,
+    seen_id: &mut bool,
+    seen_timeout: &mut bool,
+    key: &str,
+    value: &str,
+) -> std::result::Result<(), HttpError> {
+    match key {
+        "containerId" => set_once(seen_id, || query.container_id = value.to_owned()),
+        "timeoutSeconds" => {
+            let parsed = parse_exec_timeout(value)?;
+            set_once(seen_timeout, || query.timeout = parsed)
         }
+        "command" => apply_exec_command(query, value),
+        _ => Err(HttpError(400, "unsupported exec query parameter\n")),
     }
-    if !valid_id(container_id) || cmd.is_empty() {
-        return text(400, "containerId and command are required\n");
+}
+/// # Errors
+/// Returns HTTP 400 if a command element is empty.
+fn apply_exec_command(query: &mut ExecQuery, value: &str) -> std::result::Result<(), HttpError> {
+    if value.is_empty() {
+        return Err(HttpError(400, "command must not be empty\n"));
     }
-    match runtime.exec_sync(container_id, cmd, timeout).await {
-        Ok(result) => reply(
-            200,
-            "application/json",
-            Bytes::from(
-                serde_json::to_vec(&serde_json::json!({
-                    "stdout": String::from_utf8_lossy(&result.stdout),
-                    "stderr": String::from_utf8_lossy(&result.stderr),
-                    "exitCode": result.exit_code
-                }))
-                .expect("exec JSON"),
-            ),
-        ),
-        Err(_) => text(502, "exec failed\n"),
+    query.cmd.push(value.to_owned());
+    Ok(())
+}
+/// # Errors
+/// Returns HTTP 400 when a single-value parameter is provided twice.
+fn set_once(seen: &mut bool, apply: impl FnOnce()) -> std::result::Result<(), HttpError> {
+    if *seen {
+        return Err(HttpError(400, "duplicate query parameter\n"));
+    }
+    *seen = true;
+    apply();
+    Ok(())
+}
+/// # Errors
+/// Returns HTTP 400 if `timeoutSeconds` is not an integer in `1..=30`.
+fn parse_exec_timeout(value: &str) -> std::result::Result<i64, HttpError> {
+    match value.parse::<i64>() {
+        Ok(n) if (1..=30).contains(&n) => Ok(n),
+        _ => Err(HttpError(400, "invalid timeoutSeconds\n")),
+    }
+}
+async fn exec_sync(
+    method: &str,
+    pairs: &[(String, String)],
+    runtime: Option<&runtime::Runtime>,
+) -> HttpReply {
+    if method != "POST" {
+        return HttpReply::text(405, "POST required\n");
+    }
+    let Some(runtime) = runtime else {
+        return HttpReply::text(501, "runtime is not configured\n");
+    };
+    let query = match parse_exec_query(pairs) {
+        Ok(parsed) => parsed,
+        Err(HttpError(code, msg)) => return HttpReply::text(code, msg),
+    };
+    match runtime
+        .exec_sync(&query.container_id, query.cmd, query.timeout)
+        .await
+    {
+        Ok(result) => encode_exec_result(&result),
+        Err(_) => HttpReply::text(502, "exec failed\n"),
+    }
+}
+fn encode_exec_result(result: &h3s_cri::v1::ExecSyncResponse) -> HttpReply {
+    let body = serde_json::json!({
+        "stdout": String::from_utf8_lossy(&result.stdout),
+        "stderr": String::from_utf8_lossy(&result.stderr),
+        "exitCode": result.exit_code
+    });
+    match serde_json::to_vec(&body) {
+        Ok(bytes) => HttpReply {
+            status: 200,
+            content_type: "application/json",
+            body: Bytes::from(bytes),
+        },
+        Err(_) => HttpReply::text(500, "exec encoding failed\n"),
     }
 }
 
@@ -348,11 +508,8 @@ mod tests {
             return;
         };
         let ok = pairs(&[("uid", "u"), ("container", "c")]);
-        assert_eq!(
-            container_logs("POST".into(), &ok, Some(&runtime)).status(),
-            405
-        );
-        assert_eq!(container_logs("GET".into(), &ok, None).status(), 501);
+        assert_eq!(container_logs("POST", &ok, Some(&runtime)).status, 405);
+        assert_eq!(container_logs("GET", &ok, None).status, 501);
         let cases = [
             (pairs(&[("uid", "a"), ("uid", "b")]), 400),
             (pairs(&[("other", "x")]), 400),
@@ -369,7 +526,7 @@ mod tests {
         ];
         for (query, expected) in cases {
             assert_eq!(
-                container_logs("GET".into(), &query, Some(&runtime)).status(),
+                container_logs("GET", &query, Some(&runtime)).status,
                 expected,
                 "query status for {query:?}"
             );
@@ -421,16 +578,11 @@ mod tests {
             return;
         };
         let ok = pairs(&[("containerId", "c"), ("command", "true")]);
-        assert_eq!(
-            exec_sync("GET".into(), &ok, Some(&runtime)).await.status(),
-            405
-        );
-        assert_eq!(exec_sync("POST".into(), &ok, None).await.status(), 501);
+        assert_eq!(exec_sync("GET", &ok, Some(&runtime)).await.status, 405);
+        assert_eq!(exec_sync("POST", &ok, None).await.status, 501);
         for (query, expected) in exec_error_cases(ok) {
             assert_eq!(
-                exec_sync("POST".into(), &query, Some(&runtime))
-                    .await
-                    .status(),
+                exec_sync("POST", &query, Some(&runtime)).await.status,
                 expected,
                 "exec status for {query:?}"
             );
@@ -587,5 +739,255 @@ mod tests {
             Some("cert".into()),
             "certificate parsed"
         );
+    }
+
+    /// # Panics
+    /// Panics if auth header checks or health responses regress.
+    #[test]
+    fn authorized_request_and_health_responses() {
+        let empty = hyper::HeaderMap::new();
+        assert!(authorized_request(true, &empty), "allowed clean headers");
+        assert!(!authorized_request(false, &empty), "disallowed rejected");
+        let mut auth = hyper::HeaderMap::new();
+        auth.insert(
+            "authorization",
+            hyper::header::HeaderValue::from_static("Bearer x"),
+        );
+        assert!(
+            !authorized_request(true, &auth),
+            "authorization header rejected"
+        );
+        let mut imp = hyper::HeaderMap::new();
+        imp.insert(
+            "impersonate-user",
+            hyper::header::HeaderValue::from_static("a"),
+        );
+        assert!(
+            !authorized_request(true, &imp),
+            "impersonate header rejected"
+        );
+        let ready = std::sync::atomic::AtomicBool::new(false);
+        assert_eq!(
+            health_response("/healthz", "POST", "", "n", &ready).status,
+            405
+        );
+        assert_eq!(
+            health_response("/healthz", "GET", "a=1", "n", &ready).status,
+            400
+        );
+        assert_eq!(
+            health_response("/healthz", "GET", "", "n", &ready).status,
+            200
+        );
+        assert_eq!(
+            health_response("/readyz", "GET", "", "n", &ready).status,
+            503
+        );
+        ready.store(true, std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(
+            health_response("/readyz", "GET", "", "n", &ready).status,
+            200
+        );
+    }
+
+    /// # Panics
+    /// Panics if runtime routing, exec encoding, or 200 log reading regresses.
+    #[tokio::test]
+    async fn dispatch_encode_and_container_logs_success() {
+        assert_eq!(
+            dispatch_runtime("/unknown", "GET", &[], None).await.status,
+            404
+        );
+        assert_eq!(
+            dispatch_runtime("/containerLogs", "GET", &[], None)
+                .await
+                .status,
+            501
+        );
+        assert_eq!(
+            dispatch_runtime("/exec", "POST", &[], None).await.status,
+            501
+        );
+        let resp = encode_exec_result(&h3s_cri::v1::ExecSyncResponse {
+            stdout: b"ok".to_vec(),
+            stderr: b"err".to_vec(),
+            exit_code: 3,
+        });
+        assert_eq!(resp.status, 200, "exec encoding status");
+        let Some(dir) = tempfile::tempdir().ok() else {
+            return;
+        };
+        let Some(rt) = runtime(dir.path()) else {
+            return;
+        };
+        let log_file = rt.container_log_file("u", "c", 0);
+        if let Some(parent) = log_file.parent() {
+            assert!(std::fs::create_dir_all(parent).is_ok(), "create log dir");
+        }
+        assert!(
+            std::fs::write(&log_file, b"hello\nworld\n").is_ok(),
+            "write log"
+        );
+        let q = pairs(&[
+            ("uid", "u"),
+            ("container", "c"),
+            ("tailLines", "1"),
+            ("timestamps", "true"),
+        ]);
+        assert_eq!(container_logs("GET", &q, Some(&rt)).status, 200);
+    }
+
+    /// # Panics
+    /// Panics if serving identity validation or persistence regresses.
+    #[tokio::test]
+    async fn serving_validation_and_reload_checks() {
+        let Some(root) = tempfile::tempdir().ok() else {
+            return;
+        };
+        let Some(pki) = h3s_certs::ClusterPki::open_or_create(
+            &root.path().join("tls"),
+            &["localhost".into(), "127.0.0.1".into()],
+        )
+        .ok() else {
+            return;
+        };
+        let Some(mut agent) = agent_for_status(&pki, root.path(), "200 OK", "{}").await else {
+            return;
+        };
+        agent.ca_pem = pki.ca_pem().to_owned();
+        let mut s = Serving {
+            version: 1,
+            node: agent.name.clone(),
+            ca_pem: agent.ca_pem.clone(),
+            private_key_pem: "k".repeat(3000),
+            csr_pem: "c".into(),
+            certificate_pem: None,
+        };
+        assert!(validate_serving(&agent, &s).is_ok(), "matching serving");
+        s.version = 2;
+        assert!(validate_serving(&agent, &s).is_err(), "wrong version");
+        assert!(
+            verify_serving_cert(&agent, "bad", "bad").is_err(),
+            "bad cert"
+        );
+        let path = agent.agent_dir.join("serving.json");
+        use std::os::unix::fs::PermissionsExt;
+        assert!(
+            std::fs::set_permissions(&agent.agent_dir, std::fs::Permissions::from_mode(0o700))
+                .is_ok(),
+            "chmod"
+        );
+        s.version = 1;
+        assert!(
+            write_serving(&path, &s, false).is_ok(),
+            "write >2KiB serving"
+        );
+        assert!(
+            load_or_create_serving(&agent, &path).is_ok(),
+            "read >2KiB serving"
+        );
+        let q = pairs(&[
+            ("containerId", "a"),
+            ("timeoutSeconds", "15"),
+            ("command", "x"),
+        ]);
+        assert_eq!(parse_exec_query(&q).ok().map(|p| p.timeout), Some(15));
+        assert_eq!(HttpReply::text(204, "").into_response().status(), 204);
+    }
+
+    /// # Panics
+    /// Panics if configuration fails to fetch, persist, or reload a cached cert.
+    #[tokio::test]
+    async fn configuration_fetches_and_caches_serving_cert() {
+        let Some(root) = tempfile::tempdir().ok() else {
+            return;
+        };
+        let Some(pki) = h3s_certs::ClusterPki::open_or_create(
+            &root.path().join("tls"),
+            &["localhost".into(), "127.0.0.1".into()],
+        )
+        .ok() else {
+            return;
+        };
+        let Some((key, csr)) = h3s_certs::node_key_and_csr().ok() else {
+            return;
+        };
+        let Some(cert) = pki.sign_kubelet_csr("worker", &csr).ok() else {
+            return;
+        };
+        let body: &'static str = Box::leak(
+            serde_json::json!({"certificate_pem": cert})
+                .to_string()
+                .into_boxed_str(),
+        );
+        let Some(mut agent) = agent_for_status(&pki, root.path(), "200 OK", body).await else {
+            return;
+        };
+        agent.ca_pem = pki.ca_pem().to_owned();
+        use std::os::unix::fs::PermissionsExt;
+        assert!(
+            std::fs::set_permissions(&agent.agent_dir, std::fs::Permissions::from_mode(0o700))
+                .is_ok(),
+            "chmod 0700"
+        );
+        let path = agent.agent_dir.join("serving.json");
+        let s = Serving {
+            version: 1,
+            node: agent.name.clone(),
+            ca_pem: agent.ca_pem.clone(),
+            private_key_pem: key,
+            csr_pem: csr,
+            certificate_pem: None,
+        };
+        assert!(write_serving(&path, &s, false).is_ok(), "write serving");
+        assert!(configuration(&agent).await.is_ok(), "fetch and save cert");
+        assert!(configuration(&agent).await.is_ok(), "reload cached cert");
+    }
+
+    /// # Panics
+    /// Panics if serving refuses valid loopback mTLS health checks.
+    #[tokio::test]
+    async fn serve_and_handle_loopback_healthz() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let pki =
+            h3s_certs::ClusterPki::open_or_create(&root.path().join("tls"), &["localhost".into()])
+                .expect("pki");
+        let (key, csr) = h3s_certs::node_key_and_csr().expect("csr");
+        let cert = pki.sign_kubelet_csr("worker", &csr).expect("sign");
+        let srv_id = h3s_certs::Identity::from_pem(cert, key).expect("srv_id");
+        let cli_id = pki
+            .issue_client(h3s_api::KUBELET_CLIENT_ID, None)
+            .expect("cli_id");
+        let tls = h3s_certs::kubelet_server_config(pki.ca_pem(), &srv_id, "worker").expect("tls");
+        let cli_tls = pki.client_config(Some(&cli_id)).expect("cli_tls");
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let ready = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let task = tokio::spawn(serve(listener, tls, "worker".into(), ready, None));
+        let dns = h3s_certs::kubelet_dns_name("worker");
+        let http = reqwest::Client::builder()
+            .use_preconfigured_tls(cli_tls)
+            .no_proxy()
+            .resolve(&dns, ([127, 0, 0, 1], port).into())
+            .build()
+            .expect("http");
+        let ok = http
+            .get(format!("https://{dns}:{port}/healthz"))
+            .send()
+            .await
+            .expect("get")
+            .status()
+            .as_u16();
+        let nf = http
+            .get(format!("https://{dns}:{port}/unknown"))
+            .send()
+            .await
+            .expect("get2")
+            .status()
+            .as_u16();
+        task.abort();
+        assert_eq!((ok, nf), (200, 404));
     }
 }

@@ -7,6 +7,7 @@ mod capacity;
 mod dns;
 #[cfg(test)]
 mod fake_api;
+mod fsm;
 pub use dns::ClusterDns;
 pub use node::parse_node_labels;
 pub use servers::normalize_servers;
