@@ -393,6 +393,9 @@ async fn dispatch(api: &Api, peer: Peer, request: Request<Body>) -> Result<Respo
     if path == "/v1-h3s/serving" {
         return bootstrap::serving(api, &user, request).await;
     }
+    if path == "/v1-h3s/renew" {
+        return bootstrap::renew(api, &user, request).await;
+    }
     if path == "/v1-h3s/connect" {
         return supervisor::connect(api, &user, request).await;
     }

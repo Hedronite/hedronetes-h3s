@@ -2148,6 +2148,7 @@ mod tests {
             name: "worker".into(),
             ip: "192.0.2.2".parse().expect("node ip"),
             tunnel_tls: Arc::new(pki.client_config(None).expect("tunnel tls")),
+            client_cert_resolver: None,
             tunnel_urls: Vec::new(),
             ca_pem: pki.ca_pem().to_owned(),
             agent_dir: dir.to_owned(),

@@ -133,6 +133,7 @@ pub struct Agent {
     name: String,
     ip: IpAddr,
     tunnel_tls: Arc<rustls::ClientConfig>,
+    client_cert_resolver: Option<h3s_certs::ReloadableClientCert>,
     tunnel_urls: Vec<String>,
     ca_pem: String,
     agent_dir: PathBuf,
@@ -369,6 +370,32 @@ fn load_or_create_enrollment(
         .map_err(|error| Error::Io(std::io::Error::new(std::io::ErrorKind::InvalidData, error)))
 }
 /// # Errors
+/// # Errors
+fn load_existing_enrollment(path: &Path) -> Result<Enrollment> {
+    let bytes = private::read(path, MAX_CA_BYTES_U64)?;
+    serde_json::from_slice(&bytes)
+        .map_err(|error| Error::Io(std::io::Error::new(std::io::ErrorKind::InvalidData, error)))
+}
+/// # Errors
+fn enrollment_expiring(enrollment: &Enrollment, window: time::Duration) -> Result<bool> {
+    let Some(cert_pem) = enrollment.certificate_pem.as_deref() else {
+        return Ok(false);
+    };
+    let current = Identity::from_pem(cert_pem.to_owned(), enrollment.private_key_pem.clone())?;
+    Ok(current.not_after()? <= time::OffsetDateTime::now_utc() + window)
+}
+/// # Errors
+fn persist_renewed_enrollment(
+    path: &Path,
+    enrollment: &mut Enrollment,
+    cert_pem: &str,
+) -> Result<()> {
+    enrollment.certificate_pem = Some(cert_pem.to_owned());
+    let bytes = serde_json::to_vec(enrollment)
+        .map_err(|error| Error::Io(std::io::Error::new(std::io::ErrorKind::InvalidData, error)))?;
+    Ok(private::write(path, &bytes, true)?)
+}
+/// # Errors
 fn validate_enrollment(enrollment: &Enrollment, node_name: &str, ca: &str) -> Result<()> {
     let ok = enrollment.version == 1
         && enrollment.node_name == node_name
@@ -487,11 +514,15 @@ fn build_agent_tls(
     cert_pem: String,
     key_pem: String,
     node_name: &str,
-) -> Result<(rustls::ClientConfig, Client)> {
+) -> Result<(
+    rustls::ClientConfig,
+    Client,
+    h3s_certs::ReloadableClientCert,
+)> {
     let identity = Identity::from_pem(cert_pem, key_pem)?;
-    let tls = h3s_certs::node_client_config(ca, &identity, node_name)?;
+    let (tls, resolver) = h3s_certs::node_client_config_with_resolver(ca, &identity, node_name)?;
     let client = builder().tls_backend_preconfigured(tls.clone()).build()?;
-    Ok((tls, client))
+    Ok((tls, client, resolver))
 }
 /// # Panics
 /// Panics only if called before enrollment persisted a certificate.
@@ -501,7 +532,7 @@ fn build_h3s_agent(config: Config, state: EnrollState) -> Result<Agent> {
         .enrollment
         .certificate_pem
         .expect("enrolled certificate");
-    let (tls, client) = build_agent_tls(
+    let (tls, client, resolver) = build_agent_tls(
         &state.ca,
         cert_pem,
         state.enrollment.private_key_pem,
@@ -520,6 +551,7 @@ fn build_h3s_agent(config: Config, state: EnrollState) -> Result<Agent> {
         name: config.node_name,
         ip: config.node_ip,
         tunnel_tls: Arc::new(tls),
+        client_cert_resolver: Some(resolver),
         tunnel_urls,
         ca_pem: state.ca,
         agent_dir: state.dir,
@@ -719,6 +751,7 @@ async fn connect_kubeconfig(config: Config) -> Result<Agent> {
         name: config.node_name,
         ip: config.node_ip,
         tunnel_tls: Arc::new(loaded.tls),
+        client_cert_resolver: None,
         tunnel_urls: Vec::new(),
         ca_pem: loaded.ca_pem,
         agent_dir: dir,
@@ -1021,6 +1054,74 @@ impl Agent {
             result = proxy => result,
         }
     }
+    /// Renew the native node client certificate via `/v1-h3s/renew` when expiring
+    /// within `window`, updating both API and supervisor tunnel TLS resolvers.
+    ///
+    /// Always returns `Ok(false)` in `JoinMode::Kubeconfig`.
+    ///
+    /// # Errors
+    /// Returns identity I/O, renewal transport/status, validation, or update failures.
+    pub async fn renew_client_cert_if_expiring(&self, window: time::Duration) -> Result<bool> {
+        if self.join_mode != JoinMode::H3s {
+            return Ok(false);
+        }
+        let Some(resolver) = self.client_cert_resolver.as_ref() else {
+            return Ok(false);
+        };
+        self.rotate_client_identity(resolver, window).await
+    }
+    /// # Errors
+    async fn rotate_client_identity(
+        &self,
+        resolver: &h3s_certs::ReloadableClientCert,
+        window: time::Duration,
+    ) -> Result<bool> {
+        let path = self.agent_dir.join("identity.json");
+        let mut enrollment = load_existing_enrollment(&path)?;
+        if !enrollment_expiring(&enrollment, window)? {
+            return Ok(false);
+        }
+        let rotated = self.fetch_renewed_client_cert(&enrollment).await?;
+        self.install_renewed_identity(&path, &mut enrollment, &rotated, resolver)
+    }
+    /// # Errors
+    fn install_renewed_identity(
+        &self,
+        path: &Path,
+        enrollment: &mut Enrollment,
+        rotated: &Identity,
+        resolver: &h3s_certs::ReloadableClientCert,
+    ) -> Result<bool> {
+        h3s_certs::validate_node_client_identity(&self.ca_pem, rotated, &self.name)?;
+        persist_renewed_enrollment(path, enrollment, rotated.certificate_pem())?;
+        resolver.update(rotated)?;
+        Ok(true)
+    }
+    /// # Errors
+    async fn fetch_renewed_client_cert(&self, enrollment: &Enrollment) -> Result<Identity> {
+        let payload = serde_json::json!({"csr_pem": enrollment.csr_pem});
+        let (code, value) = self
+            .request_with(Method::POST, "v1-h3s/renew", Some(payload), true)
+            .await?;
+        let cert_pem = decode_join_cert(code, value)?;
+        Ok(Identity::from_pem(
+            cert_pem,
+            enrollment.private_key_pem.clone(),
+        )?)
+    }
+    /// Renew the kubelet serving certificate when expiring within `window` and swap it live.
+    ///
+    /// Always returns `Ok(false)` in `JoinMode::Kubeconfig`.
+    ///
+    /// # Errors
+    /// Returns serving identity I/O, issuance, validation, or resolver update failures.
+    pub async fn renew_serving_cert_if_expiring(
+        &self,
+        resolver: &h3s_certs::ReloadableServerCert,
+        window: time::Duration,
+    ) -> Result<bool> {
+        service::renew_serving_cert_if_expiring(self, resolver, window).await
+    }
     /// Register and run the selected join mode's steady loops.
     ///
     /// # Errors
@@ -1030,7 +1131,7 @@ impl Agent {
         if self.join_mode == JoinMode::Kubeconfig {
             return self.run_kubeconfig().await;
         }
-        let tls = service::configuration(self).await?;
+        let (tls, _serving_resolver) = service::configuration_with_resolver(self).await?;
         let (listener, target) = self.bind_kubelet_listener().await?;
         self.serve_h3s(listener, tls, target).await
     }
@@ -1253,6 +1354,7 @@ pub(crate) fn test_agent(
         name: "worker".into(),
         ip: "192.0.2.2".parse().ok()?,
         tunnel_tls: Arc::new(tls),
+        client_cert_resolver: None,
         tunnel_urls: Vec::new(),
         ca_pem: String::new(),
         agent_dir: dir.to_owned(),
@@ -2394,5 +2496,158 @@ connection: close
         agent.service_proxy_nft = None;
         assert_eq!(agent.observe_readiness().await.reason, "KubeletReady");
         srv.abort();
+    }
+    /// # Panics
+    /// Panics when kubeconfig mode attempts native certificate renewal.
+    #[tokio::test]
+    async fn renew_client_cert_is_noop_in_kubeconfig_mode() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let client = Client::builder().build().expect("client");
+        let mut agent = test_agent(dir.path(), None, client).expect("agent");
+        agent.join_mode = JoinMode::Kubeconfig;
+        let rotated = agent
+            .renew_client_cert_if_expiring(time::Duration::days(400))
+            .await
+            .expect("kubeconfig noop");
+        assert!(!rotated, "kubeconfig mode never calls /v1-h3s/renew");
+    }
+
+    /// # Panics
+    fn write_test_enrollment(
+        dir: &Path,
+        endpoint: String,
+        ca: &str,
+        key: String,
+        csr: String,
+        cert: String,
+    ) {
+        let e = Enrollment {
+            version: 1,
+            _server: endpoint,
+            node_name: "worker".to_owned(),
+            ca_pem: ca.to_owned(),
+            private_key_pem: key,
+            csr_pem: csr,
+            password: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".to_owned(),
+            certificate_pem: Some(cert),
+        };
+        private::write(
+            &dir.join("identity.json"),
+            &serde_json::to_vec(&e).expect("json"),
+            false,
+        )
+        .expect("write");
+    }
+    /// # Panics
+    async fn renew_fixture(
+        dir: &Path,
+    ) -> (
+        Agent,
+        h3s_certs::ReloadableClientCert,
+        Vec<u8>,
+        Vec<u8>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        let pki = h3s_certs::ClusterPki::open_or_create(
+            &dir.join("pki"),
+            &["localhost".to_owned(), "127.0.0.1".to_owned()],
+        )
+        .expect("pki");
+        let agent_dir = dir.join("agent");
+        private::directory(&agent_dir).expect("agent dir");
+        let (key, csr) = h3s_certs::node_key_and_csr().expect("csr");
+        let c1 = pki.sign_node_csr("worker", &csr).expect("c1");
+        let c2 = pki.sign_node_csr("worker", &csr).expect("c2");
+        let s1 = Identity::from_pem(c1.clone(), key.clone())
+            .expect("i1")
+            .serial_number()
+            .expect("s1");
+        let s2 = Identity::from_pem(c2.clone(), key.clone())
+            .expect("i2")
+            .serial_number()
+            .expect("s2");
+        let (endpoint, task) = spawn_tls_json_reply(
+            &pki,
+            200,
+            serde_json::json!({"certificate_pem": c2}).to_string(),
+        )
+        .await;
+        let (tls, client, resolver) =
+            build_agent_tls(pki.ca_pem(), c1.clone(), key.clone(), "worker").expect("tls");
+        let mut agent = test_agent(&agent_dir, Some(&endpoint), client).expect("agent");
+        agent.ca_pem = pki.ca_pem().to_owned();
+        agent.tunnel_tls = Arc::new(tls);
+        agent.client_cert_resolver = Some(resolver.clone());
+        write_test_enrollment(&agent_dir, endpoint, pki.ca_pem(), key, csr, c1);
+        (agent, resolver, s1, s2, task)
+    }
+
+    /// # Panics
+    /// Panics when native client renewal fails to persist or swap resolver state.
+    #[tokio::test]
+    async fn renew_client_cert_rotates_identity_and_resolver() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (agent, resolver, first_serial, expected_serial, task) =
+            renew_fixture(dir.path()).await;
+        assert!(
+            !agent
+                .renew_client_cert_if_expiring(time::Duration::days(1))
+                .await
+                .expect("fresh"),
+            "fresh cert is skipped"
+        );
+        assert!(
+            agent
+                .renew_client_cert_if_expiring(time::Duration::days(400))
+                .await
+                .expect("rotate"),
+            "expiring cert rotates"
+        );
+        let stored: Enrollment = serde_json::from_slice(
+            &private::read(&agent.agent_dir.join("identity.json"), MAX_CA_BYTES_U64).expect("read"),
+        )
+        .expect("decode");
+        let stored_id = Identity::from_pem(
+            stored.certificate_pem.expect("stored cert"),
+            stored.private_key_pem,
+        )
+        .expect("stored id");
+        assert_eq!(stored_id.serial_number().expect("s"), expected_serial);
+        assert_ne!(stored_id.serial_number().expect("s2"), first_serial);
+        assert_eq!(
+            resolver.current().cert.first().expect("leaf").as_ref(),
+            stored_id.certificate_der().expect("der").as_ref(),
+            "live resolver updated"
+        );
+        task.abort();
+    }
+
+    /// # Panics
+    async fn spawn_tls_json_reply(
+        pki: &h3s_certs::ClusterPki,
+        code: u16,
+        body: String,
+    ) -> (String, tokio::task::JoinHandle<()>) {
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(pki.server_config().expect("tls")));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let task = tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            if let Ok((tcp, _)) = listener.accept().await {
+                if let Ok(mut sock) = acceptor.accept(tcp).await {
+                    let mut buf = [0u8; 2048];
+                    drop(sock.read(&mut buf).await);
+                    let resp = format!(
+                        "HTTP/1.1 {code} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    drop(sock.write_all(resp.as_bytes()).await);
+                    drop(sock.shutdown().await);
+                }
+            }
+        });
+        (format!("https://{addr}"), task)
     }
 }
