@@ -1510,10 +1510,29 @@ mod tests {
         );
     }
 
-    #[tokio::test]
     /// # Panics
-    /// Panics if active_endpoint or ensure_watch ignores sticky selector failover.
-    async fn active_endpoint_and_ensure_watch_follow_sticky_failover() {
+    /// Panics if active_endpoint ignores sticky failover or out-of-range fallback.
+    #[test]
+    fn active_endpoint_follows_selector_and_falls_back() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut agent = test_agent(dir.path(), None, client().expect("client")).expect("agent");
+        assert!(agent.active_endpoint().is_none(), "empty endpoints -> None");
+        let url0 = Url::parse("https://127.0.0.1:1/").expect("url0");
+        let url1 = Url::parse("https://127.0.0.1:2/").expect("url1");
+        agent.endpoints = vec![url0.clone(), url1.clone()];
+        agent.selector = Mutex::new(EndpointSelector::new(2));
+        assert_eq!(agent.active_endpoint(), Some(url0.clone()), "primary");
+        agent.selector.lock().expect("selector").failure(0);
+        assert_eq!(agent.active_endpoint(), Some(url1), "sticky backup");
+        agent.selector = Mutex::new(EndpointSelector::new(4));
+        agent.selector.lock().expect("selector").success(3);
+        assert_eq!(agent.active_endpoint(), Some(url0), "fallback to first");
+    }
+
+    /// # Panics
+    /// Panics if ensure_watch dials the dead primary instead of the sticky backup.
+    #[tokio::test]
+    async fn ensure_watch_dials_sticky_failover_backup() {
         let dir = tempfile::tempdir().expect("tempdir");
         let http_client = Client::builder()
             .no_proxy()
@@ -1521,39 +1540,19 @@ mod tests {
             .build()
             .expect("http client");
         let mut agent = test_agent(dir.path(), None, http_client).expect("agent");
-        assert!(agent.active_endpoint().is_none(), "empty endpoints -> None");
-
         let primary = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
             .expect("bind primary");
         let backup = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
             .expect("bind backup");
-        let url0 = Url::parse(&format!(
-            "http://{}/",
-            primary.local_addr().expect("primary addr")
-        ))
-        .expect("url0");
-        let url1 = Url::parse(&format!(
-            "http://{}/",
-            backup.local_addr().expect("backup addr")
-        ))
-        .expect("url1");
-        agent.endpoints = vec![url0.clone(), url1.clone()];
+        let p_url =
+            Url::parse(&format!("http://{}/", primary.local_addr().expect("p"))).expect("u0");
+        let b_url =
+            Url::parse(&format!("http://{}/", backup.local_addr().expect("b"))).expect("u1");
+        agent.endpoints = vec![p_url, b_url];
         agent.selector = Mutex::new(EndpointSelector::new(2));
-        assert_eq!(
-            agent.active_endpoint(),
-            Some(url0.clone()),
-            "initial primary"
-        );
-
         agent.selector.lock().expect("selector").failure(0);
-        assert_eq!(
-            agent.active_endpoint(),
-            Some(url1.clone()),
-            "sticky failover to backup"
-        );
-
         let (tx, _rx) = tokio::sync::mpsc::channel(8);
         let mut task = None;
         agent.ensure_watch("7", &tx, &mut task);
@@ -1562,16 +1561,8 @@ mod tests {
             .expect("backup accept timeout")
             .expect("backup accept");
         drop(accepted);
-        let primary_hit = tokio::time::timeout(Duration::from_millis(50), primary.accept()).await;
-        assert!(primary_hit.is_err(), "dead primary must not be dialed");
+        let hit = tokio::time::timeout(Duration::from_millis(50), primary.accept()).await;
+        assert!(hit.is_err(), "dead primary must not be dialed");
         abort_watch(&mut task);
-
-        agent.selector = Mutex::new(EndpointSelector::new(4));
-        agent.selector.lock().expect("selector").success(3);
-        assert_eq!(
-            agent.active_endpoint(),
-            Some(url0),
-            "out-of-range active index falls back to first endpoint"
-        );
     }
 }
