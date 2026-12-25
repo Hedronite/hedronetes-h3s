@@ -179,7 +179,12 @@ impl Hub {
         let rx = request_stream_open(&sender)?;
         tokio::time::timeout(Duration::from_secs(5), handshake_kubelet(rx, permit))
             .await
-            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "supervisor open timed out"))?
+            .map_err(|err| {
+                io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    format!("supervisor open timed out: {err}"),
+                )
+            })?
     }
     /// Looks up the active supervisor channel and semaphore for `node`.
     ///
@@ -203,10 +208,10 @@ impl Hub {
 /// # Errors
 /// Returns `WouldBlock` when active stream capacity is exhausted.
 fn acquire_stream_permit(slots: &Arc<Semaphore>) -> io::Result<OwnedSemaphorePermit> {
-    Arc::clone(slots).try_acquire_owned().map_err(|_| {
+    Arc::clone(slots).try_acquire_owned().map_err(|err| {
         io::Error::new(
             io::ErrorKind::WouldBlock,
-            "supervisor active stream capacity reached",
+            format!("supervisor active stream capacity reached: {err}"),
         )
     })
 }
@@ -218,10 +223,10 @@ fn request_stream_open(
     sender: &mpsc::Sender<Reply>,
 ) -> io::Result<oneshot::Receiver<io::Result<RawStream>>> {
     let (tx, rx) = oneshot::channel();
-    sender.try_send(tx).map_err(|_| {
+    sender.try_send(tx).map_err(|err| {
         io::Error::new(
             io::ErrorKind::WouldBlock,
-            "supervisor open capacity reached",
+            format!("supervisor open capacity reached: {err}"),
         )
     })?;
     Ok(rx)
@@ -243,7 +248,12 @@ async fn handshake_kubelet(
     rx: oneshot::Receiver<io::Result<RawStream>>,
     permit: OwnedSemaphorePermit,
 ) -> io::Result<TunnelStream> {
-    let mut stream = rx.await.map_err(|_| disconnected())??;
+    let mut stream = rx.await.map_err(|err| {
+        io::Error::new(
+            io::ErrorKind::NotConnected,
+            format!("node supervisor is not connected: {err}"),
+        )
+    })??;
     let ack = send_kubelet_probe(&mut stream).await?;
     decode_kubelet_ack(ack, stream, permit)
 }
@@ -305,9 +315,14 @@ fn poll_outbound_or_request(
         pending.take();
     }
     if pending.is_some() {
-        return conn
-            .poll_new_outbound(cx)
-            .map(|result| MuxEvent::Open(result.map(|s| s.compat()).map_err(|_| disconnected())));
+        return conn.poll_new_outbound(cx).map(|result| {
+            MuxEvent::Open(result.map(|s| s.compat()).map_err(|err| {
+                io::Error::new(
+                    io::ErrorKind::NotConnected,
+                    format!("node supervisor is not connected: {err}"),
+                )
+            }))
+        });
     }
     opens.poll_recv(cx).map(MuxEvent::Request)
 }
@@ -427,7 +442,7 @@ mod tests {
         fn start_send(self: Pin<&mut Self>, item: socket::Frame) -> io::Result<()> {
             self.tx
                 .try_send(Ok(item))
-                .map_err(|_| io::Error::from(io::ErrorKind::BrokenPipe))
+                .map_err(|err| io::Error::new(io::ErrorKind::BrokenPipe, err))
         }
         fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
             Poll::Ready(Ok(()))

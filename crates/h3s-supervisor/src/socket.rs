@@ -59,7 +59,12 @@ async fn write_binary_frame(
     }
     tokio::time::timeout(Duration::from_secs(10), write.write_all(data))
         .await
-        .map_err(|_| timed_out())?
+        .map_err(|err| {
+            io::Error::new(
+                io::ErrorKind::TimedOut,
+                format!("supervisor transport stalled: {err}"),
+            )
+        })?
 }
 /// Queues a pong response for a bounded ping payload.
 ///
@@ -72,7 +77,7 @@ async fn reply_ping_frame(control_tx: &mpsc::Sender<Frame>, data: Bytes) -> io::
     control_tx
         .send(Frame::Pong(data))
         .await
-        .map_err(|_| io::Error::from(io::ErrorKind::BrokenPipe))
+        .map_err(|err| io::Error::new(io::ErrorKind::BrokenPipe, err))
 }
 fn record_pong_ack(ack_tx: &watch::Sender<Instant>, expected: &AtomicU64, data: &[u8]) {
     if data == expected.load(Ordering::Relaxed).to_be_bytes() {
@@ -172,7 +177,12 @@ async fn run_transmit(
     {
         tokio::time::timeout(Duration::from_secs(10), sink.send(frame))
             .await
-            .map_err(|_| timed_out())??;
+            .map_err(|err| {
+                io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    format!("supervisor transport stalled: {err}"),
+                )
+            })??;
     }
     Ok(())
 }

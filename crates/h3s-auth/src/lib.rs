@@ -93,7 +93,7 @@ fn parse_single_cn(certificate: &X509Certificate<'_>) -> Result<String, InvalidI
     if names.next().is_some() {
         return Err(InvalidIdentity);
     }
-    let name = first.as_str().map_err(|_| InvalidIdentity)?;
+    let name = first.as_str().ok().ok_or(InvalidIdentity)?;
     Ok(valid_dn_text(name)?.to_owned())
 }
 fn push_unique_group(groups: &mut Vec<String>, group: &str) {
@@ -108,7 +108,7 @@ fn push_unique_group(groups: &mut Vec<String>, group: &str) {
 fn parse_org_groups(certificate: &X509Certificate<'_>) -> Result<Vec<String>, InvalidIdentity> {
     let mut groups = Vec::new();
     for org in certificate.subject().iter_organization() {
-        let org = valid_dn_text(org.as_str().map_err(|_| InvalidIdentity)?)?;
+        let org = valid_dn_text(org.as_str().ok().ok_or(InvalidIdentity)?)?;
         push_unique_group(&mut groups, org);
     }
     push_unique_group(&mut groups, "system:authenticated");

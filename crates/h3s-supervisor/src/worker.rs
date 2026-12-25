@@ -110,7 +110,8 @@ fn classify_ws_message(message: Message) -> io::Result<Frame> {
 fn adapt_in_message(
     message: Result<Message, tokio_tungstenite::tungstenite::Error>,
 ) -> io::Result<Frame> {
-    let message = message.map_err(|_| transport_error())?;
+    let message = message
+        .map_err(|err| io::Error::other(format!("supervisor WebSocket transport failed: {err}")))?;
     classify_ws_message(message)
 }
 fn adapt_out_frame(frame: Frame) -> Message {
@@ -257,7 +258,7 @@ async fn read_service_tag(
 ) -> io::Result<u8> {
     tokio::time::timeout(Duration::from_secs(3), stream.read_u8())
         .await
-        .map_err(|_| transport_error())?
+        .map_err(|err| io::Error::other(format!("supervisor WebSocket transport failed: {err}")))?
 }
 /// Sends a rejection byte (`0`) and shuts down the stream.
 ///
