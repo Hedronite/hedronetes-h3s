@@ -54,8 +54,9 @@ pub async fn configuration(agent: &Agent) -> Result<rustls::ServerConfig> {
 /// # Errors
 fn load_or_create_serving(agent: &Agent, path: &std::path::Path) -> Result<Serving> {
     if path.try_exists()? {
-        return serde_json::from_slice(&private::read(path, 1024 * 1024)?)
-            .map_err(|_| Error::Configuration("corrupt kubelet serving identity"));
+        return serde_json::from_slice(&private::read(path, 1024 * 1024)?).map_err(|error| {
+            Error::Io(std::io::Error::new(std::io::ErrorKind::InvalidData, error))
+        });
     }
     let (key, csr) = h3s_certs::node_key_and_csr()?;
     let state = Serving {
@@ -310,19 +311,17 @@ fn parse_log_query(pairs: &[(String, String)]) -> ParseResult<LogQuery<'_>> {
     if !valid_id(uid) || !valid_id(container) {
         return Err(HttpError(400, "uid and container are required\n"));
     }
-    let attempt = q
-        .get("attempt")
-        .copied()
-        .unwrap_or("0")
-        .parse::<u32>()
-        .map_err(|_| HttpError(400, "invalid attempt\n"))?;
-    let tail_lines = q
-        .get("tailLines")
-        .map(|v| {
-            v.parse::<usize>()
-                .map_err(|_| HttpError(400, "invalid tailLines\n"))
-        })
-        .transpose()?;
+    let attempt = match q.get("attempt").copied().unwrap_or("0").parse::<u32>() {
+        Ok(n) => n,
+        Err(_error) => return Err(HttpError(400, "invalid attempt\n")),
+    };
+    let tail_lines = match q.get("tailLines") {
+        None => None,
+        Some(v) => match v.parse::<usize>() {
+            Ok(n) => Some(n),
+            Err(_error) => return Err(HttpError(400, "invalid tailLines\n")),
+        },
+    };
     let timestamps = matches!(q.get("timestamps").copied(), Some("true" | "1"));
     Ok(LogQuery {
         uid,
