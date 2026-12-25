@@ -1027,4 +1027,67 @@ mod mutation_tests {
         assert!(aborter.is_finished());
         aborter.abort();
     }
+    #[tokio::test]
+    /// # Panics
+    async fn apply_snapshot_reports_rendered_error_without_marking_ready() {
+        let dir = tempfile::tempdir().unwrap();
+        h3s_certs::private::directory(&dir.path().join("state")).unwrap();
+        let mut runtime = fixture_runtime(dir.path());
+        let mut snapshot = fixture_snapshot();
+        snapshot.nodes.items.clear();
+        let ready = AtomicBool::new(false);
+        assert!(runtime.apply_snapshot(&snapshot, &ready).await.is_err());
+        assert!(!ready.load(Ordering::Relaxed));
+        assert!(!runtime.valid);
+        assert!(runtime.rules.is_none());
+    }
+
+    #[tokio::test]
+    /// # Panics
+    async fn apply_snapshot_reports_attempted_write_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let state_dir = dir.path().join("state");
+        h3s_certs::private::directory(&state_dir).unwrap();
+        let mut runtime = fixture_runtime(dir.path());
+        let blocked = dir.path().join("blocked-state");
+        std::fs::write(&blocked, b"file").unwrap();
+        runtime.config.state_dir = blocked;
+        let snapshot = fixture_snapshot();
+        let ready = AtomicBool::new(false);
+        assert!(runtime.apply_snapshot(&snapshot, &ready).await.is_err());
+        assert!(!ready.load(Ordering::Relaxed));
+        assert!(!runtime.valid);
+        assert!(runtime.rules.is_none());
+    }
+
+    #[tokio::test]
+    /// # Panics
+    async fn apply_snapshot_reports_backend_reconcile_error() {
+        let dir = tempfile::tempdir().unwrap();
+        h3s_certs::private::directory(&dir.path().join("state")).unwrap();
+        let mut runtime = fixture_runtime(dir.path());
+        std::fs::write(dir.path().join("nft"), "#!/bin/sh\nexit 1\n").unwrap();
+        let snapshot = fixture_snapshot();
+        let ready = AtomicBool::new(false);
+        assert!(runtime.apply_snapshot(&snapshot, &ready).await.is_err());
+        assert!(!ready.load(Ordering::Relaxed));
+        assert!(!runtime.valid);
+        assert!(runtime.rules.is_none());
+    }
+
+    #[tokio::test]
+    /// # Panics
+    async fn apply_snapshot_reports_record_installed_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let state_dir = dir.path().join("state");
+        h3s_certs::private::directory(&state_dir).unwrap();
+        let mut runtime = fixture_runtime(dir.path());
+        std::fs::create_dir(state_dir.join("status.json")).unwrap();
+        let snapshot = fixture_snapshot();
+        let ready = AtomicBool::new(false);
+        assert!(runtime.apply_snapshot(&snapshot, &ready).await.is_err());
+        assert!(!ready.load(Ordering::Relaxed));
+        assert!(!runtime.valid);
+        assert!(runtime.rules.is_none());
+    }
 }
