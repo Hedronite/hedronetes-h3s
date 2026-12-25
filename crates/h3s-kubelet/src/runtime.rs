@@ -299,22 +299,8 @@ impl Runtime {
         own: Vec<PodSandbox>,
     ) -> Result<HashSet<String>> {
         match self.sync(cri, agent, p, own, &self.probes).await {
-            Ok(status) => {
-                let observed = observed_containers(&status);
-                publish(agent, p, status).await?;
-                Ok(observed)
-            }
-            Err(error) => {
-                let _ = fsm::transition(
-                    fsm::PodRuntimeState::SandboxReady,
-                    fsm::PodEvent::ErrorOccurred {
-                        reason: error.to_string(),
-                    },
-                );
-                eprintln!("h3s Pod {uid}: {error}; retrying");
-                publish(agent, p, failed_pod_status(p)).await?;
-                Ok(HashSet::new())
-            }
+            Ok(status) => publish_sync_ok(agent, p, status).await,
+            Err(error) => publish_sync_err(agent, p, uid, &error).await,
         }
     }
     /// # Errors
@@ -497,6 +483,29 @@ impl Runtime {
     }
 }
 /// # Errors
+async fn publish_sync_ok(agent: &Agent, p: &Value, status: Value) -> Result<HashSet<String>> {
+    let observed = observed_containers(&status);
+    publish(agent, p, status).await?;
+    Ok(observed)
+}
+/// # Errors
+async fn publish_sync_err(
+    agent: &Agent,
+    p: &Value,
+    uid: &str,
+    error: &Error,
+) -> Result<HashSet<String>> {
+    let _ = fsm::transition(
+        fsm::PodRuntimeState::SandboxReady,
+        fsm::PodEvent::ErrorOccurred {
+            reason: error.to_string(),
+        },
+    );
+    eprintln!("h3s Pod {uid}: {error}; retrying");
+    publish(agent, p, failed_pod_status(p)).await?;
+    Ok(HashSet::new())
+}
+/// # Errors
 async fn remove_all_sandboxes(cri: &Cri, node: &str, sandboxes: Vec<PodSandbox>) -> Result<()> {
     for s in sandboxes {
         remove(cri, &s, node).await?;
@@ -591,12 +600,24 @@ async fn prepare_recreate(
     step: &mut ContainerStep<'_>,
     current: Option<&ContainerStatus>,
 ) -> Result<()> {
+    prepare_container_env(ctx, step, current).await?;
+    pull(ctx.cri, step.spec, ctx.sandbox).await?;
+    stop_previous(ctx.cri, current, ctx.pod).await
+}
+/// # Errors
+async fn prepare_container_env(
+    ctx: &PodSyncCtx<'_>,
+    step: &mut ContainerStep<'_>,
+    current: Option<&ContainerStatus>,
+) -> Result<()> {
     let name = pod::text(step.spec, "name")?;
     let attempt = next_attempt(current, step.old_restart);
-    populate_container_env(ctx.agent, ctx.pod, step.spec, step.config, name, attempt).await?;
-    pull(ctx.cri, step.spec, ctx.sandbox).await?;
+    populate_container_env(ctx.agent, ctx.pod, step.spec, step.config, name, attempt).await
+}
+/// # Errors
+async fn stop_previous(cri: &Cri, current: Option<&ContainerStatus>, pod: &Value) -> Result<()> {
     if let Some(s) = current {
-        stop(ctx.cri, &s.id, ctx.pod).await?;
+        stop(cri, &s.id, pod).await?;
     }
     Ok(())
 }
@@ -3294,5 +3315,7 @@ mod tests {
             .is_err());
         f.runtime.record_seen("u-rc", &run_s);
         assert!(f.runtime.seen.lock().expect("seen").contains("c-rc"));
+        let err_out = publish_sync_err(&f.agent, &p, "u-rc", &invalid("boom")).await;
+        assert!(err_out.is_err() || err_out.ok().is_some_and(|s| s.is_empty()));
     }
 }

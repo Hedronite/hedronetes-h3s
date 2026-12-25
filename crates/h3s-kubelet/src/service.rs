@@ -54,10 +54,19 @@ pub async fn configuration(agent: &Agent) -> Result<rustls::ServerConfig> {
 /// # Errors
 fn load_or_create_serving(agent: &Agent, path: &std::path::Path) -> Result<Serving> {
     if path.try_exists()? {
-        return serde_json::from_slice(&private::read(path, 1024 * 1024)?).map_err(|error| {
-            Error::Io(std::io::Error::new(std::io::ErrorKind::InvalidData, error))
-        });
+        read_serving(path)
+    } else {
+        create_serving(agent, path)
     }
+}
+/// # Errors
+fn read_serving(path: &std::path::Path) -> Result<Serving> {
+    let bytes = private::read(path, 1024 * 1024)?;
+    serde_json::from_slice(&bytes)
+        .map_err(|error| Error::Io(std::io::Error::new(std::io::ErrorKind::InvalidData, error)))
+}
+/// # Errors
+fn create_serving(agent: &Agent, path: &std::path::Path) -> Result<Serving> {
     let (key, csr) = h3s_certs::node_key_and_csr()?;
     let state = Serving {
         version: 1,
@@ -88,15 +97,25 @@ async fn ensure_serving_cert(
     if let Some(cert) = &state.certificate_pem {
         return Ok(cert.clone());
     }
+    fetch_and_store_serving(agent, path, state).await
+}
+/// # Errors
+async fn fetch_and_store_serving(
+    agent: &Agent,
+    path: &std::path::Path,
+    state: &mut Serving,
+) -> Result<String> {
     let response = fetch_serving(agent, &state.csr_pem).await?;
-    let identity = Identity::from_pem(
-        response.certificate_pem.clone(),
-        state.private_key_pem.clone(),
-    )?;
-    h3s_certs::kubelet_server_config(&agent.ca_pem, &identity, &agent.name)?;
+    verify_serving_cert(agent, &response.certificate_pem, &state.private_key_pem)?;
     state.certificate_pem = Some(response.certificate_pem.clone());
     write_serving(path, state, true)?;
     Ok(response.certificate_pem)
+}
+/// # Errors
+fn verify_serving_cert(agent: &Agent, cert_pem: &str, key_pem: &str) -> Result<()> {
+    let identity = Identity::from_pem(cert_pem.to_owned(), key_pem.to_owned())?;
+    h3s_certs::kubelet_server_config(&agent.ca_pem, &identity, &agent.name)?;
+    Ok(())
 }
 /// # Errors
 fn write_serving(path: &std::path::Path, state: &Serving, replace: bool) -> Result<()> {
@@ -177,7 +196,6 @@ impl HttpReply {
     }
 }
 struct HttpError(u16, &'static str);
-type ParseResult<T> = std::result::Result<T, HttpError>;
 struct LogQuery<'a> {
     uid: &'a str,
     container: &'a str,
@@ -287,7 +305,9 @@ fn container_logs(
 }
 /// # Errors
 /// Returns HTTP 400 for duplicate or unsupported query parameters.
-fn parse_log_params(pairs: &[(String, String)]) -> ParseResult<BTreeMap<&str, &str>> {
+fn parse_log_params(
+    pairs: &[(String, String)],
+) -> std::result::Result<BTreeMap<&str, &str>, HttpError> {
     let mut q = BTreeMap::new();
     for (k, v) in pairs {
         if q.insert(k.as_str(), v.as_str()).is_some() {
@@ -304,24 +324,11 @@ fn parse_log_params(pairs: &[(String, String)]) -> ParseResult<BTreeMap<&str, &s
 }
 /// # Errors
 /// Returns HTTP 400 for missing or malformed log query fields.
-fn parse_log_query(pairs: &[(String, String)]) -> ParseResult<LogQuery<'_>> {
+fn parse_log_query(pairs: &[(String, String)]) -> std::result::Result<LogQuery<'_>, HttpError> {
     let q = parse_log_params(pairs)?;
-    let uid = q.get("uid").copied().unwrap_or("");
-    let container = q.get("container").copied().unwrap_or("");
-    if !valid_id(uid) || !valid_id(container) {
-        return Err(HttpError(400, "uid and container are required\n"));
-    }
-    let attempt = match q.get("attempt").copied().unwrap_or("0").parse::<u32>() {
-        Ok(n) => n,
-        Err(_error) => return Err(HttpError(400, "invalid attempt\n")),
-    };
-    let tail_lines = match q.get("tailLines") {
-        None => None,
-        Some(v) => match v.parse::<usize>() {
-            Ok(n) => Some(n),
-            Err(_error) => return Err(HttpError(400, "invalid tailLines\n")),
-        },
-    };
+    let (uid, container) = parse_log_ids(&q)?;
+    let attempt = parse_u32_param(q.get("attempt").copied())?;
+    let tail_lines = parse_tail_lines(q.get("tailLines").copied())?;
     let timestamps = matches!(q.get("timestamps").copied(), Some("true" | "1"));
     Ok(LogQuery {
         uid,
@@ -332,8 +339,39 @@ fn parse_log_query(pairs: &[(String, String)]) -> ParseResult<LogQuery<'_>> {
     })
 }
 /// # Errors
+/// Returns HTTP 400 when `uid` or `container` is missing or invalid.
+fn parse_log_ids<'a>(
+    q: &BTreeMap<&'a str, &'a str>,
+) -> std::result::Result<(&'a str, &'a str), HttpError> {
+    let uid = q.get("uid").copied().unwrap_or("");
+    let container = q.get("container").copied().unwrap_or("");
+    if !valid_id(uid) || !valid_id(container) {
+        return Err(HttpError(400, "uid and container are required\n"));
+    }
+    Ok((uid, container))
+}
+/// # Errors
+/// Returns HTTP 400 when `attempt` is not a valid unsigned 32-bit integer.
+fn parse_u32_param(value: Option<&str>) -> std::result::Result<u32, HttpError> {
+    match value.unwrap_or("0").parse::<u32>() {
+        Ok(n) => Ok(n),
+        Err(_error) => Err(HttpError(400, "invalid attempt\n")),
+    }
+}
+/// # Errors
+/// Returns HTTP 400 when `tailLines` is not a valid non-negative integer.
+fn parse_tail_lines(value: Option<&str>) -> std::result::Result<Option<usize>, HttpError> {
+    let Some(raw) = value else {
+        return Ok(None);
+    };
+    match raw.parse::<usize>() {
+        Ok(n) => Ok(Some(n)),
+        Err(_error) => Err(HttpError(400, "invalid tailLines\n")),
+    }
+}
+/// # Errors
 /// Returns HTTP 400 for invalid or duplicate exec query parameters.
-fn parse_exec_query(pairs: &[(String, String)]) -> ParseResult<ExecQuery> {
+fn parse_exec_query(pairs: &[(String, String)]) -> std::result::Result<ExecQuery, HttpError> {
     let mut query = ExecQuery {
         container_id: String::new(),
         timeout: 10,
@@ -357,7 +395,7 @@ fn apply_exec_entry(
     seen_timeout: &mut bool,
     key: &str,
     value: &str,
-) -> ParseResult<()> {
+) -> std::result::Result<(), HttpError> {
     match key {
         "containerId" => set_once(seen_id, || query.container_id = value.to_owned()),
         "timeoutSeconds" => {
@@ -370,7 +408,7 @@ fn apply_exec_entry(
 }
 /// # Errors
 /// Returns HTTP 400 if a command element is empty.
-fn apply_exec_command(query: &mut ExecQuery, value: &str) -> ParseResult<()> {
+fn apply_exec_command(query: &mut ExecQuery, value: &str) -> std::result::Result<(), HttpError> {
     if value.is_empty() {
         return Err(HttpError(400, "command must not be empty\n"));
     }
@@ -379,7 +417,7 @@ fn apply_exec_command(query: &mut ExecQuery, value: &str) -> ParseResult<()> {
 }
 /// # Errors
 /// Returns HTTP 400 when a single-value parameter is provided twice.
-fn set_once(seen: &mut bool, apply: impl FnOnce()) -> ParseResult<()> {
+fn set_once(seen: &mut bool, apply: impl FnOnce()) -> std::result::Result<(), HttpError> {
     if *seen {
         return Err(HttpError(400, "duplicate query parameter\n"));
     }
@@ -389,7 +427,7 @@ fn set_once(seen: &mut bool, apply: impl FnOnce()) -> ParseResult<()> {
 }
 /// # Errors
 /// Returns HTTP 400 if `timeoutSeconds` is not an integer in `1..=30`.
-fn parse_exec_timeout(value: &str) -> ParseResult<i64> {
+fn parse_exec_timeout(value: &str) -> std::result::Result<i64, HttpError> {
     match value.parse::<i64>() {
         Ok(n) if (1..=30).contains(&n) => Ok(n),
         _ => Err(HttpError(400, "invalid timeoutSeconds\n")),
