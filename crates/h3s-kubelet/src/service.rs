@@ -1121,20 +1121,23 @@ mod tests {
         let (mut agent, resolver, second_id, task) = serving_renew_fixture(dir.path()).await;
         agent.join_mode = crate::JoinMode::Kubeconfig;
         assert!(
-            !renew_serving_cert_if_expiring(&agent, &resolver, time::Duration::days(400))
+            !agent
+                .renew_serving_cert_if_expiring(&resolver, time::Duration::days(400))
                 .await
                 .expect("kubeconfig noop"),
             "kubeconfig mode never calls /v1-h3s/serving"
         );
         agent.join_mode = crate::JoinMode::H3s;
         assert!(
-            !renew_serving_cert_if_expiring(&agent, &resolver, time::Duration::days(1))
+            !agent
+                .renew_serving_cert_if_expiring(&resolver, time::Duration::days(1))
                 .await
                 .expect("fresh serving"),
             "fresh serving cert is skipped"
         );
         assert!(
-            renew_serving_cert_if_expiring(&agent, &resolver, time::Duration::days(400))
+            agent
+                .renew_serving_cert_if_expiring(&resolver, time::Duration::days(400))
                 .await
                 .expect("rotate serving"),
             "expiring serving cert rotates"

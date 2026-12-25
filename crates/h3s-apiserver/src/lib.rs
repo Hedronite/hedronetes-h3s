@@ -377,6 +377,35 @@ async fn handle(
 /// Returns an error when the operation or validation fails.
 /// Health and join are open; everything else authenticates first and is then
 /// either a non-resource URL or a resource request.
+enum H3sRoute {
+    Serving,
+    Renew,
+    Connect,
+}
+
+fn classify_h3s_route(path: &str) -> Option<H3sRoute> {
+    match path {
+        "/v1-h3s/serving" => Some(H3sRoute::Serving),
+        "/v1-h3s/renew" => Some(H3sRoute::Renew),
+        "/v1-h3s/connect" => Some(H3sRoute::Connect),
+        _ => None,
+    }
+}
+
+/// # Errors
+async fn run_h3s_route(
+    route: H3sRoute,
+    api: &Api,
+    user: &h3s_auth::User,
+    request: Request<Body>,
+) -> Result<Response> {
+    match route {
+        H3sRoute::Serving => bootstrap::serving(api, user, request).await,
+        H3sRoute::Renew => bootstrap::renew(api, user, request).await,
+        H3sRoute::Connect => supervisor::connect(api, user, request).await,
+    }
+}
+
 async fn dispatch(api: &Api, peer: Peer, request: Request<Body>) -> Result<Response> {
     let path = http::path(request.uri())?;
     if let Some(response) = http::health(request.method().as_str(), &path) {
@@ -390,14 +419,8 @@ async fn dispatch(api: &Api, peer: Peer, request: Request<Body>) -> Result<Respo
         return bootstrap::join(api, request).await;
     }
     let user = authn::authenticate(api, peer, authn::credential(&request)?).await?;
-    if path == "/v1-h3s/serving" {
-        return bootstrap::serving(api, &user, request).await;
-    }
-    if path == "/v1-h3s/renew" {
-        return bootstrap::renew(api, &user, request).await;
-    }
-    if path == "/v1-h3s/connect" {
-        return supervisor::connect(api, &user, request).await;
+    if let Some(route) = classify_h3s_route(&path) {
+        return run_h3s_route(route, api, &user, request).await;
     }
     if let Some((node, route)) = kubelet::route(&path) {
         return kubelet::proxy(api, &user, node, route, request).await;
