@@ -1537,8 +1537,8 @@ mod tests {
         let expected_host = dir.path().join("volumes").join(SERVICE_ACCOUNT_VOLUME);
         assert_eq!(
             ms.first()
-                .map(|m| (m.container_path.as_str(), m.host_path.as_str())),
-            Some((SERVICE_ACCOUNT_PATH, expected_host.to_str().unwrap()))
+                .map(|m| (m.container_path.as_str(), m.host_path.as_str(), m.readonly)),
+            Some((SERVICE_ACCOUNT_PATH, expected_host.to_str().unwrap(), true))
         );
         let dup = json!({
             "metadata": {"name":"w","namespace":"ns","uid":"u"},
@@ -1738,7 +1738,9 @@ mod tests {
         private::directory(&nonempty).unwrap();
         fs::write(nonempty.join("file"), b"x").unwrap();
         assert!(ram_mount(&nonempty).is_err());
+        assert!(ensure_mount_root_ready(&nonempty).is_err());
         assert!(!ensure_mount_root_ready(&dir.path().join("empty")).unwrap());
         assert!(verify_mounted(dir.path()).is_err());
+        assert!(cleanup_volumes_dir(&nonempty.join("file")).is_err());
     }
 }
