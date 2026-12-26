@@ -367,88 +367,56 @@ pub async fn cacerts(api: &Api, request: Request<Body>) -> Result<Response> {
 }
 
 /// # Errors
-/// Returns an error when the operation or validation fails.
-/// Only an existing native node may request its own dedicated serving identity.
-pub async fn serving(api: &Api, user: &h3s_auth::User, request: Request<Body>) -> Result<Response> {
-    let node = user
-        .node_name()
-        .filter(|n| h3s_api::valid_node_name(n))
-        .ok_or_else(|| {
-            Failure::new(
-                403,
-                "Forbidden",
-                "kubelet certificate requires a native node identity",
-            )
-        })?;
-    let state = api
-        .bootstrap
-        .as_ref()
-        .ok_or_else(|| Failure::new(404, "NotFound", "native bootstrap is not configured"))?;
-    if request.method() != "POST" || request.uri().query().is_some() {
-        return Err(Failure::new(
+/// Returns `400` when the serving request JSON or CSR exceeds limits.
+async fn parse_serving_request(request: Request<Body>) -> Result<h3s_api::ServingRequest> {
+    require_json_post(&request, "kubelet certificate")?;
+    let bytes = read_json_body(request).await?;
+    let csr: h3s_api::ServingRequest = serde_json::from_slice(&bytes).map_err(|error| {
+        Failure::new(
             400,
             "BadRequest",
-            "kubelet certificate requires POST without query",
-        ));
-    }
-    if request
-        .headers()
-        .get("content-type")
-        .and_then(|v| v.to_str().ok())
-        != Some("application/json")
-    {
-        return Err(Failure::new(415, "UnsupportedMediaType", "JSON required"));
-    }
-    let _slot = state.slots.try_acquire().map_err(|_| {
-        Failure::new(
-            429,
-            "TooManyRequests",
-            "certificate signer capacity reached",
+            format!("invalid serving certificate request: {error}"),
         )
     })?;
-    let bytes = tokio::time::timeout(
-        Duration::from_secs(10),
-        to_bytes(request.into_body(), 16 * 1024),
-    )
-    .await
-    .map_err(|_| Failure::new(408, "Timeout", "certificate body timed out"))?
-    .map_err(|_| {
-        Failure::new(
-            413,
-            "RequestEntityTooLarge",
-            "certificate body exceeds limit",
-        )
-    })?;
-    let csr: h3s_api::ServingRequest = serde_json::from_slice(&bytes)
-        .map_err(|_| Failure::new(400, "BadRequest", "invalid serving certificate request"))?;
     if csr.csr_pem.len() > 8192 {
         return Err(Failure::new(400, "BadRequest", "CSR exceeds limit"));
     }
-    let _guard = api.admission_writes.lock().await;
-    for path in [
-        format!("/registry/nodes/{node}"),
-        format!("/registry/h3s-node-identities/{node}"),
-    ] {
-        if api.store.get(&key(path)?).await?.is_none() {
-            return Err(Failure::new(
-                403,
-                "Forbidden",
-                "registered native node required",
-            ));
-        }
-    }
-    let pki = state.pki.clone();
-    let node = node.to_owned();
+    Ok(csr)
+}
+
+/// # Errors
+/// Returns `500` if the signer task fails or `400` if the kubelet CSR is invalid.
+async fn sign_serving_cert(
+    pki: Arc<h3s_certs::ClusterPki>,
+    node: String,
+    csr_pem: String,
+) -> Result<Response> {
     let certificate_pem =
-        tokio::task::spawn_blocking(move || pki.sign_kubelet_csr(&node, &csr.csr_pem))
+        tokio::task::spawn_blocking(move || pki.sign_kubelet_csr(&node, &csr_pem))
             .await
-            .map_err(|_| Failure::new(500, "InternalError", "signer unavailable"))?
-            .map_err(|_| Failure::new(400, "BadRequest", "invalid kubelet CSR"))?;
+            .map_err(|error| {
+                Failure::new(500, "InternalError", format!("signer unavailable: {error}"))
+            })?
+            .map_err(|error| {
+                Failure::new(400, "BadRequest", format!("invalid kubelet CSR: {error}"))
+            })?;
     Ok((
         [("cache-control", "no-store")],
         Json(h3s_api::ServingResponse { certificate_pem }),
     )
         .into_response())
+}
+
+/// # Errors
+/// Returns an error when the operation or validation fails.
+/// Only an existing native node may request its own dedicated serving identity.
+pub async fn serving(api: &Api, user: &h3s_auth::User, request: Request<Body>) -> Result<Response> {
+    let node = require_node_caller(user, "kubelet certificate")?;
+    let state = require_bootstrap(api)?;
+    let _slot = acquire_signer_slot(state)?;
+    let csr = parse_serving_request(request).await?;
+    require_registered_node(api, node).await?;
+    sign_serving_cert(Arc::clone(&state.pki), node.to_owned(), csr.csr_pem).await
 }
 
 #[derive(Deserialize)]
@@ -896,6 +864,36 @@ mod tests {
         assert!(
             check_renew_request("w1", &over_limit).is_err(),
             "8193 CSR rejected"
+        );
+    }
+
+    /// Verify `parse_serving_request` accepts an 8192-byte CSR and rejects 8193 bytes.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the HTTP request fixture cannot be constructed.
+    #[tokio::test]
+    async fn parse_serving_request_enforces_exact_csr_limit() {
+        let req_for = |len: usize| {
+            let body = serde_json::json!({"csr_pem": "a".repeat(len)}).to_string();
+            Request::builder()
+                .method("POST")
+                .uri("/v1-h3s/serving")
+                .header("content-type", "application/json")
+                .body(Body::from(body))
+                .unwrap()
+        };
+        assert!(
+            parse_serving_request(req_for(8192)).await.is_ok(),
+            "8192 ok"
+        );
+        assert_eq!(
+            parse_serving_request(req_for(8193))
+                .await
+                .err()
+                .map(|f| f.code),
+            Some(400),
+            "8193 rejected"
         );
     }
 }

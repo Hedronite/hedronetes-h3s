@@ -99,6 +99,68 @@ fn field_value(value: &Value, path: &str) -> String {
     }
 }
 /// # Errors
+/// Returns an error on nested or unmatched selector parentheses.
+fn toggle_label_paren(depth: &mut usize, open: bool) -> Result<()> {
+    match (open, *depth) {
+        (true, 0) => *depth = 1,
+        (true, _) => return Err(bad("nested label selector set")),
+        (false, 1) => *depth = 0,
+        (false, _) => return Err(bad("unmatched selector parenthesis")),
+    }
+    Ok(())
+}
+
+/// # Errors
+/// Returns an error when selector parentheses are nested, unmatched, or unclosed.
+fn push_label_segment<'a>(
+    s: &'a str,
+    i: usize,
+    state: &mut (usize, usize),
+    out: &mut Vec<&'a str>,
+) {
+    if state.0 == 0 {
+        out.push(s[state.1..i].trim());
+        state.1 = i + 1;
+    }
+}
+
+/// # Errors
+/// Returns an error on nested or unmatched selector parentheses.
+fn step_label_delimiter<'a>(
+    s: &'a str,
+    i: usize,
+    c: char,
+    state: &mut (usize, usize),
+    out: &mut Vec<&'a str>,
+) -> Result<()> {
+    if matches!(c, '(' | ')') {
+        return toggle_label_paren(&mut state.0, c == '(');
+    }
+    if c == ',' {
+        push_label_segment(s, i, state, out);
+    }
+    Ok(())
+}
+
+/// # Errors
+/// Returns an error when selector parentheses are invalid or a requirement is empty.
+fn split_label_requirements(s: &str) -> Result<Vec<&str>> {
+    let mut out = Vec::new();
+    let mut state = (0usize, 0usize);
+    for (i, c) in s.char_indices() {
+        step_label_delimiter(s, i, c, &mut state, &mut out)?;
+    }
+    if state.0 != 0 {
+        return Err(bad("unclosed selector set"));
+    }
+    out.push(s[state.1..].trim());
+    if out.iter().any(|part| part.is_empty()) {
+        return Err(bad("empty selector requirement"));
+    }
+    Ok(out)
+}
+
+/// # Errors
 /// Returns an error when the operation or validation fails.
 fn split_labels(s: &str) -> Result<Vec<&str>> {
     if s.trim().is_empty() {
@@ -107,38 +169,7 @@ fn split_labels(s: &str) -> Result<Vec<&str>> {
     if s.len() > 8192 {
         return Err(bad("label selector exceeds limit"));
     }
-    let mut out = vec![];
-    let mut depth = 0;
-    let mut start = 0;
-    for (i, c) in s.char_indices() {
-        match c {
-            '(' => {
-                if depth != 0 {
-                    return Err(bad("nested label selector set"));
-                }
-                depth = 1;
-            }
-            ')' => {
-                if depth != 1 {
-                    return Err(bad("unmatched selector parenthesis"));
-                }
-                depth = 0;
-            }
-            ',' if depth == 0 => {
-                out.push(s[start..i].trim());
-                start = i + 1;
-            }
-            _ => {}
-        }
-    }
-    if depth != 0 {
-        return Err(bad("unclosed selector set"));
-    }
-    out.push(s[start..].trim());
-    if out.iter().any(|s| s.is_empty()) {
-        return Err(bad("empty selector requirement"));
-    }
-    Ok(out)
+    split_label_requirements(s)
 }
 fn label_part(s: &str, empty: bool) -> bool {
     (empty && s.is_empty())
@@ -167,50 +198,85 @@ fn label_key(key: &str) -> bool {
         None => label_part(key, false),
     }
 }
+fn split_label_requirement(s: &str) -> (&str, &str, bool) {
+    if let Some(s) = s.strip_prefix('!') {
+        return (s.trim(), "", true);
+    }
+    let end = s
+        .find(|c: char| c.is_whitespace() || "=!<>()".contains(c))
+        .unwrap_or(s.len());
+    (&s[..end], s[end..].trim(), false)
+}
+
+/// # Errors
+/// Returns an error when a comparison value is not a valid integer.
+fn parse_int_value(value: &str) -> Result<i64> {
+    parse_value(value)?
+        .parse()
+        .map_err(|error| bad(format!("selector comparison needs an integer: {error}")))
+}
+
+/// # Errors
+/// Returns an error when an ordering operator has a non-integer operand.
+fn parse_cmp_op(rest: &str) -> Result<Op> {
+    if let Some(value) = rest.strip_prefix('>') {
+        return Ok(Op::Greater(parse_int_value(value)?));
+    }
+    if let Some(value) = rest.strip_prefix('<') {
+        return Ok(Op::Less(parse_int_value(value)?));
+    }
+    Err(bad("invalid label selector operator"))
+}
+
+/// # Errors
+/// Returns an error when the label selector operator or value is invalid.
+fn parse_equality_or_cmp(rest: &str) -> Result<Op> {
+    if let Some(value) = rest.strip_prefix("!=") {
+        return Ok(Op::NotIn(vec![parse_value(value)?]));
+    }
+    if let Some(value) = rest.strip_prefix("==").or_else(|| rest.strip_prefix('=')) {
+        return Ok(Op::In(vec![parse_value(value)?]));
+    }
+    parse_cmp_op(rest)
+}
+
+/// # Errors
+/// Returns an error when a set operator (`in` / `notin`) is malformed.
+fn parse_set_op(rest: &str) -> Option<Result<Op>> {
+    if let Some(values) = rest.strip_prefix("notin") {
+        return Some(parse_set(values).map(Op::NotIn));
+    }
+    if let Some(values) = rest.strip_prefix("in") {
+        return Some(parse_set(values).map(Op::In));
+    }
+    None
+}
+
+/// # Errors
+/// Returns an error when the label selector operator or operand is invalid.
+fn parse_label_op(rest: &str, absent: bool) -> Result<Op> {
+    if absent {
+        return Ok(Op::Absent);
+    }
+    if rest.is_empty() {
+        return Ok(Op::Exists);
+    }
+    if let Some(op) = parse_set_op(rest) {
+        return op;
+    }
+    parse_equality_or_cmp(rest)
+}
+
 /// # Errors
 /// Returns an error when the operation or validation fails.
 fn parse_label(s: &str) -> Result<Requirement> {
-    let (key, rest, absent) = if let Some(s) = s.strip_prefix('!') {
-        (s.trim(), "", true)
-    } else {
-        let end = s
-            .find(|c: char| c.is_whitespace() || "=!<>()".contains(c))
-            .unwrap_or(s.len());
-        (&s[..end], s[end..].trim(), false)
-    };
+    let (key, rest, absent) = split_label_requirement(s);
     if !label_key(key) {
         return Err(bad("invalid label selector key"));
     }
-    let op = if absent {
-        Op::Absent
-    } else if rest.is_empty() {
-        Op::Exists
-    } else if let Some(values) = rest.strip_prefix("notin") {
-        Op::NotIn(parse_set(values)?)
-    } else if let Some(values) = rest.strip_prefix("in") {
-        Op::In(parse_set(values)?)
-    } else if let Some(value) = rest.strip_prefix("!=") {
-        Op::NotIn(vec![parse_value(value)?])
-    } else if let Some(value) = rest.strip_prefix("==").or_else(|| rest.strip_prefix('=')) {
-        Op::In(vec![parse_value(value)?])
-    } else if let Some(value) = rest.strip_prefix('>') {
-        Op::Greater(
-            parse_value(value)?
-                .parse()
-                .map_err(|_| bad("selector comparison needs an integer"))?,
-        )
-    } else if let Some(value) = rest.strip_prefix('<') {
-        Op::Less(
-            parse_value(value)?
-                .parse()
-                .map_err(|_| bad("selector comparison needs an integer"))?,
-        )
-    } else {
-        return Err(bad("invalid label selector operator"));
-    };
     Ok(Requirement {
         key: key.into(),
-        op,
+        op: parse_label_op(rest, absent)?,
     })
 }
 /// # Errors
@@ -233,33 +299,73 @@ fn parse_set(value: &str) -> Result<Vec<String>> {
     inside.split(',').map(parse_value).collect()
 }
 /// # Errors
-/// Returns an error when the operation or validation fails.
-fn split_fields(s: &str) -> Result<Vec<String>> {
+/// Returns an error on an invalid field selector escape sequence.
+fn push_escaped_char(c: char, current: &mut String) -> Result<()> {
+    if !matches!(c, ',' | '=' | '\\') {
+        return Err(bad("invalid field selector escape"));
+    }
+    current.push('\\');
+    current.push(c);
+    Ok(())
+}
+
+/// # Errors
+/// Returns an error on invalid escape sequences.
+fn step_field_char(
+    c: char,
+    escaped: &mut bool,
+    current: &mut String,
+    parts: &mut Vec<String>,
+) -> Result<()> {
+    if *escaped {
+        push_escaped_char(c, current)?;
+        *escaped = false;
+    } else if c == '\\' {
+        *escaped = true;
+    } else if c == ',' {
+        parts.push(std::mem::take(current));
+    } else {
+        current.push(c);
+    }
+    Ok(())
+}
+
+/// # Errors
+/// Returns an error when a field selector exceeds 8192 bytes.
+fn check_field_selector_bounds(s: &str) -> Result<bool> {
     if s.trim().is_empty() {
-        return Ok(vec![]);
+        return Ok(true);
     }
     if s.len() > 8192 {
         return Err(bad("field selector exceeds limit"));
+    }
+    Ok(false)
+}
+
+/// # Errors
+/// Returns an error when the operation or validation fails.
+/// # Errors
+/// Returns an error when a field selector exceeds limits or has invalid escapes.
+fn split_fields(s: &str) -> Result<Vec<String>> {
+    if check_field_selector_bounds(s)? {
+        return Ok(vec![]);
     }
     let mut parts = Vec::new();
     let mut current = String::new();
     let mut escaped = false;
     for c in s.chars() {
-        if escaped {
-            if !matches!(c, ',' | '=' | '\\') {
-                return Err(bad("invalid field selector escape"));
-            }
-            current.push('\\');
-            current.push(c);
-            escaped = false;
-        } else if c == '\\' {
-            escaped = true;
-        } else if c == ',' {
-            parts.push(std::mem::take(&mut current));
-        } else {
-            current.push(c);
-        }
+        step_field_char(c, &mut escaped, &mut current, &mut parts)?;
     }
+    finish_field_parts(escaped, current, parts)
+}
+
+/// # Errors
+/// Returns an error when a field selector ends with a trailing escape.
+fn finish_field_parts(
+    escaped: bool,
+    current: String,
+    mut parts: Vec<String>,
+) -> Result<Vec<String>> {
     if escaped {
         return Err(bad("trailing selector escape"));
     }
@@ -276,12 +382,25 @@ fn unescape(s: &str) -> String {
     }
     out
 }
+fn field_operator_at(s: &str, i: usize, c: char) -> Option<(usize, usize, bool)> {
+    if s.get(i..).is_some_and(|tail| tail.starts_with("!=")) {
+        return Some((i, 2, true));
+    }
+    if c == '=' {
+        let len = if s.get(i..).is_some_and(|tail| tail.starts_with("==")) {
+            2
+        } else {
+            1
+        };
+        return Some((i, len, false));
+    }
+    None
+}
+
 /// # Errors
-/// Returns an error when the operation or validation fails.
-fn parse_field(s: &str, kind: &str) -> Result<Requirement> {
-    let s = s.trim();
+/// Returns an error when no `=`, `==`, or `!=` operator is present.
+fn find_field_operator(s: &str) -> Result<(usize, usize, bool)> {
     let mut escaped = false;
-    let mut operator = None;
     for (i, c) in s.char_indices() {
         if escaped {
             escaped = false;
@@ -291,48 +410,49 @@ fn parse_field(s: &str, kind: &str) -> Result<Requirement> {
             escaped = true;
             continue;
         }
-        if s[i..].starts_with("!=") {
-            operator = Some((i, 2, true));
-            break;
-        }
-        if c == '=' {
-            operator = Some((i, if s[i..].starts_with("==") { 2 } else { 1 }, false));
-            break;
+        if let Some(op) = field_operator_at(s, i, c) {
+            return Ok(op);
         }
     }
-    let (pos, len, negated) = operator.ok_or_else(|| bad("field selector requires =, == or !="))?;
+    Err(bad("field selector requires =, == or !="))
+}
+
+fn supported_field_selector(kind: &str, key: &str) -> bool {
+    const COMMON: &[&str] = &["metadata.name", "metadata.namespace"];
+    const PAIRS: &[(&str, &str)] = &[
+        ("Pod", "spec.nodeName"),
+        ("Pod", "spec.restartPolicy"),
+        ("Pod", "spec.schedulerName"),
+        ("Pod", "spec.serviceAccountName"),
+        ("Pod", "status.phase"),
+        ("Pod", "status.podIP"),
+        ("Pod", "status.nominatedNodeName"),
+        ("Node", "spec.unschedulable"),
+        ("Namespace", "status.phase"),
+        ("Secret", "type"),
+        ("Service", "spec.clusterIP"),
+        ("Service", "spec.type"),
+        ("ReplicaSet", "status.replicas"),
+    ];
+    COMMON.contains(&key) || PAIRS.contains(&(kind, key))
+}
+
+/// # Errors
+/// Returns an error when the operation or validation fails.
+fn parse_field(s: &str, kind: &str) -> Result<Requirement> {
+    let s = s.trim();
+    let (pos, len, negated) = find_field_operator(s)?;
     let key = unescape(s[..pos].trim());
     let value = unescape(s[pos + len..].trim());
-    let supported = matches!(key.as_str(), "metadata.name" | "metadata.namespace")
-        || match kind {
-            "Pod" => matches!(
-                key.as_str(),
-                "spec.nodeName"
-                    | "spec.restartPolicy"
-                    | "spec.schedulerName"
-                    | "spec.serviceAccountName"
-                    | "status.phase"
-                    | "status.podIP"
-                    | "status.nominatedNodeName"
-            ),
-            "Node" => key == "spec.unschedulable",
-            "Namespace" => key == "status.phase",
-            "Secret" => key == "type",
-            "Service" => matches!(key.as_str(), "spec.clusterIP" | "spec.type"),
-            "ReplicaSet" => key == "status.replicas",
-            _ => false,
-        };
-    if !supported {
+    if !supported_field_selector(kind, &key) {
         return Err(bad("unsupported field selector for this resource"));
     }
-    Ok(Requirement {
-        key,
-        op: if negated {
-            Op::NotIn(vec![value])
-        } else {
-            Op::In(vec![value])
-        },
-    })
+    let op = if negated {
+        Op::NotIn(vec![value])
+    } else {
+        Op::In(vec![value])
+    };
+    Ok(Requirement { key, op })
 }
 #[cfg(test)]
 mod tests {
@@ -402,5 +522,16 @@ mod tests {
                 .exact_name(),
             Some("a,b=c")
         );
+    }
+
+    /// # Panics
+    /// Panics if label length boundary or integer comparison parsing differs.
+    #[test]
+    fn split_labels_length_limit_and_parse_int_value() {
+        let at_limit = "a".repeat(8192);
+        assert!(split_labels(&at_limit).is_ok(), "8192 allowed");
+        let over_limit = "a".repeat(8193);
+        assert!(split_labels(&over_limit).is_err(), "8193 rejected");
+        assert_eq!(parse_int_value("42").ok(), Some(42), "exact integer parsed");
     }
 }
