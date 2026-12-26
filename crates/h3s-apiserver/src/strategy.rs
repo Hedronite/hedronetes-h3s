@@ -733,10 +733,45 @@ fn access_modes(value: &Value) -> Result<()> {
 /// Returns an error when the operation or validation fails.
 /// `PersistentVolumeClaim`. The claim is bound by the API's own local-path
 /// provisioner and is only ever extended, never shrunk or re-pointed.
-fn claim(spec: &mut Value, old: Option<&Value>) -> Result<()> {
-    if !spec.is_object() {
-        return Err(invalid("PersistentVolumeClaim spec is required"));
+/// # Errors
+/// Returns 422 when a claim changes its storage class, volume mode, or access modes.
+fn check_claim_immutable_fields(spec: &Value, old: &Value) -> Result<()> {
+    for field in ["storageClassName", "volumeMode"] {
+        if old.get(field) != spec.get(field) {
+            return Err(invalid("claim storage class and volume mode are immutable"));
+        }
     }
+    if old.get("accessModes") != spec.get("accessModes") {
+        return Err(invalid("claim access modes are immutable"));
+    }
+    Ok(())
+}
+
+/// # Errors
+/// Returns 422 when an update shrinks the claim request or re-points a bound volume.
+fn check_claim_update(spec: &Value, old: &Value, requested: i64) -> Result<()> {
+    check_claim_immutable_fields(spec, old)?;
+    let old_storage = old
+        .get("resources")
+        .and_then(|r| r.get("requests"))
+        .and_then(|r| r.get("storage"))
+        .unwrap_or(&Value::Null);
+    if storage(old_storage, "storage")? > requested {
+        return Err(invalid("a claim may not shrink its storage request"));
+    }
+    if old
+        .get("volumeName")
+        .and_then(Value::as_str)
+        .is_some_and(|v| !v.is_empty() && old.get("volumeName") != spec.get("volumeName"))
+    {
+        return Err(invalid("a bound claim keeps its volume"));
+    }
+    Ok(())
+}
+
+/// # Errors
+/// Returns 422 when the claim spec, volumeMode, accessModes, or storage request is invalid.
+fn validate_claim_spec(spec: &mut Value) -> Result<i64> {
     default(spec, "volumeMode", json!("Filesystem"));
     one_of(
         &spec["volumeMode"],
@@ -744,39 +779,52 @@ fn claim(spec: &mut Value, old: Option<&Value>) -> Result<()> {
         "the local-path driver supports Filesystem claims",
     )?;
     access_modes(&spec["accessModes"])?;
-    let requested = storage(
+    storage(
         &spec["resources"]["requests"]["storage"],
         "resources.requests.storage",
-    )?;
+    )
+}
+
+/// # Errors
+/// Returns 422 when claim validation or immutability checks fail.
+fn claim(spec: &mut Value, old: Option<&Value>) -> Result<()> {
+    if !spec.is_object() {
+        return Err(invalid("PersistentVolumeClaim spec is required"));
+    }
+    let requested = validate_claim_spec(spec)?;
     if let Some(old) = old {
-        for field in ["storageClassName", "volumeMode"] {
-            if old[field] != spec[field] {
-                return Err(invalid("claim storage class and volume mode are immutable"));
-            }
-        }
-        if old["accessModes"] != spec["accessModes"] {
-            return Err(invalid("claim access modes are immutable"));
-        }
-        if storage(&old["resources"]["requests"]["storage"], "storage")? > requested {
-            return Err(invalid("a claim may not shrink its storage request"));
-        }
-        if old["volumeName"]
-            .as_str()
-            .is_some_and(|v| !v.is_empty() && old["volumeName"] != spec["volumeName"])
-        {
-            return Err(invalid("a bound claim keeps its volume"));
-        }
+        check_claim_update(spec, old, requested)?;
     }
     Ok(())
 }
+
+/// # Errors
+/// Returns 422 when a PersistentVolume uses `hostPath` or an invalid local path.
+fn validate_local_volume_path(spec: &Value) -> Result<()> {
+    if spec.get("hostPath").is_some_and(|v| !v.is_null()) {
+        return Err(invalid(
+            "hostPath volumes are not implemented; use a local volume",
+        ));
+    }
+    let path = spec
+        .get("local")
+        .and_then(|l| l.get("path"))
+        .and_then(Value::as_str)
+        .filter(|p| p.starts_with('/') && p.len() <= 4096 && !p.contains(' ') && !p.contains(".."))
+        .ok_or_else(|| invalid("a local volume requires an absolute path without . or .."))?;
+    if path.trim_end_matches('/') == "/var/lib/hedronetes/local-path" {
+        return Err(invalid("the local-path driver owns its own directory"));
+    }
+    Ok(())
+}
+
 /// # Errors
 /// Returns an error when the operation or validation fails.
 /// `PersistentVolume`. Only node-local volumes are implemented; the node that
 /// mounts the claim creates the directory.
-fn volume(spec: &mut Value) -> Result<()> {
-    if !spec.is_object() {
-        return Err(invalid("PersistentVolume spec is required"));
-    }
+/// # Errors
+/// Returns 422 when PersistentVolume reclaim policy, volumeMode, or accessModes are invalid.
+fn validate_volume_modes(spec: &mut Value) -> Result<()> {
     default(spec, "persistentVolumeReclaimPolicy", json!("Delete"));
     default(spec, "volumeMode", json!("Filesystem"));
     one_of(
@@ -789,21 +837,23 @@ fn volume(spec: &mut Value) -> Result<()> {
         &["Filesystem"],
         "the local-path driver supports Filesystem volumes",
     )?;
-    access_modes(&spec["accessModes"])?;
-    storage(&spec["capacity"]["storage"], "capacity.storage")?;
-    if !spec["hostPath"].is_null() {
-        return Err(invalid(
-            "hostPath volumes are not implemented; use a local volume",
-        ));
+    access_modes(&spec["accessModes"])
+}
+
+/// # Errors
+/// Returns 422 when PersistentVolume validation fails.
+fn volume(spec: &mut Value) -> Result<()> {
+    if !spec.is_object() {
+        return Err(invalid("PersistentVolume spec is required"));
     }
-    let path = spec["local"]["path"]
-        .as_str()
-        .filter(|p| p.starts_with('/') && p.len() <= 4096 && !p.contains('\0') && !p.contains(".."))
-        .ok_or_else(|| invalid("a local volume requires an absolute path without . or .."))?;
-    if path.trim_end_matches('/') == "/var/lib/hedronetes/local-path" {
-        return Err(invalid("the local-path driver owns its own directory"));
-    }
-    Ok(())
+    validate_volume_modes(spec)?;
+    storage(
+        spec.get("capacity")
+            .and_then(|c| c.get("storage"))
+            .unwrap_or(&Value::Null),
+        "capacity.storage",
+    )?;
+    validate_local_volume_path(spec)
 }
 /// # Errors
 /// Returns an error when the operation or validation fails.
@@ -1030,44 +1080,70 @@ fn validate_port_name(port: &Value, multiple: bool, names: &mut BTreeSet<String>
 /// Returns an error when the operation or validation fails.
 /// # Panics
 /// Panics when a precondition or fixture check fails.
+fn valid_endpoint_address(address_type: &str, address: &str) -> bool {
+    match address_type {
+        "IPv4" => address.parse::<std::net::Ipv4Addr>().is_ok(),
+        "IPv6" => address.parse::<std::net::Ipv6Addr>().is_ok(),
+        _ => super::resources::valid_name(address),
+    }
+}
+
+/// # Errors
+/// Returns 422 when any endpoint entry lacks addresses or disagrees with `address_type`.
+fn validate_endpoint_entries(value: &Value, address_type: &str) -> Result<()> {
+    for endpoint in value["endpoints"].as_array().into_iter().flatten() {
+        let addresses = endpoint
+            .get("addresses")
+            .and_then(Value::as_array)
+            .filter(|v| !v.is_empty())
+            .ok_or_else(|| invalid("endpoint addresses required"))?;
+        if addresses
+            .iter()
+            .any(|a| !valid_endpoint_address(address_type, a.as_str().unwrap_or("")))
+        {
+            return Err(invalid("endpoint address does not match addressType"));
+        }
+    }
+    Ok(())
+}
+
+/// # Errors
+/// Returns 422 when an endpoint port number or protocol is invalid.
+fn validate_endpoint_ports(value: &mut Value) -> Result<()> {
+    let Some(ports) = value.get_mut("ports").and_then(Value::as_array_mut) else {
+        return Ok(());
+    };
+    for port in ports {
+        if !port["port"].is_null() {
+            valid_port(&port["port"])?;
+        }
+        default(port, "protocol", json!("TCP"));
+        one_of(
+            &port["protocol"],
+            &["TCP", "UDP", "SCTP"],
+            "invalid endpoint protocol",
+        )?;
+    }
+    Ok(())
+}
+
+/// # Errors
+/// Returns 422 when EndpointSlice addressType, entries, or ports are invalid.
+/// # Panics
+/// Panics only if `addressType` is not a string after `one_of` validation.
 fn endpoints(value: &mut Value) -> Result<()> {
     one_of(
         &value["addressType"],
         &["IPv4", "IPv6", "FQDN"],
         "invalid EndpointSlice addressType",
     )?;
-    let address_type = value["addressType"].as_str().unwrap();
-    for endpoint in value["endpoints"].as_array().into_iter().flatten() {
-        let addresses = endpoint["addresses"]
-            .as_array()
-            .filter(|v| !v.is_empty())
-            .ok_or_else(|| invalid("endpoint addresses required"))?;
-        for address in addresses {
-            let address = address.as_str().unwrap_or("");
-            let valid = match address_type {
-                "IPv4" => address.parse::<std::net::Ipv4Addr>().is_ok(),
-                "IPv6" => address.parse::<std::net::Ipv6Addr>().is_ok(),
-                _ => super::resources::valid_name(address),
-            };
-            if !valid {
-                return Err(invalid("endpoint address does not match addressType"));
-            }
-        }
-    }
-    if let Some(ports) = value.get_mut("ports").and_then(Value::as_array_mut) {
-        for port in ports {
-            if !port["port"].is_null() {
-                valid_port(&port["port"])?;
-            }
-            default(port, "protocol", json!("TCP"));
-            one_of(
-                &port["protocol"],
-                &["TCP", "UDP", "SCTP"],
-                "invalid endpoint protocol",
-            )?;
-        }
-    }
-    Ok(())
+    let address_type = value
+        .get("addressType")
+        .and_then(Value::as_str)
+        .ok_or_else(|| invalid("invalid EndpointSlice addressType"))?
+        .to_owned();
+    validate_endpoint_entries(value, &address_type)?;
+    validate_endpoint_ports(value)
 }
 
 #[cfg(test)]
@@ -1442,5 +1518,107 @@ mod tests {
         assert!(validate_port_name(&json!({"name":""}), true, &mut names).is_err());
         assert!(validate_port_name(&json!({"name":"bad name"}), true, &mut names).is_err());
         assert!(validate_port_name(&json!({"name":""}), false, &mut names).is_ok());
+    }
+
+    /// # Panics
+    /// Panics if claim validation or immutability checks differ.
+    #[test]
+    fn claim_and_update_helpers_enforce_immutability_and_size() {
+        let mut spec = json!({"accessModes": ["ReadWriteOnce"], "resources": {"requests": {"storage": "1Gi"}}});
+        assert_eq!(
+            validate_claim_spec(&mut spec).ok(),
+            Some(1_073_741_824),
+            "valid claim spec"
+        );
+        assert!(claim(&mut spec, None).is_ok(), "create ok");
+        let old_same = json!({"volumeMode": "Filesystem", "accessModes": ["ReadWriteOnce"], "resources": {"requests": {"storage": "1Gi"}}, "volumeName": "pv1"});
+        let changed_sc = json!({"volumeMode": "Filesystem", "storageClassName": "other", "accessModes": ["ReadWriteOnce"], "resources": {"requests": {"storage": "1Gi"}}});
+        assert!(
+            check_claim_immutable_fields(&changed_sc, &old_same).is_err(),
+            "class immutable"
+        );
+        assert!(
+            check_claim_update(&spec, &old_same, 1024).is_err(),
+            "shrink rejected"
+        );
+        assert!(
+            check_claim_update(&spec, &old_same, 1_073_741_824).is_err(),
+            "volumeName immutable"
+        );
+        let same_vol = json!({"volumeMode": "Filesystem", "accessModes": ["ReadWriteOnce"], "resources": {"requests": {"storage": "1Gi"}}, "volumeName": "pv1"});
+        assert!(
+            check_claim_update(&same_vol, &old_same, 1_073_741_824).is_ok(),
+            "equal size & vol ok"
+        );
+        assert!(
+            check_claim_update(&same_vol, &old_same, 2_147_483_648).is_ok(),
+            "expansion ok"
+        );
+        assert!(check_claim_update(&json!({"accessModes": ["ReadWriteOnce"], "volumeName": ""}), &json!({"accessModes": ["ReadWriteOnce"], "resources": {"requests": {"storage": "1Gi"}}, "volumeName": ""}), 1_073_741_824).is_ok(), "empty volName ok");
+    }
+
+    /// # Panics
+    /// Panics if PersistentVolume mode or local path checks differ.
+    #[test]
+    fn volume_helpers_reject_hostpath_traversal_and_bad_modes() {
+        let mut bad_mode = json!({"volumeMode": "Block", "accessModes": ["ReadWriteOnce"]});
+        assert!(
+            validate_volume_modes(&mut bad_mode).is_err(),
+            "Block rejected"
+        );
+        assert!(
+            validate_local_volume_path(
+                &json!({"hostPath": {"path": "/x"}, "local": {"path": "/var/lib/custom-pv"}})
+            )
+            .is_err(),
+            "hostPath rejected"
+        );
+        assert!(
+            validate_local_volume_path(&json!({"local": {"path": "/tmp/../etc"}})).is_err(),
+            ".. rejected"
+        );
+        assert!(
+            validate_local_volume_path(
+                &json!({"local": {"path": "/var/lib/hedronetes/local-path"}})
+            )
+            .is_err(),
+            "owned dir rejected"
+        );
+        assert!(
+            validate_local_volume_path(&json!({"local": {"path": "/var/lib/custom-pv"}})).is_ok(),
+            "custom path ok"
+        );
+    }
+
+    /// # Panics
+    /// Panics if EndpointSlice address, entry, or port checks differ.
+    #[test]
+    fn endpoints_helpers_validate_addresses_entries_and_ports() {
+        assert!(valid_endpoint_address("IPv4", "10.0.0.1"), "ipv4 ok");
+        assert!(
+            !valid_endpoint_address("IPv4", "not-ip"),
+            "bad ipv4 rejected"
+        );
+        assert!(valid_endpoint_address("IPv6", "2001:db8::1"), "ipv6 ok");
+        assert!(
+            !valid_endpoint_address("IPv6", "not-ipv6"),
+            "bad ipv6 rejected"
+        );
+        assert!(
+            validate_endpoint_entries(&json!({"endpoints": [{"addresses": ["not-ip"]}]}), "IPv4")
+                .is_err(),
+            "bad entry"
+        );
+        assert!(
+            validate_endpoint_ports(&mut json!({"ports": [{"port": 99999}]})).is_err(),
+            "bad port"
+        );
+        let mut slice = json!({"addressType": "IPv4", "endpoints": [{"addresses": ["10.0.0.1"]}], "ports": [{"port": 80}]});
+        assert!(endpoints(&mut slice).is_ok(), "valid slice ok");
+        assert!(
+            endpoints(&mut json!({"addressType": "IPv4", "endpoints": [{"addresses": ["bad"]}]}))
+                .is_err(),
+            "invalid slice err"
+        );
     }
 }

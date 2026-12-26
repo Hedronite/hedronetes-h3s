@@ -19,18 +19,24 @@ fn items(v: &Value) -> impl Iterator<Item = &Value> {
 }
 
 /// # Errors
-/// Returns an error when the operation or validation fails.
+/// Returns `403` for mirror Pods or `422` for an invalid `serviceAccountName`.
+///
 /// # Panics
-/// Panics when a precondition or fixture check fails.
-pub async fn admit(store: &Arc<dyn Storage>, namespace: &str, pod: &mut Value) -> Result<()> {
-    if pod["metadata"]["annotations"]
-        .get("kubernetes.io/config.mirror")
+/// Panics only if the built-in ServiceAccount resource entry is absent.
+fn validated_account_name(pod: &Value) -> Result<&str> {
+    if pod
+        .get("metadata")
+        .and_then(|m| m.get("annotations"))
+        .and_then(|a| a.get("kubernetes.io/config.mirror"))
         .is_some()
     {
         return Err(denied("mirror Pod admission is not implemented"));
     }
-    let spec = &mut pod["spec"];
-    let name = spec["serviceAccountName"].as_str().unwrap_or("default");
+    let name = pod
+        .get("spec")
+        .and_then(|s| s.get("serviceAccountName"))
+        .and_then(Value::as_str)
+        .unwrap_or("default");
     let resource = RESOURCES
         .iter()
         .find(|r| r.kind == "ServiceAccount")
@@ -38,26 +44,69 @@ pub async fn admit(store: &Arc<dyn Storage>, namespace: &str, pod: &mut Value) -
     if !resource.valid_name(name) {
         return Err(Failure::new(422, "Invalid", "invalid serviceAccountName"));
     }
+    Ok(name)
+}
+
+/// # Errors
+/// Returns `403` when the ServiceAccount does not exist or is terminating.
+/// # Errors
+/// Returns decode errors or `403` when the ServiceAccount is terminating.
+fn ensure_account_active(saved: h3s_storage::StoredObject) -> Result<Value> {
+    let account = object(saved)?;
+    if account
+        .get("metadata")
+        .and_then(|m| m.get("deletionTimestamp"))
+        .is_some_and(|v| !v.is_null())
+    {
+        return Err(denied("Pod service account is terminating"));
+    }
+    Ok(account)
+}
+
+/// # Errors
+/// Returns `403` when the ServiceAccount is missing or terminating, or storage errors.
+async fn load_active_account(
+    store: &Arc<dyn Storage>,
+    namespace: &str,
+    name: &str,
+) -> Result<Value> {
     let account = store
         .get(&key(format!(
             "/registry/serviceaccounts/{namespace}/{name}"
         ))?)
         .await?
         .ok_or_else(|| denied("Pod service account does not exist in its namespace"))?;
-    let account = object(account)?;
-    if !account["metadata"]["deletionTimestamp"].is_null() {
-        return Err(denied("Pod service account is terminating"));
-    }
+    ensure_account_active(account)
+}
+
+fn apply_account_defaults(spec: &mut Value, account: &Value) {
     if items(&spec["imagePullSecrets"]).next().is_none() && !account["imagePullSecrets"].is_null() {
         spec["imagePullSecrets"] = account["imagePullSecrets"].clone();
     }
     if spec["automountServiceAccountToken"] == true {
         project_token(spec);
     }
-    let enforce = account["metadata"]["annotations"]["kubernetes.io/enforce-mountable-secrets"]
-        .as_str()
-        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true") || v.eq_ignore_ascii_case("t"));
-    if enforce {
+}
+
+fn enforces_mountable_secrets(account: &Value) -> bool {
+    account
+        .get("metadata")
+        .and_then(|m| m.get("annotations"))
+        .and_then(|a| a.get("kubernetes.io/enforce-mountable-secrets"))
+        .and_then(Value::as_str)
+        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true") || v.eq_ignore_ascii_case("t"))
+}
+
+/// # Errors
+/// Returns an error when the operation or validation fails.
+/// # Panics
+/// Panics when a precondition or fixture check fails.
+pub async fn admit(store: &Arc<dyn Storage>, namespace: &str, pod: &mut Value) -> Result<()> {
+    let name = validated_account_name(pod)?.to_owned();
+    let account = load_active_account(store, namespace, &name).await?;
+    let spec = &mut pod["spec"];
+    apply_account_defaults(spec, &account);
+    if enforces_mountable_secrets(&account) {
         validate_secret_references(spec, &account)?;
     }
     Ok(())
@@ -120,51 +169,137 @@ fn project_token(spec: &mut Value) {
         }
     }
 }
-/// # Errors
-/// Returns an error when the operation or validation fails.
-fn validate_secret_references(spec: &Value, account: &Value) -> Result<()> {
-    let allowed: BTreeSet<_> = items(&account["secrets"])
-        .filter_map(|v| v["name"].as_str())
-        .collect();
-    let pulls: BTreeSet<_> = items(&account["imagePullSecrets"])
-        .filter_map(|v| v["name"].as_str())
-        .collect();
-    let mut refs = Vec::new();
+fn secret_names(value: &Value) -> BTreeSet<&str> {
+    items(value)
+        .filter_map(|v| v.get("name").and_then(Value::as_str))
+        .collect()
+}
+
+fn collect_volume_secret_refs<'a>(spec: &'a Value, refs: &mut Vec<&'a str>) {
     for volume in items(&spec["volumes"]) {
-        if let Some(name) = volume["secret"]["secretName"].as_str() {
+        if let Some(name) = volume
+            .get("secret")
+            .and_then(|s| s.get("secretName"))
+            .and_then(Value::as_str)
+        {
             refs.push(name);
         }
         for source in items(&volume["projected"]["sources"]) {
-            if let Some(name) = source["secret"]["name"].as_str() {
+            if let Some(name) = source
+                .get("secret")
+                .and_then(|s| s.get("name"))
+                .and_then(Value::as_str)
+            {
                 refs.push(name);
             }
         }
     }
-    for field in ["containers", "initContainers", "ephemeralContainers"] {
-        for container in items(&spec[field]) {
-            for env in items(&container["env"]) {
-                if let Some(name) = env["valueFrom"]["secretKeyRef"]["name"].as_str() {
-                    refs.push(name);
-                }
-            }
-            for env in items(&container["envFrom"]) {
-                if let Some(name) = env["secretRef"]["name"].as_str() {
-                    refs.push(name);
-                }
-            }
+}
+
+fn collect_container_env_refs<'a>(container: &'a Value, refs: &mut Vec<&'a str>) {
+    for env in items(&container["env"]) {
+        if let Some(name) = env
+            .get("valueFrom")
+            .and_then(|v| v.get("secretKeyRef"))
+            .and_then(|s| s.get("name"))
+            .and_then(Value::as_str)
+        {
+            refs.push(name);
         }
     }
+    for env in items(&container["envFrom"]) {
+        if let Some(name) = env
+            .get("secretRef")
+            .and_then(|s| s.get("name"))
+            .and_then(Value::as_str)
+        {
+            refs.push(name);
+        }
+    }
+}
+
+fn collect_container_secret_refs<'a>(spec: &'a Value, refs: &mut Vec<&'a str>) {
+    for field in ["containers", "initContainers", "ephemeralContainers"] {
+        for container in items(&spec[field]) {
+            collect_container_env_refs(container, refs);
+        }
+    }
+}
+
+/// # Errors
+/// Returns an error when the operation or validation fails.
+fn validate_secret_references(spec: &Value, account: &Value) -> Result<()> {
+    let allowed = secret_names(&account["secrets"]);
+    let pulls = secret_names(&account["imagePullSecrets"]);
+    let mut refs = Vec::new();
+    collect_volume_secret_refs(spec, &mut refs);
+    collect_container_secret_refs(spec, &mut refs);
     if refs.iter().any(|name| !allowed.contains(name)) {
         return Err(denied(
             "Pod references a secret not allowed by its service account",
         ));
     }
-    if items(&spec["imagePullSecrets"])
-        .any(|v| v["name"].as_str().is_none_or(|n| !pulls.contains(n)))
-    {
+    if items(&spec["imagePullSecrets"]).any(|v| {
+        v.get("name")
+            .and_then(Value::as_str)
+            .is_none_or(|n| !pulls.contains(n))
+    }) {
         return Err(denied(
             "Pod references an image pull secret not allowed by its service account",
         ));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::stored;
+
+    /// # Panics
+    /// Panics if active or terminating ServiceAccount checks differ.
+    #[test]
+    fn ensure_account_active_accepts_live_and_rejects_terminating() {
+        let sa_key = key("/registry/serviceaccounts/default/app".into());
+        assert!(sa_key.is_ok(), "key");
+        let Ok(sa_key) = sa_key else { return };
+        let live = stored(sa_key.clone(), &json!({"metadata": {"name": "app"}}));
+        assert!(live.is_ok(), "live stored");
+        let Ok(live) = live else { return };
+        assert!(ensure_account_active(live).is_ok(), "live account allowed");
+        let term = stored(
+            sa_key,
+            &json!({"metadata": {"name": "app", "deletionTimestamp": "2026-01-01T00:00:00Z"}}),
+        );
+        assert!(term.is_ok(), "term stored");
+        let Ok(term) = term else { return };
+        assert_eq!(
+            ensure_account_active(term).err().map(|f| f.code),
+            Some(403),
+            "terminating account rejected"
+        );
+    }
+
+    /// # Panics
+    /// Panics if mountable-secrets annotation parsing differs from truthy values.
+    #[test]
+    fn enforces_mountable_secrets_matches_truthy_values_only() {
+        let acct = |val: &str| json!({"metadata": {"annotations": {"kubernetes.io/enforce-mountable-secrets": val}}});
+        for truthy in ["1", "true", "TRUE", "t", "T"] {
+            assert!(
+                enforces_mountable_secrets(&acct(truthy)),
+                "{truthy} must enforce"
+            );
+        }
+        for falsy in ["0", "false", "no", ""] {
+            assert!(
+                !enforces_mountable_secrets(&acct(falsy)),
+                "{falsy} must not enforce"
+            );
+        }
+        assert!(
+            !enforces_mountable_secrets(&json!({"metadata": {}})),
+            "absent must not enforce"
+        );
+    }
 }

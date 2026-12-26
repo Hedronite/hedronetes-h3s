@@ -74,6 +74,51 @@ fn same_port(before: &Value, after: &Value) -> bool {
 /// # Errors
 /// Returns an error when the operation or validation fails.
 /// Service IPs and node ports already published by the other Services.
+fn record_service_ports(current: &Value, ports: &mut BTreeSet<u16>) {
+    for port in current
+        .get("spec")
+        .and_then(|s| s.get("ports"))
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+    {
+        if let Some(np) = node_port(port) {
+            ports.insert(np);
+        }
+    }
+}
+
+/// # Errors
+/// Returns decode errors if a stored Service object is corrupt.
+fn record_published_service(
+    saved: StoredObject,
+    uid: &str,
+    ips: &mut BTreeSet<Ipv4Addr>,
+    ports: &mut BTreeSet<u16>,
+) -> Result<()> {
+    let current = object(saved)?;
+    if current
+        .get("metadata")
+        .and_then(|m| m.get("uid"))
+        .and_then(Value::as_str)
+        == Some(uid)
+    {
+        return Ok(());
+    }
+    if let Some(ip) = current
+        .get("spec")
+        .and_then(|s| s.get("clusterIP"))
+        .and_then(Value::as_str)
+        .and_then(|s| s.parse::<Ipv4Addr>().ok())
+    {
+        ips.insert(ip);
+    }
+    record_service_ports(&current, ports);
+    Ok(())
+}
+
+/// # Errors
+/// Returns storage or decode errors when reading published Services.
 async fn published(
     store: &Arc<dyn Storage>,
     uid: &str,
@@ -84,22 +129,8 @@ async fn published(
     loop {
         let page = store.list(selection.clone()).await?;
         selection.at_revision = Some(page.revision);
-        for stored in page.items {
-            let current = object(stored)?;
-            if current["metadata"]["uid"].as_str() == Some(uid) {
-                continue;
-            }
-            if let Some(ip) = current["spec"]["clusterIP"]
-                .as_str()
-                .and_then(|s| s.parse::<Ipv4Addr>().ok())
-            {
-                ips.insert(ip);
-            }
-            for port in current["spec"]["ports"].as_array().into_iter().flatten() {
-                if let Some(node_port) = node_port(port) {
-                    ports.insert(node_port);
-                }
-            }
+        for saved in page.items {
+            record_published_service(saved, uid, &mut ips, &mut ports)?;
         }
         let Some(cursor) = page.next_after else {
             return Ok((ips, ports));
@@ -257,6 +288,47 @@ pub(crate) async fn release(store: &Arc<dyn Storage>, kind: &str, uid: &str) -> 
 ///
 /// # Panics
 /// Panics only for validated Service port arrays and normalized port objects.
+fn previous_node_port(previous: Option<&Value>, port: &Value) -> Option<u16> {
+    previous
+        .and_then(|spec| spec.get("ports"))
+        .and_then(Value::as_array)
+        .and_then(|ports| ports.iter().find(|p| same_port(p, port)))
+        .and_then(node_port)
+}
+
+/// # Errors
+/// Returns `503` when the Service node port range is exhausted.
+fn allocate_node_port(published: Option<u16>, used: &BTreeSet<u16>) -> Result<u16> {
+    if let Some(existing) = published {
+        return Ok(existing);
+    }
+    (*NODE_PORTS.start()..=*NODE_PORTS.end())
+        .find(|candidate| !used.contains(candidate))
+        .ok_or_else(|| {
+            Failure::new(
+                503,
+                "ServiceUnavailable",
+                "Service node port range exhausted",
+            )
+        })
+}
+
+/// # Errors
+/// Returns `422` if a stated nodePort mutates an existing one, or `503` if range exhausted.
+fn select_node_port(port: &Value, published: Option<u16>, used: &BTreeSet<u16>) -> Result<u16> {
+    if let Some(stated) = node_port(port) {
+        if published.is_some_and(|existing| existing != stated) {
+            return Err(invalid("nodePort is immutable"));
+        }
+        return Ok(stated);
+    }
+    allocate_node_port(published, used)
+}
+
+/// # Errors
+/// Returns 422 on immutable/duplicate nodePort or 503 if the range is exhausted.
+/// # Panics
+/// Panics only for validated Service port arrays and normalized port objects.
 fn node_ports(
     spec: &mut Value,
     previous: Option<&Value>,
@@ -266,35 +338,9 @@ fn node_ports(
         .get_mut("ports")
         .and_then(Value::as_array_mut)
         .expect("validated Service ports");
-    let before = |port: &Value| -> Option<u16> {
-        previous
-            .and_then(|spec| spec.get("ports"))
-            .and_then(Value::as_array)
-            .and_then(|ports| ports.iter().find(|p| same_port(p, port)))
-            .and_then(node_port)
-    };
     let mut allocated = Vec::with_capacity(ports.len());
     for port in ports.iter_mut() {
-        let selected = match node_port(port) {
-            Some(stated) => {
-                if before(port).is_some_and(|published| published != stated) {
-                    return Err(invalid("nodePort is immutable"));
-                }
-                stated
-            }
-            None => match before(port) {
-                Some(published) => published,
-                None => (*NODE_PORTS.start()..=*NODE_PORTS.end())
-                    .find(|candidate| !used.contains(candidate))
-                    .ok_or_else(|| {
-                        Failure::new(
-                            503,
-                            "ServiceUnavailable",
-                            "Service node port range exhausted",
-                        )
-                    })?,
-            },
-        };
+        let selected = select_node_port(port, previous_node_port(previous, port), used)?;
         if !used.insert(selected) {
             return Err(invalid("nodePort already allocated"));
         }
@@ -550,37 +596,86 @@ fn plan(
 ///
 /// # Errors
 /// Returns validation, exhausted-retry or storage failures.
+fn service_uid(value: &Value) -> String {
+    value
+        .get("metadata")
+        .and_then(|metadata| metadata.get("uid"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_owned()
+}
+
+struct ServiceSnapshot {
+    saved: Option<StoredObject>,
+    ledger: Ledger,
+    used_ips: BTreeSet<Ipv4Addr>,
+    used_ports: BTreeSet<u16>,
+}
+
+/// # Errors
+/// Returns storage, decode, or corrupt ledger errors while reading Service allocations.
+async fn load_service_snapshot(store: &Arc<dyn Storage>, uid: &str) -> Result<ServiceSnapshot> {
+    let (saved, ledger) = load_ledger(store).await?;
+    let (mut used_ips, mut used_ports) = published(store, uid).await?;
+    let (ledger_ips, ledger_ports) = ledger_reservations(&ledger, uid)?;
+    used_ips.extend(ledger_ips);
+    used_ports.extend(ledger_ports);
+    Ok(ServiceSnapshot {
+        saved,
+        ledger,
+        used_ips,
+        used_ports,
+    })
+}
+
+/// # Errors
+/// Returns storage errors when updating the Service allocation ledger.
+async fn commit_reservation(
+    store: &Arc<dyn Storage>,
+    mut snap: ServiceSnapshot,
+    uid: &str,
+    reservation: Reservation,
+) -> Result<bool> {
+    if snap.ledger.reservations.get(uid) == Some(&reservation) {
+        return Ok(true);
+    }
+    snap.ledger.reservations.insert(uid.to_owned(), reservation);
+    write_ledger(store, snap.saved, ledger_stored(&snap.ledger)).await
+}
+
+/// # Errors
+/// Returns validation, storage, or serialization errors when reserving a Service plan.
+async fn try_assign_once(
+    store: &Arc<dyn Storage>,
+    value: &mut Value,
+    old: Option<&Value>,
+    uid: &str,
+) -> Result<bool> {
+    let mut snap = load_service_snapshot(store, uid).await?;
+    let mut candidate = value.clone();
+    let spec = candidate
+        .get_mut("spec")
+        .ok_or_else(|| invalid("Service spec must be an object"))?;
+    let reservation = plan(spec, old, &snap.used_ips, &mut snap.used_ports)?;
+    if !commit_reservation(store, snap, uid, reservation).await? {
+        return Ok(false);
+    }
+    *value = candidate;
+    Ok(true)
+}
+
+/// # Errors
+/// Returns validation, exhausted-retry or storage failures.
 pub(crate) async fn assign(
     store: &Arc<dyn Storage>,
     value: &mut Value,
     old: Option<&Value>,
 ) -> Result<()> {
-    let uid = value
-        .get("metadata")
-        .and_then(|metadata| metadata.get("uid"))
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_owned();
+    let uid = service_uid(value);
     for _ in 0..ALLOCATION_RETRIES {
-        let (saved, mut ledger) = load_ledger(store).await?;
-        let (mut used_ips, mut used_ports) = published(store, &uid).await?;
-        let (ledger_ips, ledger_ports) = ledger_reservations(&ledger, &uid)?;
-        used_ips.extend(ledger_ips);
-        used_ports.extend(ledger_ports);
-        let mut candidate = value.clone();
-        let spec = candidate
-            .get_mut("spec")
-            .ok_or_else(|| invalid("Service spec must be an object"))?;
-        let reservation = plan(spec, old, &used_ips, &mut used_ports)?;
-        if ledger.reservations.get(&uid) != Some(&reservation) {
-            ledger.reservations.insert(uid.clone(), reservation);
-            let object = ledger_stored(&ledger);
-            if !write_ledger(store, saved, object).await? {
-                continue;
-            }
+        if try_assign_once(store, value, old, &uid).await? {
+            return Ok(());
         }
-        *value = candidate;
-        return Ok(());
     }
     Err(Failure::new(
         409,
@@ -754,6 +849,67 @@ mod tests {
                 cluster_ip: None,
                 node_ports: vec![30001],
             }
+        );
+    }
+
+    /// # Panics
+    /// Panics if published IP/port tracking or uid exclusion differs.
+    #[tokio::test]
+    async fn published_tracks_other_service_ips_and_node_ports() {
+        let sql = h3s_storage::SqliteStore::open(":memory:").await;
+        assert!(sql.is_ok(), "sqlite");
+        let Ok(sql) = sql else { return };
+        let store: Arc<dyn Storage> = Arc::new(sql);
+        let doc1 = json!({"metadata": {"uid": "u1"}, "spec": {"clusterIP": "10.43.0.10", "ports": [{"port": 80, "nodePort": 30010}]}});
+        let doc2 = json!({"metadata": {"uid": "u2"}, "spec": {"clusterIP": "10.43.0.11", "ports": [{"port": 80, "nodePort": 30011}]}});
+        for (p, doc) in [
+            ("/registry/services/default/s1", &doc1),
+            ("/registry/services/default/s2", &doc2),
+        ] {
+            if let Ok(k) = crate::key(p.into()) {
+                if let Ok(rec) = crate::stored(k, doc) {
+                    assert!(store.create(rec).await.is_ok(), "seed {p}");
+                }
+            }
+        }
+        let res = published(&store, "u1").await;
+        assert!(res.is_ok(), "published ok");
+        let Ok((ips, ports)) = res else { return };
+        let (ip1, ip2) = (
+            "10.43.0.10".parse::<Ipv4Addr>(),
+            "10.43.0.11".parse::<Ipv4Addr>(),
+        );
+        assert!(
+            matches!(ip1, Ok(ref ip) if !ips.contains(ip)),
+            "excludes own ip"
+        );
+        assert!(
+            matches!(ip2, Ok(ref ip) if ips.contains(ip)),
+            "includes other ip"
+        );
+        assert!(!ports.contains(&30010), "excludes own nodePort");
+        assert!(ports.contains(&30011), "includes other nodePort");
+    }
+
+    /// # Panics
+    /// Panics if previous nodePort lookup or immutability check differs.
+    #[test]
+    fn previous_and_select_node_port_enforce_immutability() {
+        let port = json!({"port": 80, "protocol": "TCP", "nodePort": 30020});
+        let prev = json!({"ports": [{"port": 80, "protocol": "TCP", "nodePort": 30020}]});
+        assert_eq!(
+            previous_node_port(Some(&prev), &port),
+            Some(30020),
+            "finds previous"
+        );
+        assert_eq!(
+            select_node_port(&port, Some(30020), &BTreeSet::new()).ok(),
+            Some(30020),
+            "same ok"
+        );
+        assert!(
+            select_node_port(&port, Some(30021), &BTreeSet::new()).is_err(),
+            "changed rejected"
         );
     }
 }
