@@ -3,23 +3,27 @@
 //! Persistent control plane and native server/worker agent composition.
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
-use rustls::pki_types::pem::PemObject;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 mod agent_servers;
+mod backup;
+mod config;
+mod kubeconfig;
 mod leader;
+mod local_node;
+mod observe;
 mod runtime_inspect;
 
 const LONG_VERSION: &str = concat!(
     env!("CARGO_PKG_VERSION"),
     "\nKubernetes 1.34\nyouki 0.7.0-h3s.1\ncontainerd 2.3.5"
 );
-const DEFAULT_CONFIG: &str = "/etc/hedronetes/config.yaml";
+pub(crate) const DEFAULT_CONFIG: &str = "/etc/hedronetes/config.yaml";
 const ADMIN_PORT_OFFSET: u16 = 1;
 /// Revisions of MVCC history kept behind the head; see `Storage::maintain`.
 const GC_WINDOW: h3s_storage::ResourceVersion = 1024;
 const GC_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60);
-static SUPERVISOR_RESTARTS: AtomicU64 = AtomicU64::new(0);
+pub(crate) static SUPERVISOR_RESTARTS: AtomicU64 = AtomicU64::new(0);
 
 /// Hedronetes (h3s) — Kubernetes-compatible cluster distribution in one binary.
 #[derive(Debug, Parser)]
@@ -330,173 +334,6 @@ struct RuntimeArgs {
     )]
     container_runtime_endpoint: String,
 }
-async fn runtime_info(args: RuntimeArgs) -> RunResult {
-    let cri = h3s_cri::Cri::connect(&args.container_runtime_endpoint).await?;
-    let status = cri
-        .runtime()
-        .status(h3s_cri::v1::StatusRequest { verbose: false })
-        .await
-        .map_err(h3s_cri::Error::from)?
-        .into_inner();
-    println!("{}", runtime_inspect::summary(cri.version(), &status)?);
-    Ok(())
-}
-
-fn command_name(args: &[std::ffi::OsString]) -> Option<(usize, String)> {
-    let direct = std::path::Path::new(args.first()?)
-        .file_name()?
-        .to_str()?
-        .to_owned();
-    if matches!(direct.as_str(), "server" | "agent") {
-        return Some((0, direct));
-    }
-    let command = args.get(1)?.to_str()?;
-    matches!(command, "server" | "agent").then(|| (1, command.to_owned()))
-}
-
-fn option_name(value: &str) -> Option<&str> {
-    value
-        .strip_prefix("--")
-        .filter(|name| !name.is_empty())
-        .map(|name| name.split('=').next().expect("nonempty option"))
-}
-
-fn unquote_config(value: &str) -> Result<String, String> {
-    let value = value.trim();
-    if value.len() >= 2
-        && ((value.starts_with('"') && value.ends_with('"'))
-            || (value.starts_with('\'') && value.ends_with('\'')))
-    {
-        return Ok(value[1..value.len() - 1].to_owned());
-    }
-    if value.contains(['"', '\'']) {
-        return Err("config has unmatched quote".into());
-    }
-    Ok(value.to_owned())
-}
-
-fn config_values(value: &str) -> Result<Vec<String>, String> {
-    let value = value.trim();
-    if let Some(inner) = value.strip_prefix('[').and_then(|v| v.strip_suffix(']')) {
-        if inner.trim().is_empty() {
-            return Ok(Vec::new());
-        }
-        return inner.split(',').map(unquote_config).collect();
-    }
-    Ok(vec![unquote_config(value)?])
-}
-
-fn allowed_config(command: &str, key: &str) -> bool {
-    const COMMON: &str = "config data-dir node-name node-ip kubelet-port container-runtime-endpoint default-runtime-handler service-proxy-nft cluster-dns cluster-domain token token-file log-format";
-    if COMMON.split_whitespace().any(|name| name == key) {
-        return true;
-    }
-    let allowed = match command {
-        "server" => "store bind-address https-listen-port observability-port tls-san pki-dir write-kubeconfig cluster-cidr node-cidr-mask-size disable-agent datastore-endpoint datastore-ca-file disable traefik-http-port max-nodes",
-        "agent" => "kubeconfig server server-ca-file node-labels token-audience",
-        _ => "",
-    };
-    allowed.split_whitespace().any(|name| name == key)
-}
-
-fn read_config(
-    path: &std::path::Path,
-    command: &str,
-) -> Result<Vec<(String, Vec<String>)>, String> {
-    let text = std::fs::read_to_string(path)
-        .map_err(|error| format!("config {}: {error}", path.display()))?;
-    let mut selected = None::<String>;
-    let mut values = Vec::new();
-    for (index, raw) in text.lines().enumerate() {
-        if raw.contains('\t') {
-            return Err(format!("config line {}: tabs are not supported", index + 1));
-        }
-        let indent = raw.len() - raw.trim_start_matches(' ').len();
-        let line = raw.trim();
-        if line.is_empty() || line.starts_with('#') {
-            continue;
-        }
-        let line = line
-            .split_once(" #")
-            .map_or(line, |(value, _)| value.trim_end());
-        let (raw_key, raw_value) = line
-            .split_once(':')
-            .ok_or_else(|| format!("config line {}: expected key: value", index + 1))?;
-        let key = raw_key.trim().replace('_', "-");
-        let value = raw_value.trim();
-        if indent == 0 && value.is_empty() && matches!(key.as_str(), "server" | "agent") {
-            selected = Some(key);
-            continue;
-        }
-        let applies = indent == 0 || selected.as_deref() == Some(command);
-        if !applies {
-            continue;
-        }
-        if !allowed_config(command, &key) {
-            return Err(format!(
-                "config line {}: unsupported {command} key {key}",
-                index + 1
-            ));
-        }
-        values.push((key, config_values(value)?));
-    }
-    Ok(values)
-}
-
-fn configured_args<I, T>(args: I) -> Result<Vec<std::ffi::OsString>, String>
-where
-    I: IntoIterator<Item = T>,
-    T: Into<std::ffi::OsString>,
-{
-    let mut args: Vec<std::ffi::OsString> = args.into_iter().map(Into::into).collect();
-    let Some((command_index, command)) = command_name(&args).map(|(i, c)| (i, c.to_owned())) else {
-        return Ok(args);
-    };
-    let mut explicit = None::<std::path::PathBuf>;
-    let mut present = std::collections::BTreeSet::new();
-    let mut iter = args.iter().skip(command_index + 1);
-    while let Some(value) = iter.next() {
-        let value = value.to_string_lossy();
-        if let Some(name) = option_name(&value) {
-            present.insert(name.to_owned());
-            if name == "config" {
-                explicit = if let Some((_, path)) = value.split_once('=') {
-                    Some(path.into())
-                } else {
-                    iter.next().map(std::path::PathBuf::from)
-                };
-            }
-        }
-    }
-    let path = explicit.unwrap_or_else(|| DEFAULT_CONFIG.into());
-    if !path
-        .try_exists()
-        .map_err(|error| format!("config {}: {error}", path.display()))?
-    {
-        return Ok(args);
-    }
-    let mut injected = Vec::<std::ffi::OsString>::new();
-    for (key, values) in read_config(&path, &command)? {
-        if key == "config" || present.contains(&key) {
-            continue;
-        }
-        if key == "disable-agent" {
-            match values.as_slice() {
-                [value] if value == "true" => injected.push("--disable-agent".into()),
-                [value] if value == "false" => {}
-                _ => return Err("config disable-agent must be true or false".into()),
-            }
-            continue;
-        }
-        for value in values {
-            injected.push(format!("--{key}").into());
-            injected.push(value.into());
-        }
-    }
-    args.splice(command_index + 1..command_index + 1, injected);
-    Ok(args)
-}
-
 fn init_tracing(format: LogFormat) {
     use tracing_subscriber::prelude::*;
     let filter = tracing_subscriber::EnvFilter::try_from_default_env()
@@ -539,9 +376,9 @@ fn install_rustls_provider() {
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
 }
 
-type RunResult = Result<(), Box<dyn std::error::Error + Send + Sync>>;
+pub(crate) type RunResult = Result<(), Box<dyn std::error::Error + Send + Sync>>;
 
-fn input_error(message: impl Into<String>) -> std::io::Error {
+pub(crate) fn input_error(message: impl Into<String>) -> std::io::Error {
     std::io::Error::new(std::io::ErrorKind::InvalidInput, message.into())
 }
 
@@ -569,7 +406,7 @@ fn postgres_secrets_dir(endpoint: &str) -> std::path::PathBuf {
         .join(hex_digest(endpoint))
 }
 
-fn hex_digest(value: &str) -> String {
+pub(crate) fn hex_digest(value: &str) -> String {
     use std::fmt::Write;
     h3s_auth::bootstrap::digest(value)
         .iter()
@@ -579,51 +416,18 @@ fn hex_digest(value: &str) -> String {
         })
 }
 
-fn secure_token(ca_pem: &str, secret: &str) -> String {
+pub(crate) fn secure_token(ca_pem: &str, secret: &str) -> String {
     format!("K10{}::{secret}", hex_digest(ca_pem))
 }
 
-fn secure_token_ca_hash(token: &str) -> Option<&str> {
+pub(crate) fn secure_token_ca_hash(token: &str) -> Option<&str> {
     let (hash, secret) = token.strip_prefix("K10")?.split_once("::")?;
     (hash.len() == 64 && hash.bytes().all(|byte| byte.is_ascii_hexdigit()) && !secret.is_empty())
         .then_some(hash)
 }
 
-fn server_authority(server: &str) -> Result<(String, u16), std::io::Error> {
-    let authority = server
-        .strip_prefix("https://")
-        .ok_or_else(|| input_error("--server must use https://"))?;
-    let authority = authority.strip_suffix('/').unwrap_or(authority);
-    if authority.is_empty() || authority.contains(['/', '?', '#', '@']) {
-        return Err(input_error(
-            "--server must be an HTTPS origin without path, query, fragment or userinfo",
-        ));
-    }
-    if let Some(bracketed) = authority.strip_prefix('[') {
-        let (host, port) = bracketed
-            .split_once("]:")
-            .ok_or_else(|| input_error("IPv6 --server requires [address]:port"))?;
-        return Ok((
-            host.to_owned(),
-            port.parse()
-                .map_err(|_| input_error("invalid --server port"))?,
-        ));
-    }
-    let (host, port) = authority
-        .rsplit_once(':')
-        .ok_or_else(|| input_error("--server requires an explicit port"))?;
-    if host.is_empty() || host.contains(':') {
-        return Err(input_error("invalid --server host"));
-    }
-    Ok((
-        host.to_owned(),
-        port.parse()
-            .map_err(|_| input_error("invalid --server port"))?,
-    ))
-}
-
 #[derive(Debug)]
-struct BootstrapVerifier;
+pub(crate) struct BootstrapVerifier;
 impl rustls::client::danger::ServerCertVerifier for BootstrapVerifier {
     fn verify_server_cert(
         &self,
@@ -659,214 +463,6 @@ impl rustls::client::danger::ServerCertVerifier for BootstrapVerifier {
             .signature_verification_algorithms
             .supported_schemes()
     }
-}
-
-fn fetch_server_ca_blocking(
-    server: &str,
-    token: &str,
-) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
-    use std::io::{Read, Write};
-    let expected = secure_token_ca_hash(token).ok_or_else(|| {
-        input_error("CA fetch requires a secure token-file generated by h3s server")
-    })?;
-    let (host, port) = server_authority(server)?;
-    let tcp = std::net::TcpStream::connect((host.as_str(), port))?;
-    tcp.set_read_timeout(Some(std::time::Duration::from_secs(10)))?;
-    tcp.set_write_timeout(Some(std::time::Duration::from_secs(10)))?;
-    let server_name = rustls::pki_types::ServerName::try_from(host.clone())
-        .map_err(|_| input_error("invalid --server TLS name"))?;
-    let config = rustls::ClientConfig::builder()
-        .dangerous()
-        .with_custom_certificate_verifier(std::sync::Arc::new(BootstrapVerifier))
-        .with_no_client_auth();
-    let connection = rustls::ClientConnection::new(std::sync::Arc::new(config), server_name)?;
-    let mut tls = rustls::StreamOwned::new(connection, tcp);
-    write!(
-        tls,
-        "GET /v1-h3s/server/cacerts HTTP/1.1\r\nHost: {host}:{port}\r\nConnection: close\r\nAccept: application/x-pem-file\r\n\r\n"
-    )?;
-    tls.flush()?;
-    let mut response = Vec::new();
-    tls.take(1024 * 1024 + 8192).read_to_end(&mut response)?;
-    let header_end = response
-        .windows(4)
-        .position(|window| window == b"\r\n\r\n")
-        .ok_or_else(|| input_error("CA endpoint returned an invalid HTTP response"))?;
-    let headers = std::str::from_utf8(&response[..header_end])?;
-    if !headers
-        .lines()
-        .next()
-        .is_some_and(|line| line.contains(" 200 "))
-    {
-        return Err(input_error("CA endpoint did not return HTTP 200").into());
-    }
-    let body = &response[header_end + 4..];
-    if body.is_empty() || body.len() > 1024 * 1024 {
-        return Err(input_error("CA endpoint returned an empty or oversized certificate").into());
-    }
-    let ca = std::str::from_utf8(body)?.to_owned();
-    if hex_digest(&ca) != expected {
-        return Err(input_error("fetched CA does not match the secure token-file hash").into());
-    }
-    rustls::pki_types::CertificateDer::from_pem_slice(ca.as_bytes())
-        .map_err(|_| input_error("CA endpoint returned invalid PEM"))?;
-    Ok(ca)
-}
-
-async fn fetch_server_ca(
-    server: &str,
-    data_dir: &std::path::Path,
-    token: &str,
-) -> Result<std::path::PathBuf, Box<dyn std::error::Error + Send + Sync>> {
-    let server = server.to_owned();
-    let token = token.to_owned();
-    let ca = tokio::task::spawn_blocking(move || fetch_server_ca_blocking(&server, &token))
-        .await
-        .map_err(|_| input_error("CA fetch task failed"))??;
-    let directory = data_dir.join("agent");
-    h3s_certs::private::directory(&directory)?;
-    let path = directory.join("server-ca.crt");
-    if path.try_exists()? {
-        if h3s_certs::private::read(&path, 1024 * 1024)? != ca.as_bytes() {
-            return Err(input_error("fetched CA differs from the persisted agent CA").into());
-        }
-    } else {
-        h3s_certs::private::write(&path, ca.as_bytes(), false)?;
-    }
-    Ok(path)
-}
-
-fn metric_text(snapshot: h3s_apiserver::Snapshot) -> String {
-    format!(
-        concat!(
-            "# TYPE h3s_apiserver_requests_total counter\n",
-            "h3s_apiserver_requests_total {}\n",
-            "# TYPE h3s_store_revision gauge\n",
-            "h3s_store_revision {}\n",
-            "# TYPE h3s_watchers gauge\n",
-            "h3s_watchers {}\n",
-            "# TYPE h3s_scheduler_binds_total counter\n",
-            "h3s_scheduler_binds_total {}\n",
-            "# TYPE h3s_proxy_apply_total counter\n",
-            "h3s_proxy_apply_total {}\n",
-            "# TYPE h3s_supervisor_restarts_total counter\n",
-            "h3s_supervisor_restarts_total {}\n"
-        ),
-        snapshot.requests,
-        snapshot.store_revision,
-        snapshot.watches,
-        h3s_scheduler::binds(),
-        h3s_proxy::applies(),
-        SUPERVISOR_RESTARTS.load(Ordering::Relaxed),
-    )
-}
-
-async fn observe_connection(
-    mut stream: tokio::net::TcpStream,
-    api: h3s_apiserver::Api,
-) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    let mut request = Vec::with_capacity(1024);
-    loop {
-        if request.len() >= 8192 {
-            return Err(input_error("observability request headers exceed 8 KiB").into());
-        }
-        let mut chunk = [0_u8; 1024];
-        let read = stream.read(&mut chunk).await?;
-        if read == 0 {
-            return Ok(());
-        }
-        request.extend_from_slice(&chunk[..read]);
-        if request.windows(4).any(|window| window == b"\r\n\r\n") {
-            break;
-        }
-    }
-    let line = std::str::from_utf8(&request)?
-        .lines()
-        .next()
-        .ok_or_else(|| input_error("empty observability request"))?;
-    let (status, content_type, body) = match line {
-        "GET /livez HTTP/1.1" | "GET /readyz HTTP/1.1" => {
-            ("200 OK", "text/plain; charset=utf-8", "ok\n".to_owned())
-        }
-        "GET /metrics HTTP/1.1" => match api.snapshot().await {
-            Ok(snapshot) => (
-                "200 OK",
-                "text/plain; version=0.0.4; charset=utf-8",
-                metric_text(snapshot),
-            ),
-            Err(error) => (
-                "503 Service Unavailable",
-                "text/plain; charset=utf-8",
-                format!("metrics unavailable: {error}\n"),
-            ),
-        },
-        _ => (
-            "404 Not Found",
-            "text/plain; charset=utf-8",
-            "not found\n".to_owned(),
-        ),
-    };
-    let response = format!(
-        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-        body.len()
-    );
-    stream.write_all(response.as_bytes()).await?;
-    stream.shutdown().await?;
-    Ok(())
-}
-
-async fn serve_observability(
-    listener: tokio::net::TcpListener,
-    api: h3s_apiserver::Api,
-) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    loop {
-        let (stream, _) = listener.accept().await?;
-        let api = api.clone();
-        tokio::spawn(async move {
-            if let Err(error) = observe_connection(stream, api).await {
-                tracing::warn!(%error, "observability request failed");
-            }
-        });
-    }
-}
-
-fn local_node(
-    args: &ServerArgs,
-) -> Result<Option<(String, std::net::IpAddr)>, Box<dyn std::error::Error + Send + Sync>> {
-    if args.disable_agent {
-        return Ok(None);
-    }
-    let name = match &args.node_name {
-        Some(name) => name.clone(),
-        None => hostname::get()?
-            .into_string()
-            .map_err(|_| "hostname is not UTF-8; set --node-name")?
-            .to_lowercase(),
-    };
-    if !h3s_api::valid_node_name(&name) {
-        return Err("invalid local node name; set --node-name to a lowercase DNS name".into());
-    }
-    let ip = match args.node_ip {
-        Some(ip) => ip,
-        None if !args.bind_address.is_unspecified() && !args.bind_address.is_loopback() => {
-            args.bind_address
-        }
-        None => {
-            // UDP connect asks the kernel for its route's source address. No
-            // datagram is sent, and the documentation-only destination need
-            // not respond. Explicit --node-ip is required on ambiguous hosts.
-            let socket = std::net::UdpSocket::bind("0.0.0.0:0")?;
-            socket
-                .connect("192.0.2.1:9")
-                .map_err(|_| "cannot select a local node IP; set --node-ip")?;
-            socket.local_addr()?.ip()
-        }
-    };
-    if ip.is_unspecified() || ip.is_loopback() || ip.is_multicast() {
-        return Err("local node IP must identify its reachable node interface".into());
-    }
-    Ok(Some((name, ip)))
 }
 
 /// Validate the `--disable` list. Only shipped add-ons may be turned off.
@@ -907,7 +503,12 @@ async fn maintain_forever(
 }
 
 async fn run_server(args: ServerArgs) -> RunResult {
-    let node = local_node(&args)?;
+    let node = local_node::resolve(
+        args.disable_agent,
+        args.node_name.as_deref(),
+        args.node_ip,
+        args.bind_address,
+    )?;
     let cluster_dns = resolve_cluster_dns(args.cluster_dns, false, &args.cluster_domain)?;
     let server_dir = args.data_dir.join("server");
     let mut sans = vec![
@@ -934,7 +535,7 @@ async fn run_server(args: ServerArgs) -> RunResult {
     let tls_dir = args.pki_directory(&server_dir);
     h3s_certs::ClusterPki::renew_serving_certificate_if_expiring(&tls_dir, &sans)?;
     let pki = std::sync::Arc::new(h3s_certs::ClusterPki::open_or_create(&tls_dir, &sans)?);
-    let token = read_token(
+    let token = config::read_token(
         args.token.as_ref(),
         args.token_file.as_deref(),
         Some((&server_dir, pki.ca_pem())),
@@ -1059,7 +660,7 @@ async fn run_server(args: ServerArgs) -> RunResult {
     let (traefik_on, servicelb_on) =
         parse_addons(&args.disable).map_err(|message| input_error(&message))?;
     let config = pki.kubeconfig(&endpoint, pki.admin())?;
-    write_kubeconfig(&args.write_kubeconfig, &config)?;
+    kubeconfig::write_kubeconfig(&args.write_kubeconfig, &config)?;
     tracing::info!(
         api = %format!("https://{local}"),
         metrics = %format!("http://{observe_local}/metrics"),
@@ -1067,7 +668,7 @@ async fn run_server(args: ServerArgs) -> RunResult {
         store = %args.store,
         "h3s server listening"
     );
-    let observe = tokio::spawn(serve_observability(observe_listener, api.clone()));
+    let observe = tokio::spawn(observe::serve_observability(observe_listener, api.clone()));
     let shutdown = tokio_util::sync::CancellationToken::new();
     let signals = tokio::spawn(leader::watch_shutdown(shutdown.clone()));
     let leader_task = tokio::spawn(leader::run(
@@ -1107,15 +708,6 @@ async fn run_server(args: ServerArgs) -> RunResult {
     children.abort_all();
     Ok(())
 }
-async fn client_for(
-    pki: &h3s_certs::ClusterPki,
-    endpoint: &str,
-    id: &str,
-) -> Result<kube::Client, Box<dyn std::error::Error + Send + Sync>> {
-    let identity = pki.issue_client(id, None)?;
-    let config = pki.kubeconfig(endpoint, &identity)?;
-    h3s_controllers::client_from_kubeconfig(&config).await
-}
 /// Copied from the kubelet tunnel loop: a child that returns or fails is
 /// restarted after a delay that doubles up to 30s and resets once a run has
 /// stayed up for a minute. Nothing a child does ends the process.
@@ -1140,37 +732,6 @@ where
         tokio::time::sleep(std::time::Duration::from_secs(delay)).await;
         delay = (delay * 2).min(30);
     }
-}
-fn write_kubeconfig(path: &std::path::Path, contents: &str) -> RunResult {
-    use std::io::Write;
-    if path.try_exists()? {
-        let metadata = std::fs::symlink_metadata(path)?;
-        if !metadata.is_file() || metadata.file_type().is_symlink() {
-            return Err("kubeconfig must be a regular file".into());
-        }
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            if metadata.permissions().mode() & 0o077 != 0 {
-                return Err("kubeconfig requires mode 0600".into());
-            }
-        }
-        if std::fs::read_to_string(path)? == contents {
-            return Ok(());
-        }
-        return Err("refusing to overwrite a different kubeconfig; choose a project-owned --write-kubeconfig path".into());
-    }
-    let parent = path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or(std::path::Path::new("."));
-    std::fs::create_dir_all(parent)?;
-    let mut temp = tempfile::NamedTempFile::new_in(parent)?;
-    temp.write_all(contents.as_bytes())?;
-    temp.as_file().sync_all()?;
-    temp.persist_noclobber(path)?;
-    std::fs::File::open(parent)?.sync_all()?;
-    Ok(())
 }
 /// Compare an existing CA export with the cluster CA bytes.
 ///
@@ -1216,92 +777,6 @@ fn ensure_ca_export(path: &std::path::Path, ca_pem: &str) -> RunResult {
         h3s_certs::private::write(path, expected, false),
     )
 }
-fn read_token(
-    token: Option<&h3s_auth::bootstrap::Token>,
-    file: Option<&std::path::Path>,
-    server: Option<(&std::path::Path, &str)>,
-) -> Result<Option<String>, Box<dyn std::error::Error + Send + Sync>> {
-    let text = if let Some(token) = token {
-        Some(token.expose().to_owned())
-    } else if let Some(file) = file {
-        Some(
-            String::from_utf8(h3s_certs::private::read(file, 1024)?)
-                .map_err(|_| "token file is not UTF-8")?
-                .trim()
-                .to_owned(),
-        )
-    } else if let Some((dir, ca_pem)) = server {
-        let _lock = h3s_certs::private::exclusive_process_lock(&dir.join(".node-token.lock"))?;
-        let path = dir.join("node-token");
-        if !path.try_exists()? {
-            let secret = h3s_auth::bootstrap::random_secret()
-                .map_err(|_| "secure random source unavailable")?;
-            let token = secure_token(ca_pem, &secret);
-            h3s_certs::private::write(&path, token.as_bytes(), false)?;
-        }
-        Some(
-            String::from_utf8(h3s_certs::private::read(&path, 1024)?)
-                .map_err(|_| "token file is not UTF-8")?
-                .trim()
-                .to_owned(),
-        )
-    } else {
-        None
-    };
-    if text
-        .as_deref()
-        .is_some_and(|v| !h3s_auth::bootstrap::valid_token(v))
-    {
-        return Err("join token must be 32-256 printable ASCII bytes".into());
-    }
-    Ok(text)
-}
-fn copy_regular(
-    source: &std::path::Path,
-    destination: &std::path::Path,
-    replace: bool,
-) -> RunResult {
-    let metadata = std::fs::symlink_metadata(source)?;
-    if !metadata.is_file() || metadata.file_type().is_symlink() {
-        return Err(format!("{} must be a regular file", source.display()).into());
-    }
-    if destination.try_exists()? {
-        if !replace {
-            return Err(format!("{} already exists", destination.display()).into());
-        }
-        std::fs::remove_file(destination)?;
-    }
-    if let Some(parent) = destination.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    std::fs::copy(source, destination)?;
-    #[cfg(unix)]
-    std::fs::set_permissions(destination, metadata.permissions())?;
-    Ok(())
-}
-
-fn copy_tree(source: &std::path::Path, destination: &std::path::Path) -> RunResult {
-    let metadata = std::fs::symlink_metadata(source)?;
-    if !metadata.is_dir() || metadata.file_type().is_symlink() {
-        return Err(format!("{} must be a real directory", source.display()).into());
-    }
-    std::fs::create_dir_all(destination)?;
-    #[cfg(unix)]
-    std::fs::set_permissions(destination, metadata.permissions())?;
-    for entry in std::fs::read_dir(source)? {
-        let entry = entry?;
-        let source = entry.path();
-        let destination = destination.join(entry.file_name());
-        let metadata = std::fs::symlink_metadata(&source)?;
-        if metadata.is_dir() {
-            copy_tree(&source, &destination)?;
-        } else {
-            copy_regular(&source, &destination, false)?;
-        }
-    }
-    Ok(())
-}
-
 fn rotate_token(args: DurabilityArgs) -> RunResult {
     let server = args.data_dir.join("server");
     let _registry = h3s_certs::private::exclusive_process_lock(&server.join("db/.registry.lock"))?;
@@ -1325,35 +800,16 @@ fn backup(args: BackupArgs) -> RunResult {
     let server = args.data_dir.join("server");
     let _registry = h3s_certs::private::exclusive_process_lock(&server.join("db/.registry.lock"))?;
     h3s_storage::backup::backup(&args.data_dir, &args.output)?;
-    copy_tree(&server.join("tls"), &args.output.join("server/tls"))?;
-    copy_regular(
+    backup::copy_tree(&server.join("tls"), &args.output.join("server/tls"))?;
+    backup::copy_regular(
         &server.join("ca.crt"),
         &args.output.join("server/ca.crt"),
         false,
     )?;
-    copy_regular(
+    backup::copy_regular(
         &server.join("node-token"),
         &args.output.join("server/node-token"),
         false,
-    )?;
-    Ok(())
-}
-
-fn restore(args: RestoreArgs) -> RunResult {
-    let server = args.data_dir.join("server");
-    let _registry = h3s_certs::private::exclusive_process_lock(&server.join("db/.registry.lock"))?;
-    h3s_storage::backup::restore(&args.data_dir, &args.from)?;
-    let source_server = args.from.join("server");
-    let tls = server.join("tls");
-    if tls.try_exists()? {
-        std::fs::remove_dir_all(&tls)?;
-    }
-    copy_tree(&source_server.join("tls"), &tls)?;
-    copy_regular(&source_server.join("ca.crt"), &server.join("ca.crt"), true)?;
-    copy_regular(
-        &source_server.join("node-token"),
-        &server.join("node-token"),
-        true,
     )?;
     Ok(())
 }
@@ -1366,7 +822,7 @@ async fn fetch_server_ca_any(
     token: &str,
 ) -> Result<std::path::PathBuf, Box<dyn std::error::Error + Send + Sync>> {
     let path = agent_servers::try_servers(servers, |server| async move {
-        fetch_server_ca(&server, data_dir, token).await
+        kubeconfig::fetch_server_ca(&server, data_dir, token).await
     })
     .await?;
     path.ok_or_else(|| input_error("CA fetch requires at least one --server endpoint").into())
@@ -1436,7 +892,7 @@ async fn run_agent(args: AgentArgs) -> RunResult {
         let config = kubeconfig_agent_config(&args, kubeconfig, node_labels, cluster_dns);
         return run_native_agent(config).await;
     }
-    let token = read_token(args.token.as_ref(), args.token_file.as_deref(), None)?;
+    let token = config::read_token(args.token.as_ref(), args.token_file.as_deref(), None)?;
     let servers = h3s_kubelet::normalize_servers(&args.server)?;
     let ca_file = resolve_agent_ca(&args, &servers, token.as_deref()).await?;
     run_native_agent(h3s_kubelet::Config {
@@ -1492,18 +948,20 @@ async fn run_command(command: Command) -> RunResult {
     match command {
         Command::Server(args) => run_server(args).await,
         Command::Agent(args) => run_agent(args).await,
-        Command::RuntimeInfo(args) => runtime_info(args).await,
+        Command::RuntimeInfo(args) => {
+            runtime_inspect::runtime_info(&args.container_runtime_endpoint).await
+        }
         Command::Token(TokenArgs {
             command: TokenCommand::Rotate(args),
         }) => rotate_token(args),
         Command::Backup(args) => backup(args),
-        Command::Restore(args) => restore(args),
+        Command::Restore(args) => backup::restore(&args.data_dir, &args.from),
     }
 }
 #[tokio::main]
 async fn main() {
     install_rustls_provider();
-    let args = configured_args(std::env::args_os()).unwrap_or_else(|error| {
+    let args = config::configured_args(std::env::args_os()).unwrap_or_else(|error| {
         eprintln!("h3s: {error}");
         std::process::exit(2);
     });
@@ -1513,7 +971,9 @@ async fn main() {
         Multicall::H3s(cli) => run_command(cli.command).await,
         Multicall::Server(args) => run_server(args).await,
         Multicall::Agent(args) => run_agent(args).await,
-        Multicall::RuntimeInfo(args) => runtime_info(args).await,
+        Multicall::RuntimeInfo(args) => {
+            runtime_inspect::runtime_info(&args.container_runtime_endpoint).await
+        }
     };
     if let Err(error) = result {
         tracing::error!(%error, "h3s command failed");
@@ -1656,6 +1116,19 @@ mod tests {
 
     #[test]
     fn server_node_identity_uses_explicit_values_and_validates_before_startup() {
+        /// # Errors
+        fn local_node_for_test(
+            args: &ServerArgs,
+        ) -> Result<Option<(String, std::net::IpAddr)>, Box<dyn std::error::Error + Send + Sync>>
+        {
+            local_node::resolve(
+                args.disable_agent,
+                args.node_name.as_deref(),
+                args.node_ip,
+                args.bind_address,
+            )
+        }
+
         fn args(extra: &[&str]) -> ServerArgs {
             let mut argv = vec!["h3s", "server", "--node-name", "server-node"];
             argv.extend_from_slice(extra);
@@ -1667,14 +1140,14 @@ mod tests {
             };
             args
         }
-        let resolved = local_node(&args(&["--bind-address", "192.0.2.10"]))
+        let resolved = local_node_for_test(&args(&["--bind-address", "192.0.2.10"]))
             .unwrap()
             .unwrap();
         assert_eq!(
             resolved,
             ("server-node".into(), "192.0.2.10".parse().unwrap())
         );
-        let resolved = local_node(&args(&[
+        let resolved = local_node_for_test(&args(&[
             "--bind-address",
             "192.0.2.10",
             "--node-ip",
@@ -1687,13 +1160,16 @@ mod tests {
             "192.0.2.11".parse::<std::net::IpAddr>().unwrap()
         );
         for ip in ["0.0.0.0", "127.0.0.1", "224.0.0.1", "::", "::1", "ff02::1"] {
-            assert!(local_node(&args(&["--node-ip", ip])).is_err(), "{ip}");
+            assert!(
+                local_node_for_test(&args(&["--node-ip", ip])).is_err(),
+                "{ip}"
+            );
         }
         let mut invalid = args(&["--node-ip", "192.0.2.10"]);
         invalid.node_name = Some("UPPER CASE".into());
-        assert!(local_node(&invalid).is_err());
+        assert!(local_node_for_test(&invalid).is_err());
         invalid.disable_agent = true;
-        assert!(local_node(&invalid).unwrap().is_none());
+        assert!(local_node_for_test(&invalid).unwrap().is_none());
     }
 
     #[test]
@@ -1712,7 +1188,7 @@ mod tests {
             "--data-dir".into(),
             "/from-flag".into(),
         ];
-        let configured = configured_args(args).unwrap();
+        let configured = config::configured_args(args).unwrap();
         let Multicall::H3s(H3sCli {
             command: Command::Server(args),
         }) = Multicall::try_parse_from(configured).unwrap()
@@ -1741,7 +1217,7 @@ mod tests {
             "--node-name".into(),
             "flag-worker".into(),
         ];
-        let configured = configured_args(args).unwrap();
+        let configured = config::configured_args(args).unwrap();
         let Multicall::H3s(H3sCli {
             command: Command::Agent(args),
         }) = Multicall::try_parse_from(configured).unwrap()
@@ -1846,7 +1322,7 @@ mod tests {
             "--config".into(),
             file.path().as_os_str().to_owned(),
         ];
-        let configured = configured_args(raw).unwrap();
+        let configured = config::configured_args(raw).unwrap();
         let Multicall::H3s(H3sCli {
             command: Command::Server(args),
         }) = Multicall::try_parse_from(configured).unwrap()
@@ -2078,7 +1554,7 @@ mod tests {
             "--config".into(),
             file.path().as_os_str().to_owned(),
         ];
-        let error = configured_args(args).unwrap_err();
+        let error = config::configured_args(args).unwrap_err();
         assert!(
             error.contains("unsupported server key bogus-key"),
             "{error}"
@@ -2099,7 +1575,7 @@ mod tests {
             "--config".into(),
             file.path().as_os_str().to_owned(),
         ];
-        let configured = configured_args(args).unwrap();
+        let configured = config::configured_args(args).unwrap();
         let parsed = Multicall::try_parse_from(configured).unwrap();
         let from_config = match parsed {
             Multicall::H3s(H3sCli {
@@ -2116,7 +1592,7 @@ mod tests {
             "--default-runtime-handler".into(),
             "youki".into(),
         ];
-        let configured = configured_args(args).unwrap();
+        let configured = config::configured_args(args).unwrap();
         let parsed = Multicall::try_parse_from(configured).unwrap();
         let from_flag = match parsed {
             Multicall::H3s(H3sCli {
@@ -2141,7 +1617,7 @@ mod tests {
             "--config".into(),
             file.path().as_os_str().to_owned(),
         ];
-        let configured = configured_args(args).unwrap();
+        let configured = config::configured_args(args).unwrap();
         assert!(Multicall::try_parse_from(configured).is_err());
     }
 
@@ -2202,7 +1678,9 @@ mod tests {
             log_format: LogFormat::Text,
             container_runtime_endpoint: format!("unix://{}", socket.display()),
         };
-        runtime_info(args).await.unwrap();
+        runtime_inspect::runtime_info(&args.container_runtime_endpoint)
+            .await
+            .unwrap();
         task.abort();
     }
 
@@ -2225,7 +1703,7 @@ mod tests {
             path.as_os_str().to_owned(),
         ];
         argv.extend(extra.iter().map(std::ffi::OsString::from));
-        let configured = configured_args(argv).ok()?;
+        let configured = config::configured_args(argv).ok()?;
         server_args(Multicall::try_parse_from(configured).ok()?)
     }
 
@@ -2407,8 +1885,8 @@ mod tests {
     ) -> std::thread::JoinHandle<Option<h3s_certs::ClusterPki>> {
         std::thread::spawn(move || -> Option<h3s_certs::ClusterPki> {
             let pki_dir = args.pki_directory(&args.data_dir.join("server"));
-            let rotated =
-                read_token(args.token.as_ref(), args.token_file.as_deref(), None).ok()??;
+            let rotated = config::read_token(args.token.as_ref(), args.token_file.as_deref(), None)
+                .ok()??;
             assert_eq!(rotated, expected);
             let pki = h3s_certs::ClusterPki::open_or_create(&pki_dir, &args.tls_san).ok()?;
             ensure_ca_export(&pki_dir.join("ca.crt"), pki.ca_pem()).ok()?;
@@ -2496,7 +1974,11 @@ mod tests {
                 dir.path().join("missing.sock").display()
             ),
         };
-        assert!(runtime_info(args).await.is_err());
+        assert!(
+            runtime_inspect::runtime_info(&args.container_runtime_endpoint)
+                .await
+                .is_err()
+        );
     }
 
     /// # Panics
@@ -2558,7 +2040,7 @@ mod tests {
             "--config".into(),
             file.path().as_os_str().to_owned(),
         ];
-        let configured = configured_args(args);
+        let configured = config::configured_args(args);
         assert!(configured.is_ok(), "configured args: {configured:?}");
         let Ok(configured) = configured else {
             return;
@@ -2603,7 +2085,7 @@ mod tests {
             "--server".into(),
             "https://override.example:6443,https://second.example:6443".into(),
         ];
-        let configured = configured_args(args);
+        let configured = config::configured_args(args);
         assert!(configured.is_ok(), "configured args: {configured:?}");
         let Ok(configured) = configured else {
             return;
@@ -2765,7 +2247,7 @@ mod tests {
             "--config".into(),
             file.path().as_os_str().to_owned(),
         ];
-        let configured = configured_args(raw).unwrap();
+        let configured = config::configured_args(raw).unwrap();
         let parsed = Multicall::try_parse_from(configured);
         assert!(parsed.is_ok(), "config parse: {parsed:?}");
         let Ok(Multicall::H3s(H3sCli {
@@ -2890,7 +2372,7 @@ mod tests {
             "--config".into(),
             file.path().as_os_str().to_owned(),
         ];
-        let configured = configured_args(raw).unwrap();
+        let configured = config::configured_args(raw).unwrap();
         let parsed = Multicall::try_parse_from(configured);
         assert!(parsed.is_ok(), "config parse: {parsed:?}");
         let Ok(Multicall::H3s(H3sCli {
