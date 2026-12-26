@@ -264,6 +264,63 @@ fn normalize_request(target: &Target, verb: &str, value: Value) -> Result<(Value
 }
 
 /// # Errors
+/// Returns 422/409 when patched metadata or resourceVersion validation fails.
+fn finalize_patched(patched: &mut Value, revision: String) -> Result<()> {
+    ensure_patched_metadata(patched)?;
+    apply_patched_revision(patched, revision)
+}
+
+/// # Errors
+/// Returns 422 when a patch drops the top-level object or its metadata map.
+fn ensure_patched_metadata(patched: &Value) -> Result<()> {
+    if !patched.is_object() || !patched["metadata"].is_object() {
+        return Err(Failure::new(
+            422,
+            "Invalid",
+            "patch must preserve object metadata",
+        ));
+    }
+    Ok(())
+}
+
+/// # Errors
+/// Returns 422 for non-string resourceVersion or 409 when it disagrees with `revision`.
+fn validate_patched_revision(rv: &Value, revision: &str) -> Result<()> {
+    if !rv.is_null() && !rv.is_string() {
+        return Err(Failure::new(
+            422,
+            "Invalid",
+            "resourceVersion must be a string",
+        ));
+    }
+    if rv.as_str().is_some_and(|found| found != revision) {
+        return Err(Failure::new(
+            409,
+            "Conflict",
+            "patch resourceVersion precondition failed",
+        ));
+    }
+    Ok(())
+}
+
+/// # Errors
+/// Returns 422 for missing metadata/non-string resourceVersion or 409 on precondition mismatch.
+fn apply_patched_revision(patched: &mut Value, revision: String) -> Result<()> {
+    let Some(meta) = patched.get_mut("metadata").and_then(Value::as_object_mut) else {
+        return Err(Failure::new(
+            422,
+            "Invalid",
+            "patch must preserve object metadata",
+        ));
+    };
+    if let Some(rv) = meta.get("resourceVersion") {
+        validate_patched_revision(rv, &revision)?;
+    }
+    meta.insert("resourceVersion".into(), revision.into());
+    Ok(())
+}
+
+/// # Errors
 /// Returns an error when the operation or validation fails.
 fn applied_value(
     resource: resources::Resource,
@@ -455,33 +512,7 @@ impl Write<'_> {
         let revision = current.revision.to_string();
         let mut patched =
             patch::apply(self.target.resource, object(current)?, bytes, content_type)?;
-        if !patched.is_object() || !patched["metadata"].is_object() {
-            return Err(Failure::new(
-                422,
-                "Invalid",
-                "patch must preserve object metadata",
-            ));
-        }
-        if !patched["metadata"]["resourceVersion"].is_null()
-            && !patched["metadata"]["resourceVersion"].is_string()
-        {
-            return Err(Failure::new(
-                422,
-                "Invalid",
-                "resourceVersion must be a string",
-            ));
-        }
-        if patched["metadata"]["resourceVersion"]
-            .as_str()
-            .is_some_and(|rv| rv != revision)
-        {
-            return Err(Failure::new(
-                409,
-                "Conflict",
-                "patch resourceVersion precondition failed",
-            ));
-        }
-        patched["metadata"]["resourceVersion"] = revision.into();
+        finalize_patched(&mut patched, revision)?;
         Ok(patched)
     }
     /// # Errors
@@ -1326,6 +1357,82 @@ mod tests {
         assert_eq!(
             crate::json_at(&generation, &["metadata", "generation"]),
             &json!(5)
+        );
+    }
+
+    /// # Panics
+    /// Panics if patched metadata or revision validation differs.
+    #[test]
+    fn ensure_patched_metadata_and_validate_revision_enforce_rules() {
+        assert!(
+            ensure_patched_metadata(&json!("str")).is_err(),
+            "non-object"
+        );
+        assert!(
+            ensure_patched_metadata(&json!({"spec": {}})).is_err(),
+            "no metadata"
+        );
+        assert!(
+            ensure_patched_metadata(&json!({"metadata": "bad"})).is_err(),
+            "bad metadata"
+        );
+        assert!(
+            ensure_patched_metadata(&json!({"metadata": {}})).is_ok(),
+            "valid metadata"
+        );
+        assert!(
+            validate_patched_revision(&json!(null), "5").is_ok(),
+            "null rv ok"
+        );
+        assert_eq!(
+            validate_patched_revision(&json!(42), "5")
+                .err()
+                .map(|f| f.code),
+            Some(422),
+            "non-str rv"
+        );
+        assert!(
+            validate_patched_revision(&json!("5"), "5").is_ok(),
+            "matching rv ok"
+        );
+        assert_eq!(
+            validate_patched_revision(&json!("6"), "5")
+                .err()
+                .map(|f| f.code),
+            Some(409),
+            "mismatch rv"
+        );
+    }
+
+    /// # Panics
+    /// Panics if applying or finalizing patched revision differs.
+    #[test]
+    fn apply_and_finalize_patched_revision_update_metadata() {
+        let mut obj = json!({"metadata": {}});
+        assert!(
+            apply_patched_revision(&mut obj, "7".into()).is_ok(),
+            "apply rv"
+        );
+        assert_eq!(
+            obj.get("metadata").and_then(|m| m.get("resourceVersion")),
+            Some(&json!("7"))
+        );
+        assert!(
+            apply_patched_revision(&mut json!({}), "7".into()).is_err(),
+            "missing meta"
+        );
+        let mut full = json!({"metadata": {}});
+        assert!(
+            finalize_patched(&mut full, "9".into()).is_ok(),
+            "finalize ok"
+        );
+        assert_eq!(
+            full.get("metadata").and_then(|m| m.get("resourceVersion")),
+            Some(&json!("9"))
+        );
+        assert!(
+            finalize_patched(&mut json!({}), "9".into()).is_err(),
+            "finalize rejects"
         );
     }
 }
