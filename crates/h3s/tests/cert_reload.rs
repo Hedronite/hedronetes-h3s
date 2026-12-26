@@ -150,6 +150,24 @@ fn ensure(condition: bool, message: &str) -> TestResult {
 }
 
 /// # Errors
+async fn reconcile_retry(agent: &h3s_kubelet::Agent) -> TestResult {
+    for attempt in 0..5_u8 {
+        match agent.reconcile().await {
+            Ok(()) => return Ok(()),
+            Err(error) => {
+                let text = format!("{error:?}");
+                let conflict = text.contains("409") || text.contains("Conflict");
+                if !conflict || attempt == 4 {
+                    return Err(error.into());
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// # Errors
 /// # Panics
 /// Panics if live renewal assertions fail.
 #[tokio::test]
@@ -168,7 +186,7 @@ async fn agent_renews_client_cert_live_against_real_server() -> TestResult {
         .to_owned();
     let agent_dir = dir.path().join("agent-data");
     let agent = connect_test_agent(port, ca_file.clone(), agent_dir.clone(), token).await?;
-    agent.reconcile().await?;
+    reconcile_retry(&agent).await?;
     let identity_path = agent_dir.join("agent/identity.json");
     let serial_a = identity_serial(&identity_path)?;
     let cert_a = identity_cert_pem(&identity_path)?;
@@ -182,6 +200,6 @@ async fn agent_renews_client_cert_live_against_real_server() -> TestResult {
     )?;
     ensure(identity_cert_pem(&identity_path)? != cert_a, "PEM changed")?;
     ensure(fs::read_to_string(&ca_file)? == original_ca, "CA unchanged")?;
-    agent.reconcile().await?;
+    reconcile_retry(&agent).await?;
     Ok(())
 }

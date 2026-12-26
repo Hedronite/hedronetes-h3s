@@ -2580,6 +2580,15 @@ connection: close
             .expect("serial");
         assert_ne!(serial, s1, "client serial must rotate");
         assert_eq!(serial, s2, "client serial matches renewed cert");
+        assert!(
+            tokio::time::timeout(
+                Duration::from_millis(50),
+                agent.cert_renewal_loop(srv_resolver),
+            )
+            .await
+            .is_err(),
+            "cert_renewal_loop must stay pending waiting for its hourly tick"
+        );
         task.abort();
     }
 
