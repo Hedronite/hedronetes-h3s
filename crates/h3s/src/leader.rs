@@ -458,20 +458,21 @@ struct OptionalClients {
 /// Returns client construction or kubeconfig errors.
 async fn core_clients(config: &LeaderConfig) -> Result<CoreClients, SetupError> {
     Ok(CoreClients {
-        elector: crate::client_for(&config.pki, &config.endpoint, LEADER_ELECTOR_ID).await?,
-        namespace: crate::client_for(
+        elector: crate::kubeconfig::client_for(&config.pki, &config.endpoint, LEADER_ELECTOR_ID)
+            .await?,
+        namespace: crate::kubeconfig::client_for(
             &config.pki,
             &config.endpoint,
             h3s_controllers::NAMESPACE_CONTROLLER_ID,
         )
         .await?,
-        node_cidrs: crate::client_for(
+        node_cidrs: crate::kubeconfig::client_for(
             &config.pki,
             &config.endpoint,
             h3s_controllers::NODE_CIDR_CONTROLLER_ID,
         )
         .await?,
-        endpoints: crate::client_for(
+        endpoints: crate::kubeconfig::client_for(
             &config.pki,
             &config.endpoint,
             h3s_controllers::ENDPOINT_CONTROLLER_ID,
@@ -486,26 +487,30 @@ async fn core_clients(config: &LeaderConfig) -> Result<CoreClients, SetupError> 
 /// Returns client construction or kubeconfig errors.
 async fn work_clients(config: &LeaderConfig) -> Result<WorkClients, SetupError> {
     Ok(WorkClients {
-        deployments: crate::client_for(
+        deployments: crate::kubeconfig::client_for(
             &config.pki,
             &config.endpoint,
             h3s_controllers::DEPLOYMENT_CONTROLLER_ID,
         )
         .await?,
-        replicasets: crate::client_for(
+        replicasets: crate::kubeconfig::client_for(
             &config.pki,
             &config.endpoint,
             h3s_controllers::REPLICASET_CONTROLLER_ID,
         )
         .await?,
-        workload_gc: crate::client_for(
+        workload_gc: crate::kubeconfig::client_for(
             &config.pki,
             &config.endpoint,
             h3s_controllers::WORKLOAD_GC_ID,
         )
         .await?,
-        scheduler: crate::client_for(&config.pki, &config.endpoint, h3s_scheduler::SCHEDULER_ID)
-            .await?,
+        scheduler: crate::kubeconfig::client_for(
+            &config.pki,
+            &config.endpoint,
+            h3s_scheduler::SCHEDULER_ID,
+        )
+        .await?,
     })
 }
 
@@ -516,7 +521,7 @@ async fn work_clients(config: &LeaderConfig) -> Result<WorkClients, SetupError> 
 async fn optional_clients(config: &LeaderConfig) -> Result<OptionalClients, SetupError> {
     let servicelb = if config.servicelb {
         Some(
-            crate::client_for(
+            crate::kubeconfig::client_for(
                 &config.pki,
                 &config.endpoint,
                 h3s_controllers::SERVICELB_CONTROLLER_ID,
@@ -528,7 +533,7 @@ async fn optional_clients(config: &LeaderConfig) -> Result<OptionalClients, Setu
     };
     let traefik = match config.traefik {
         Some(bind) => Some((
-            crate::client_for(
+            crate::kubeconfig::client_for(
                 &config.pki,
                 &config.endpoint,
                 h3s_controllers::TRAEFIK_CONTROLLER_ID,
@@ -1570,10 +1575,10 @@ mod tests {
         let endpoint_b = start_api(&pki, store, api_shutdown_b.clone()).await?;
         let admin_a = admin_client(&pki, &endpoint_a).await?;
         let admin_b = admin_client(&pki, &endpoint_b).await?;
-        let elector_a = crate::client_for(&pki, &endpoint_a, LEADER_ELECTOR_ID)
+        let elector_a = crate::kubeconfig::client_for(&pki, &endpoint_a, LEADER_ELECTOR_ID)
             .await
             .ok()?;
-        let elector_b = crate::client_for(&pki, &endpoint_b, LEADER_ELECTOR_ID)
+        let elector_b = crate::kubeconfig::client_for(&pki, &endpoint_b, LEADER_ELECTOR_ID)
             .await
             .ok()?;
         Some(ClusterFixture {
@@ -1616,7 +1621,7 @@ mod tests {
         let api_shutdown = CancellationToken::new();
         let endpoint = start_api(&pki, store, api_shutdown.clone()).await?;
         let admin = admin_client(&pki, &endpoint).await?;
-        let elector = crate::client_for(&pki, &endpoint, LEADER_ELECTOR_ID)
+        let elector = crate::kubeconfig::client_for(&pki, &endpoint, LEADER_ELECTOR_ID)
             .await
             .ok()?;
         Some(SingleFixture {

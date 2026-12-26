@@ -66,6 +66,22 @@ pub(crate) fn summary(
     }))
 }
 
+/// Connect to a CRI v1 runtime endpoint and print its human-readable summary.
+///
+/// # Errors
+/// Returns CRI connect, status RPC, or summary formatting errors.
+pub(crate) async fn runtime_info(endpoint: &str) -> crate::RunResult {
+    let cri = h3s_cri::Cri::connect(endpoint).await?;
+    let status = cri
+        .runtime()
+        .status(h3s_cri::v1::StatusRequest { verbose: false })
+        .await
+        .map_err(h3s_cri::Error::from)?
+        .into_inner();
+    println!("{}", summary(cri.version(), &status)?);
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
