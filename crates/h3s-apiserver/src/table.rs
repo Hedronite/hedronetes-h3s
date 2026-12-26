@@ -1291,4 +1291,25 @@ mod tests {
             "age={cell}"
         );
     }
+
+    /// # Panics
+    /// Panics when `pod_cells` ready count or `node_status_text` Ready=False drifts.
+    #[test]
+    fn pod_ready_count_and_node_not_ready_status() {
+        let pod = json!({
+            "metadata": {"name": "web"},
+            "spec": {"containers": [{"name": "c"}]},
+            "status": {"containerStatuses": [{"ready": true}]}
+        });
+        assert_eq!(pod_cells(&pod).get(1), Some(&json!("1/1")), "ready pod");
+
+        let not_ready = json!({
+            "status": {"conditions": [{"type": "Ready", "status": "False"}]}
+        });
+        assert_eq!(node_status_text(&not_ready), "NotReady");
+        let ready = json!({
+            "status": {"conditions": [{"type": "Ready", "status": "True"}]}
+        });
+        assert_eq!(node_status_text(&ready), "Ready");
+    }
 }

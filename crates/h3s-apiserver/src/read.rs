@@ -1461,7 +1461,8 @@ mod tests {
         )
         .await
         .unwrap();
-        assert_eq!((scanned, items.len(), done), (1, 1, Some(Some(key_a))));
+        let expected = (with_second_item || with_page_next).then_some(key_a);
+        assert_eq!((scanned, items.len(), done), (1, 1, Some(expected)));
     }
 
     /// # Panics
@@ -1470,5 +1471,6 @@ mod tests {
     async fn collect_table_page_tracks_scanned_and_both_continue_branches() {
         run_table_page_case(true, false).await;
         run_table_page_case(false, true).await;
+        run_table_page_case(false, false).await;
     }
 }

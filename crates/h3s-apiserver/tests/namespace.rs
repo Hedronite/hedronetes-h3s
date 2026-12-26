@@ -419,6 +419,18 @@ async fn table_get_and_list_render_across_shipped_kinds() {
         let (lc, ltbl) = get_with_accept(&s, list_path, TABLE_KUBECTL).await;
         assert_eq!(lc, 200, "LIST {list_path}: {ltbl}");
         assert_table_shape(&ltbl, "meta.k8s.io/v1", cols);
+        let list_name = ltbl
+            .get("rows")
+            .and_then(Value::as_array)
+            .and_then(|rows| rows.first())
+            .and_then(|row| row.get("cells"))
+            .and_then(Value::as_array)
+            .and_then(|cells| cells.first())
+            .and_then(Value::as_str);
+        assert!(
+            list_name.is_some_and(|name| !name.is_empty()),
+            "LIST {list_path}: {ltbl}"
+        );
         let (gc, gtbl) = get_with_accept(&s, get_path, TABLE_V1).await;
         assert_eq!(gc, 200, "GET {get_path}: {gtbl}");
         assert_table_shape(&gtbl, "meta.k8s.io/v1", cols);
