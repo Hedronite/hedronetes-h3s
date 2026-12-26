@@ -392,6 +392,7 @@ mod tests {
         );
         for bad in [
             "https://",
+            "https://user@example.com:6443",
             "http://127.0.0.1:6443",
             "https://127.0.0.1:6443/api",
             "https://127.0.0.1",
@@ -462,5 +463,14 @@ mod tests {
         assert!(h3s_certs::private::write(&bad_tok, b"short", false).is_ok());
         assert!(read_token(None, Some(&bad_tok), None).is_err());
         assert!(read_token(None, None, None).is_ok_and(|v| v.is_none()));
+    }
+
+    /// # Panics
+    /// Panics when `scan_cli_options` includes the command element at index 0.
+    #[test]
+    fn scan_cli_options_skips_command_index_zero() {
+        let (_, present) = scan_cli_options(&["--ignored".into(), "--port".into()], 0);
+        assert!(present.contains("port"));
+        assert!(!present.contains("ignored"));
     }
 }
