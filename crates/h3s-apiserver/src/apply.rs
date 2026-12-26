@@ -719,7 +719,10 @@ mod tests {
             Segment::Keyed("name".into(), "b".into()),
         ];
         set(&mut root, &keyed_b, json!({"name": "b", "v": 2}));
-        assert_eq!(root["items"].as_array().map(Vec::len), Some(2));
+        assert_eq!(
+            root.get("items").and_then(Value::as_array).map(Vec::len),
+            Some(2)
+        );
         assert_eq!(describe(&keyed_b), "items.[b]");
 
         remove(&mut root, &[]);
@@ -731,9 +734,17 @@ mod tests {
             Segment::Field("v".into()),
         ];
         remove(&mut root, &keyed_child);
-        assert!(root["items"][0].get("v").is_none());
+        assert!(root
+            .get("items")
+            .and_then(Value::as_array)
+            .and_then(|a| a.first())
+            .and_then(|i| i.get("v"))
+            .is_none());
         remove(&mut root, &keyed_b);
-        assert_eq!(root["items"].as_array().map(Vec::len), Some(1));
+        assert_eq!(
+            root.get("items").and_then(Value::as_array).map(Vec::len),
+            Some(1)
+        );
 
         let mut paths = BTreeSet::new();
         let bad_tree = json!({"k:not-json": {}, "k:123": {}, "x:unknown": {}});
@@ -758,6 +769,123 @@ mod tests {
         let stored = json!({});
         let applied = json!({"spec": {"replicas": 1}});
         let res = apply(&stored, applied, "m", false).unwrap();
-        assert!(res["metadata"][MANAGED].is_array());
+        assert!(res
+            .get("metadata")
+            .and_then(|m| m.get(MANAGED))
+            .is_some_and(Value::is_array));
+    }
+
+    /// # Panics
+    /// Panics if list-naming or metadata stripping differ.
+    #[test]
+    fn helpers_kill_ownership_and_walk_mutations() {
+        assert!(!is_named_list(&[]), "empty list is not keyed");
+        assert!(
+            !is_named_list(&[json!({"name": ""})]),
+            "empty name not keyed"
+        );
+        assert!(
+            is_named_list(&[json!({"name": "a"})]),
+            "named item is keyed"
+        );
+        let mut out = BTreeSet::new();
+        walk(
+            &json!([{"name": "a"}, {"other": 1}]),
+            false,
+            &mut Vec::new(),
+            &mut out,
+        );
+        assert_eq!(out.len(), 1, "unnamed list owned as one leaf");
+        let mut applied = json!({"metadata": {
+            "managedFields": [], "resourceVersion": "1", "uid": "u", "creationTimestamp": "t", "name": "p"
+        }});
+        strip_server_metadata(&mut applied);
+        let meta = applied.get("metadata").and_then(Value::as_object);
+        assert!(meta.is_some(), "metadata object present");
+        let Some(meta) = meta else { return };
+        for key in [MANAGED, "resourceVersion", "uid", "creationTimestamp"] {
+            assert!(!meta.contains_key(key), "stripped {key}");
+        }
+        assert_eq!(meta.get("name"), Some(&json!("p")));
+    }
+
+    fn test_entry(manager: &str, operation: &str, paths: Vec<Path>) -> Entry {
+        Entry {
+            manager: manager.into(),
+            operation: operation.into(),
+            api_version: "v1".into(),
+            paths: paths.into_iter().collect(),
+        }
+    }
+
+    /// # Panics
+    /// Panics if takeover or stale removal differ.
+    #[test]
+    fn ownership_takeover_and_stale_removal_preserve_other_managers() {
+        let p_spec = vec![Segment::Field("spec".into())];
+        let p_rep = vec![
+            Segment::Field("spec".into()),
+            Segment::Field("replicas".into()),
+        ];
+        let p_other = vec![
+            Segment::Field("spec".into()),
+            Segment::Field("other".into()),
+        ];
+        let mut ents = vec![
+            test_entry("a", "Apply", vec![p_spec.clone(), p_other.clone()]),
+            test_entry("b", "Apply", vec![p_other.clone()]),
+        ];
+        take_over_field(&mut ents, "a", &p_rep);
+        assert!(
+            !ents.first().is_some_and(|e| e.paths.contains(&p_other)),
+            "a lost other"
+        );
+        assert!(
+            ents.get(1).is_some_and(|e| e.paths.contains(&p_other)),
+            "b kept other"
+        );
+        let mut res = json!({"spec": {"replicas": 2}});
+        remove_stale_fields(
+            &mut res,
+            &BTreeSet::from([p_spec]),
+            &BTreeSet::from([p_rep]),
+        );
+        assert_eq!(
+            res.get("spec").and_then(|s| s.get("replicas")),
+            Some(&json!(2)),
+            "prefix survives"
+        );
+    }
+
+    /// # Panics
+    /// Panics if rebuilding managedFields drops Update or other Apply entries.
+    #[test]
+    fn rebuild_managed_fields_preserves_update_and_other_apply() {
+        let p_rep = vec![
+            Segment::Field("spec".into()),
+            Segment::Field("replicas".into()),
+        ];
+        let p_other = vec![
+            Segment::Field("spec".into()),
+            Segment::Field("other".into()),
+        ];
+        let existing = vec![
+            test_entry("me", "Update", vec![p_other.clone()]),
+            test_entry("other", "Apply", vec![p_other]),
+        ];
+        let mut out = json!({});
+        rebuild_managed_fields(
+            &mut out,
+            existing,
+            &json!({"apiVersion": "v1"}),
+            BTreeSet::from([p_rep]),
+            "me",
+        );
+        let count = out
+            .get("metadata")
+            .and_then(|m| m.get(MANAGED))
+            .and_then(Value::as_array)
+            .map(Vec::len);
+        assert_eq!(count, Some(3), "keeps Update and other Apply");
     }
 }

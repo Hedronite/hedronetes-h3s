@@ -1359,4 +1359,80 @@ mod tests {
             &json!(5)
         );
     }
+
+    /// # Panics
+    /// Panics if patched metadata or revision validation differs.
+    #[test]
+    fn ensure_patched_metadata_and_validate_revision_enforce_rules() {
+        assert!(
+            ensure_patched_metadata(&json!("str")).is_err(),
+            "non-object"
+        );
+        assert!(
+            ensure_patched_metadata(&json!({"spec": {}})).is_err(),
+            "no metadata"
+        );
+        assert!(
+            ensure_patched_metadata(&json!({"metadata": "bad"})).is_err(),
+            "bad metadata"
+        );
+        assert!(
+            ensure_patched_metadata(&json!({"metadata": {}})).is_ok(),
+            "valid metadata"
+        );
+        assert!(
+            validate_patched_revision(&json!(null), "5").is_ok(),
+            "null rv ok"
+        );
+        assert_eq!(
+            validate_patched_revision(&json!(42), "5")
+                .err()
+                .map(|f| f.code),
+            Some(422),
+            "non-str rv"
+        );
+        assert!(
+            validate_patched_revision(&json!("5"), "5").is_ok(),
+            "matching rv ok"
+        );
+        assert_eq!(
+            validate_patched_revision(&json!("6"), "5")
+                .err()
+                .map(|f| f.code),
+            Some(409),
+            "mismatch rv"
+        );
+    }
+
+    /// # Panics
+    /// Panics if applying or finalizing patched revision differs.
+    #[test]
+    fn apply_and_finalize_patched_revision_update_metadata() {
+        let mut obj = json!({"metadata": {}});
+        assert!(
+            apply_patched_revision(&mut obj, "7".into()).is_ok(),
+            "apply rv"
+        );
+        assert_eq!(
+            obj.get("metadata").and_then(|m| m.get("resourceVersion")),
+            Some(&json!("7"))
+        );
+        assert!(
+            apply_patched_revision(&mut json!({}), "7".into()).is_err(),
+            "missing meta"
+        );
+        let mut full = json!({"metadata": {}});
+        assert!(
+            finalize_patched(&mut full, "9".into()).is_ok(),
+            "finalize ok"
+        );
+        assert_eq!(
+            full.get("metadata").and_then(|m| m.get("resourceVersion")),
+            Some(&json!("9"))
+        );
+        assert!(
+            finalize_patched(&mut json!({}), "9".into()).is_err(),
+            "finalize rejects"
+        );
+    }
 }

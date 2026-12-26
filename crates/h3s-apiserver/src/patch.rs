@@ -26,8 +26,13 @@ fn apply_merge_patch(mut object: Value, bytes: &[u8]) -> Result<Value> {
 /// # Errors
 /// Returns 422 when an operation fails or 413 when the intermediate object exceeds 2 MiB.
 fn apply_json_op(object: &mut Value, operation: &json_patch::PatchOperation) -> Result<()> {
-    json_patch::patch(object, std::slice::from_ref(operation))
-        .map_err(|_| Failure::new(422, "Invalid", "JSON patch operation failed"))?;
+    json_patch::patch(object, std::slice::from_ref(operation)).map_err(|error| {
+        Failure::new(
+            422,
+            "Invalid",
+            format!("JSON patch operation failed: {error}"),
+        )
+    })?;
     check_size(object)
 }
 
@@ -138,17 +143,15 @@ mod tests {
     }
 
     /// # Panics
-    /// Panics if unsupported media type, size limit, or merge patch behavior differs.
+    /// Panics if unsupported media type or size limit differs.
     #[test]
-    fn patch_checks_media_type_size_and_merge() {
+    fn patch_checks_media_type_and_size() {
         let pod = test_pod();
         assert!(pod.is_some(), "Pod resource must exist");
         let Some(pod) = pod else { return };
         let base = json!({"metadata": {"name": "demo"}});
         assert_eq!(
-            apply(pod, base.clone(), b"{}", "text/plain")
-                .err()
-                .map(|f| f.code),
+            apply(pod, base, b"{}", "text/plain").err().map(|f| f.code),
             Some(415),
             "text/plain rejected"
         );
@@ -158,12 +161,72 @@ mod tests {
             Some(413),
             "size > 2 MiB rejected"
         );
-        let patched = apply(
+    }
+
+    /// # Panics
+    /// Panics if merge, strategic, or JSON patch codecs fail to apply.
+    #[test]
+    fn patch_applies_merge_strategic_and_json_codecs() {
+        let pod = test_pod();
+        assert!(pod.is_some(), "Pod resource must exist");
+        let Some(pod) = pod else { return };
+        let base = json!({"metadata": {"name": "demo"}});
+        let label = |v: Result<Value>, k: &str| {
+            v.ok().and_then(|o| {
+                o.get("metadata")
+                    .and_then(|m| m.get("labels"))
+                    .and_then(|l| l.get(k))
+                    .cloned()
+            })
+        };
+        let mp = apply(
             pod,
-            base,
+            base.clone(),
             br#"{"metadata":{"labels":{"a":"b"}}}"#,
             "application/merge-patch+json; charset=utf-8",
         );
-        assert!(patched.is_ok(), "merge patch succeeds");
+        assert_eq!(label(mp, "a"), Some(json!("b")), "merge patch sets label");
+        let smp = apply(
+            pod,
+            base.clone(),
+            br#"{"metadata":{"labels":{"s":"v"}}}"#,
+            "application/strategic-merge-patch+json",
+        );
+        assert_eq!(
+            label(smp, "s"),
+            Some(json!("v")),
+            "strategic merge sets label"
+        );
+        let jp = apply(
+            pod,
+            base,
+            br#"[{"op":"add","path":"/metadata/labels","value":{"j":"1"}}]"#,
+            "application/json-patch+json",
+        );
+        assert_eq!(label(jp, "j"), Some(json!("1")), "json patch sets label");
+    }
+
+    /// # Panics
+    /// Panics if exactly 256 JSON patch ops are rejected.
+    #[test]
+    fn json_patch_accepts_exact_256_ops() {
+        let pod = test_pod();
+        assert!(pod.is_some(), "Pod resource must exist");
+        let Some(pod) = pod else { return };
+        let base = json!({"metadata": {"name": "demo", "labels": {}}});
+        let ops: Vec<_> = (0..256)
+            .map(|i| json!({"op": "add", "path": format!("/metadata/labels/k{i}"), "value": "v"}))
+            .collect();
+        let body = serde_json::to_vec(&ops).unwrap_or_default();
+        let out = apply(pod, base, &body, "application/json-patch+json");
+        assert_eq!(
+            out.ok().and_then(|v| v
+                .get("metadata")
+                .and_then(|m| m.get("labels"))
+                .and_then(|l| l.get("k255"))
+                .cloned()),
+            Some(json!("v")),
+            "256 ops accepted"
+        );
     }
 }

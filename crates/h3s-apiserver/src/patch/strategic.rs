@@ -785,4 +785,137 @@ mod tests {
             assert!(apply(node, json!({"status":{}}), patch).is_err());
         }
     }
+
+    /// # Panics
+    /// Panics if strategic retain or fresh depth/budget bounds regress.
+    #[test]
+    fn strategic_retain_and_fresh_bounds_are_enforced() {
+        let mut res = Map::new();
+        let patch: Map<String, Value> =
+            serde_json::from_value(json!({"a": 1, "$retainKeys": ["a"]})).unwrap();
+        assert!(
+            apply_retain_keys(&mut res, &patch, &json!(["a"]), &mut Budget(1)).is_err(),
+            "retain budget"
+        );
+        assert!(
+            check_fresh_bounds(64, &mut Budget(1)).is_ok(),
+            "depth 64 ok"
+        );
+        assert!(
+            check_fresh_bounds(65, &mut Budget(1)).is_err(),
+            "depth 65 err"
+        );
+        assert!(
+            check_fresh_bounds(0, &mut Budget(0)).is_err(),
+            "zero budget err"
+        );
+    }
+
+    /// # Panics
+    /// Panics if fresh/merge depth propagation regresses.
+    #[test]
+    fn strategic_nested_depth_propagation_is_enforced() {
+        let nested_obj = json!({"a": {}});
+        assert!(
+            fresh_object(nested_obj.as_object().unwrap(), 64, &mut Budget(10)).is_err(),
+            "obj depth+1"
+        );
+        assert!(
+            fresh_object(nested_obj.as_object().unwrap(), 63, &mut Budget(10)).is_ok(),
+            "obj depth 64 ok"
+        );
+        assert!(
+            fresh_array(&[json!(1)], 64, &mut Budget(10)).is_err(),
+            "arr depth+1"
+        );
+        assert!(
+            fresh_array(&[json!(1)], 63, &mut Budget(10)).is_ok(),
+            "arr depth 64 ok"
+        );
+        let mctx = MergeCtx {
+            schema: &json!({}),
+            depth: 64,
+        };
+        let mut m = Map::new();
+        assert!(
+            insert_merged_or_fresh(&mut m, "k", Value::Null, &json!(1), &mctx, &mut Budget(10))
+                .is_err(),
+            "fresh depth+1"
+        );
+        assert!(
+            insert_merged_or_fresh(&mut m, "k", json!(0), &json!(1), &mctx, &mut Budget(10))
+                .is_err(),
+            "merge depth+1"
+        );
+    }
+
+    /// # Panics
+    /// Panics if primitive merge list or element-order guards regress.
+    #[test]
+    fn strategic_primitive_and_order_guards_reject_invalid_inputs() {
+        let keyed_merge =
+            json!({"x-kubernetes-patch-strategy": "merge", "x-kubernetes-patch-merge-key": "name"});
+        let prim_merge = json!({"x-kubernetes-patch-strategy": "merge"});
+        assert!(
+            ensure_primitive_merge_list(&json!({})).is_err(),
+            "non-merge rejected"
+        );
+        assert!(
+            ensure_primitive_merge_list(&keyed_merge).is_err(),
+            "keyed rejected"
+        );
+        assert!(
+            ensure_primitive_merge_list(&prim_merge).is_ok(),
+            "primitive ok"
+        );
+        assert!(ensure_keyed_list(None).is_err(), "unkeyed rejected");
+        assert!(
+            verify_patch_order(
+                &[json!("a"), json!("a")],
+                &[json!("a"), json!("b")],
+                None,
+                &mut Budget(10)
+            )
+            .is_err(),
+            "offset+1"
+        );
+    }
+
+    /// # Panics
+    /// Panics if list item depth, identity, or budget guards regress.
+    #[test]
+    fn strategic_list_depth_identity_and_budget_guards() {
+        let keyed_merge =
+            json!({"x-kubernetes-patch-strategy": "merge", "x-kubernetes-patch-merge-key": "name"});
+        let item = json!({"name": "c", "v": 1});
+        let lctx = MergeCtx {
+            schema: &keyed_merge,
+            depth: 64,
+        };
+        let mut lst = vec![item.clone()];
+        assert!(
+            merge_list_item(&mut lst, &item, &lctx, Some("name"), &mut Budget(10)).is_err(),
+            "list depth+1"
+        );
+        assert!(
+            validate_list_items(&[json!({"x": 1})], Some("name")).is_err(),
+            "missing key rejected"
+        );
+        let rep = [json!({"$patch": "replace"})];
+        assert!(
+            list(&[], &rep, &keyed_merge, 0, &mut Budget(1)).is_err(),
+            "old+patch budget"
+        );
+        assert!(
+            list(
+                &[json!({"name": "a"})],
+                &rep,
+                &keyed_merge,
+                0,
+                &mut Budget(2)
+            )
+            .is_err(),
+            "patch+1 budget"
+        );
+    }
 }
