@@ -38,25 +38,34 @@ pub fn required_unit_names(role: &str) -> &'static [&'static str] {
     }
 }
 
+const REQUIRED_MODULE_MARKERS: &[&str] = &[
+    DHCP_DENY_INTERFACES,
+    BRIDGE_MODULE,
+    BRIDGE_SYSCTL,
+    "hedronetes.h3s",
+    "h3s server",
+    "h3s agent",
+    "ExecStart",
+    "--cluster-dns",
+    "--container-runtime-endpoint",
+];
+
+fn module_contains_all(module: &str, items: &[&str]) -> bool {
+    items.iter().all(|item| module.contains(item))
+}
+
+/// True when `module` encodes the persistence contract for server and worker units.
+pub fn module_encodes_persistence(module: &str) -> bool {
+    module_contains_all(module, REQUIRED_MODULE_MARKERS)
+        && module_contains_all(module, required_unit_names("server"))
+        && module_contains_all(module, required_unit_names("worker"))
+        && !module.contains("builder")
+}
+
 /// True when the shipped NixOS module encodes the persistence contract,
 /// including real ExecStart for server/agent rather than empty unit stubs.
 pub fn nixos_module_encodes_persistence() -> bool {
-    NIXOS_MODULE.contains(DHCP_DENY_INTERFACES)
-        && NIXOS_MODULE.contains(BRIDGE_MODULE)
-        && NIXOS_MODULE.contains(BRIDGE_SYSCTL)
-        && NIXOS_MODULE.contains("hedronetes.h3s")
-        && NIXOS_MODULE.contains("h3s server")
-        && NIXOS_MODULE.contains("h3s agent")
-        && NIXOS_MODULE.contains("ExecStart")
-        && NIXOS_MODULE.contains("--cluster-dns")
-        && NIXOS_MODULE.contains("--container-runtime-endpoint")
-        && required_unit_names("server")
-            .iter()
-            .all(|name| NIXOS_MODULE.contains(name))
-        && required_unit_names("worker")
-            .iter()
-            .all(|name| NIXOS_MODULE.contains(name))
-        && !NIXOS_MODULE.contains("builder")
+    module_encodes_persistence(NIXOS_MODULE)
 }
 
 /// On-disk destinations that survive reboot (not `/run/systemd/system`).
@@ -73,4 +82,31 @@ pub fn portable_install_paths() -> &'static [&'static str] {
         "share/hedronetes/youki",
         "share/licenses",
     ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// # Panics
+    #[test]
+    fn module_encodes_persistence_rejects_missing_parts_and_builder() {
+        assert!(module_contains_all("alpha beta", &["alpha", "beta"]));
+        assert!(!module_contains_all("alpha beta", &["alpha", "gamma"]));
+        assert!(module_encodes_persistence(NIXOS_MODULE));
+        let with_builder = format!(
+            "{NIXOS_MODULE}
+# builder
+"
+        );
+        assert!(!module_encodes_persistence(&with_builder));
+        for missing in [
+            DHCP_DENY_INTERFACES,
+            "h3s-server-runtime",
+            "h3s-worker-runtime",
+        ] {
+            let stripped = NIXOS_MODULE.replace(missing, "");
+            assert!(!module_encodes_persistence(&stripped), "missing {missing}");
+        }
+    }
 }

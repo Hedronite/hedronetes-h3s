@@ -438,20 +438,20 @@ if ! cargo --version | awk '{split($2,a,"."); exit !(a[1] > 1 || (a[1] == 1 && a
   curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal >/dev/null 2>&1
   . "$HOME/.cargo/env"
 fi
-rm -rf /tmp/youki
-git clone --depth 1 --branch v0.7.0 https://github.com/youki-dev/youki.git /tmp/youki >/dev/null 2>&1
-cd /tmp/youki
+rm -rf /tmp/youki-src
+git clone --depth 1 --branch v0.7.0 https://github.com/youki-dev/youki.git /tmp/youki-src >/dev/null 2>&1
+cd /tmp/youki-src
 cargo build --release --locked -p youki --features v2,systemd,seccomp,cgroupsv2_devices >/dev/null 2>&1
 ./target/release/youki --version
 ./target/release/youki features
 EOF
   gscp "$WORK/build_youki.sh" "$A1" /tmp/build_youki.sh
   gssh "$A1" 'bash /tmp/build_youki.sh'
-  gscp_down "$A1" /tmp/youki/target/release/youki "$WORK/youki"
+  gscp_down "$A1" /tmp/youki-src/target/release/youki "$WORK/youki"
   YOUI_BINARY="$WORK/youki"
 fi
 for vm in "$A1" "$A2"; do
-  gscp "$YOUI_BINARY" "$vm" /tmp/youki
+  gscp "$YOUI_BINARY" "$vm" /tmp/youki-bin
   cat > "$WORK/setup_agent.sh" <<'EOF'
 #!/usr/bin/env bash
 set -euo pipefail
@@ -459,8 +459,11 @@ node_name="$1"; node_ip="$2"; servers="$3"
 sudo apt-get update -y >/dev/null 2>&1
 sudo DEBIAN_FRONTEND=noninteractive apt-get install -y libseccomp2 >/dev/null 2>&1
 sudo install -d -m 0700 /etc/hedronetes /var/lib/hedronetes /var/lib/hedronetes/containerd /var/lib/hedronetes/cni/net.d /var/lib/hedronetes/cni/ipam /run/hedronetes/containerd
-chmod 0755 /tmp/youki /tmp/install-runtime.sh
-sudo /tmp/install-runtime.sh --youki-path /tmp/youki >/tmp/install-runtime.log 2>&1
+chmod 0755 /tmp/youki-bin /tmp/install-runtime.sh
+if ! sudo /tmp/install-runtime.sh --youki-path /tmp/youki-bin >/tmp/install-runtime.log 2>&1; then
+  cat /tmp/install-runtime.log >&2
+  exit 1
+fi
 BIN=/opt/hedronetes/runtime/containerd-2.3.5-cni-1.9.1-flannel-1.9.1-flannel3/bin
 sudo tee /var/lib/hedronetes/containerd/config.toml >/dev/null <<CONF
 version = 4
