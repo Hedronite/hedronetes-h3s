@@ -1550,6 +1550,10 @@ mod tests {
             check_claim_update(&same_vol, &old_same, 1_073_741_824).is_ok(),
             "equal size & vol ok"
         );
+        assert!(
+            check_claim_update(&same_vol, &old_same, 2_147_483_648).is_ok(),
+            "expansion ok"
+        );
         assert!(check_claim_update(&json!({"accessModes": ["ReadWriteOnce"], "volumeName": ""}), &json!({"accessModes": ["ReadWriteOnce"], "resources": {"requests": {"storage": "1Gi"}}, "volumeName": ""}), 1_073_741_824).is_ok(), "empty volName ok");
     }
 
@@ -1594,6 +1598,11 @@ mod tests {
         assert!(
             !valid_endpoint_address("IPv4", "not-ip"),
             "bad ipv4 rejected"
+        );
+        assert!(valid_endpoint_address("IPv6", "2001:db8::1"), "ipv6 ok");
+        assert!(
+            !valid_endpoint_address("IPv6", "not-ipv6"),
+            "bad ipv6 rejected"
         );
         assert!(
             validate_endpoint_entries(&json!({"endpoints": [{"addresses": ["not-ip"]}]}), "IPv4")
