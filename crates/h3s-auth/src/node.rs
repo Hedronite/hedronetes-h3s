@@ -15,31 +15,59 @@ pub fn node_allows(
     let Some(node) = user.node_name() else {
         return false;
     };
-    let r = request;
-    let read = matches!(r.verb, "get" | "list" | "watch");
-    if let Some(allowed) = node_allowlisted_read_or_token(r, read, related) {
+    let read = matches!(request.verb, "get" | "list" | "watch");
+    if let Some(allowed) = node_allowlisted_read_or_token(request, read, related) {
         return allowed;
     }
+    if let Some(allowed) = node_core_or_lease_allows(request, node, read) {
+        return allowed;
+    }
+    node_pod_allows(request, node, selected_node, related)
+}
+
+fn node_core_or_lease_allows(r: &ResourceRequest<'_>, node: &str, read: bool) -> Option<bool> {
     match (r.group, r.resource, r.subresource) {
-        ("", "nodes", None) => own_node_allows(r.verb, r.name, node, read),
-        ("", "nodes", Some("status")) => own_node_status_allows(r.verb, r.name, node),
+        ("", "nodes", None) => Some(own_node_allows(r.verb, r.name, node, read)),
+        ("", "nodes", Some("status")) => Some(own_node_status_allows(r.verb, r.name, node)),
+        ("coordination.k8s.io", "leases", None) => Some(lease_allows(r, node)),
+        _ => None,
+    }
+}
+
+fn node_pod_allows(
+    r: &ResourceRequest<'_>,
+    node: &str,
+    selected_node: Option<&str>,
+    related: bool,
+) -> bool {
+    match (r.group, r.resource, r.subresource) {
         ("", "pods", None) => pod_allows(r, node, selected_node, related),
         ("", "pods", Some("status")) => matches!(r.verb, "update" | "patch") && related,
-        ("coordination.k8s.io", "leases", None) => lease_allows(r, node),
         _ => false,
     }
 }
 
+fn is_allowlisted_node_read(r: &ResourceRequest<'_>) -> bool {
+    matches!(
+        (r.group, r.resource, r.subresource),
+        (
+            "",
+            "services" | "persistentvolumes" | "persistentvolumeclaims",
+            None
+        ) | ("discovery.k8s.io", "endpointslices", None)
+            | ("node.k8s.io", "runtimeclasses", None)
+    )
+}
 fn node_allowlisted_read_or_token(
     r: &ResourceRequest<'_>,
     read: bool,
     related: bool,
 ) -> Option<bool> {
+    if is_allowlisted_node_read(r) {
+        return Some(read);
+    }
     match (r.group, r.resource, r.subresource) {
         ("", "configmaps" | "secrets", None) => Some(read && related),
-        ("", "services" | "persistentvolumes" | "persistentvolumeclaims", None)
-        | ("discovery.k8s.io", "endpointslices", None)
-        | ("node.k8s.io", "runtimeclasses", None) => Some(read),
         ("", "serviceaccounts", Some("token")) => Some(r.verb == "create"),
         _ => None,
     }
@@ -60,9 +88,8 @@ fn pod_allows(
     related: bool,
 ) -> bool {
     match r.verb {
-        "get" => related,
+        "get" | "delete" => related,
         "list" | "watch" => selected_node == Some(node) || related,
-        "delete" => related,
         _ => false,
     }
 }
