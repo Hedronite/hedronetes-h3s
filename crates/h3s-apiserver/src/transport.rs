@@ -218,4 +218,69 @@ mod tests {
         );
         drop(client);
     }
+
+    fn test_pki(root: &std::path::Path) -> Option<h3s_certs::ClusterPki> {
+        let tls_dir = root.join("pki");
+        h3s_certs::private::directory(&tls_dir).ok()?;
+        h3s_certs::ClusterPki::open_or_create(&tls_dir, &["localhost".into(), "127.0.0.1".into()])
+            .ok()
+    }
+
+    fn spawn_tls_client(
+        addr: std::net::SocketAddr,
+        ccfg: rustls::ClientConfig,
+    ) -> tokio::task::JoinHandle<bool> {
+        let connector = tokio_rustls::TlsConnector::from(Arc::new(ccfg));
+        tokio::spawn(async move {
+            let Ok(tcp) = tokio::net::TcpStream::connect(addr).await else {
+                return false;
+            };
+            let Some(name) = rustls::pki_types::ServerName::try_from("localhost").ok() else {
+                return false;
+            };
+            connector.connect(name, tcp).await.is_ok()
+        })
+    }
+
+    /// # Panics
+    /// Panics if permit acquisition or a valid TLS handshake fails.
+    #[tokio::test]
+    async fn acquire_permit_and_accept_tls_succeed_on_valid_input() {
+        let listener = TcpListener::bind("127.0.0.1:0").await;
+        assert!(listener.is_ok(), "bind");
+        let Ok(listener) = listener else { return };
+        let addr = listener.local_addr();
+        assert!(addr.is_ok(), "addr");
+        let Ok(addr) = addr else { return };
+        let open = Arc::new(Semaphore::new(1));
+        assert!(
+            acquire_permit(&open, addr, Duration::from_millis(20))
+                .await
+                .is_some(),
+            "permit ok"
+        );
+        let dir = tempfile::tempdir();
+        assert!(dir.is_ok(), "tempdir");
+        let Ok(dir) = dir else { return };
+        let pki = test_pki(dir.path());
+        assert!(pki.is_some(), "pki");
+        let Some(pki) = pki else { return };
+        let (tls, ccfg) = (pki.server_config(), pki.client_config(None));
+        assert!(tls.is_ok() && ccfg.is_ok(), "tls");
+        let (Ok(tls), Ok(ccfg)) = (tls, ccfg) else {
+            return;
+        };
+        let client = spawn_tls_client(addr, ccfg);
+        let accepted = listener.accept().await;
+        assert!(accepted.is_ok(), "accept");
+        let Ok((stream, peer)) = accepted else { return };
+        let acceptor = TlsAcceptor::from(Arc::new(tls));
+        assert!(
+            accept_tls(&acceptor, stream, peer, Duration::from_secs(2))
+                .await
+                .is_some(),
+            "handshake ok"
+        );
+        assert!(matches!(client.await, Ok(true)), "client connected");
+    }
 }

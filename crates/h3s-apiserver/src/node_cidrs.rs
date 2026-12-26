@@ -549,4 +549,30 @@ mod tests {
         let _lease = storage.lease_grant(Duration::from_secs(1)).await;
         let _kept = storage.lease_keepalive(1).await;
     }
+
+    /// Verify `write_initial_ledger` updates changed values and skips identical ones.
+    ///
+    /// # Panics
+    ///
+    /// Panics when the in-memory fixture store fails.
+    #[tokio::test]
+    async fn write_initial_ledger_distinguishes_changed_and_identical_state() {
+        let store: Arc<dyn Storage> =
+            Arc::new(h3s_storage::SqliteStore::open(":memory:").await.unwrap());
+        let ledger_key = key(KEY.into()).unwrap();
+        let initial = stored(ledger_key.clone(), &serde_json::json!({"v": 1})).unwrap();
+        let created = store.create(initial).await.unwrap();
+        let same = stored(ledger_key.clone(), &serde_json::json!({"v": 1})).unwrap();
+        write_initial_ledger(&store, Some(created.clone()), same)
+            .await
+            .unwrap();
+        let after_same = store.get(&ledger_key).await.unwrap().unwrap();
+        assert_eq!(after_same.revision, created.revision, "identical skipped");
+        let changed = stored(ledger_key.clone(), &serde_json::json!({"v": 2})).unwrap();
+        write_initial_ledger(&store, Some(after_same), changed)
+            .await
+            .unwrap();
+        let after_changed = store.get(&ledger_key).await.unwrap().unwrap();
+        assert!(after_changed.revision > created.revision, "changed updated");
+    }
 }

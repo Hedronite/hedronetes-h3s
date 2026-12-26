@@ -264,4 +264,105 @@ mod tests {
             "status Bound"
         );
     }
+
+    /// # Panics
+    /// Panics when seeding fixture storage classes fails.
+    async fn seed_storage_classes(store: &Arc<dyn Storage>, local_sc: &Value) {
+        let other = json!({"apiVersion": "storage.k8s.io/v1", "kind": "StorageClass", "metadata": {"name": "ext"}, "provisioner": "other.io/csi"});
+        for (p, doc) in [
+            ("/registry/storageclasses/local", local_sc),
+            ("/registry/storageclasses/ext", &other),
+        ] {
+            if let Ok(k) = key(p.into()) {
+                if let Ok(rec) = stored(k, doc) {
+                    assert!(store.create(rec).await.is_ok(), "create sc {p}");
+                }
+            }
+        }
+    }
+
+    /// # Panics
+    /// Panics when claimRef matching accepts a wrong namespace.
+    #[test]
+    fn claim_ref_matches_rejects_wrong_namespace() {
+        let claim = ClaimIdentity {
+            namespace: "default".into(),
+            name: "c1".into(),
+            uid: "u1".into(),
+        };
+        let wrong_ns = json!({"spec": {"claimRef": {"uid": "u1", "namespace": "other"}}});
+        assert!(
+            !claim_ref_matches(&wrong_ns, &claim),
+            "wrong namespace rejected"
+        );
+    }
+
+    /// # Panics
+    /// Panics when local provisioning or foreign-provisioner handling differs.
+    #[tokio::test]
+    async fn provision_claim_handles_foreign_and_local_classes() {
+        let sql = h3s_storage::SqliteStore::open(":memory:").await;
+        assert!(sql.is_ok(), "sqlite");
+        let Ok(sql) = sql else { return };
+        let store: Arc<dyn Storage> = Arc::new(sql);
+        let claim = ClaimIdentity {
+            namespace: "default".into(),
+            name: "c1".into(),
+            uid: "u1".into(),
+        };
+        let sc = json!({"apiVersion": "storage.k8s.io/v1", "kind": "StorageClass", "metadata": {"name": "local"}, "provisioner": PROVISIONER});
+        seed_storage_classes(&store, &sc).await;
+        let mut ext = json!({"metadata": {"namespace": "default", "name": "c2", "uid": "u2"}, "spec": {"resources": {"requests": {"storage": "1Gi"}}}});
+        assert!(
+            provision_claim(&store, &mut ext, &claim, "ext")
+                .await
+                .is_ok(),
+            "ext ok"
+        );
+        assert!(ext.get("status").is_none(), "foreign stays Pending");
+        let mut local = json!({"metadata": {"namespace": "default", "name": "c1", "uid": "u1"}, "spec": {"accessModes": ["ReadWriteOnce"], "resources": {"requests": {"storage": "1Gi"}}}});
+        assert!(
+            provision_claim(&store, &mut local, &claim, "local")
+                .await
+                .is_ok(),
+            "local ok"
+        );
+        assert_eq!(
+            local.get("status").and_then(|s| s.get("phase")),
+            Some(&json!("Bound")),
+            "bound"
+        );
+        assert!(
+            get(&store, "/registry/persistentvolumes/pvc-u1".into())
+                .await
+                .ok()
+                .flatten()
+                .is_some(),
+            "pv saved"
+        );
+    }
+
+    /// # Panics
+    /// Panics if `build_local_pv` omits expected kind or volume name.
+    #[test]
+    fn build_local_pv_sets_kind_and_name() {
+        let claim = ClaimIdentity {
+            namespace: "default".into(),
+            name: "c1".into(),
+            uid: "u1".into(),
+        };
+        let pvc = json!({"spec": {"accessModes": ["ReadWriteOnce"]}});
+        let sc = json!({"metadata": {"name": "local"}});
+        let built = build_local_pv(&pvc, &claim, &sc, 1024);
+        assert_eq!(
+            built.get("kind"),
+            Some(&json!("PersistentVolume")),
+            "pv kind"
+        );
+        assert_eq!(
+            built.get("metadata").and_then(|m| m.get("name")),
+            Some(&json!("pvc-u1")),
+            "pv name"
+        );
+    }
 }

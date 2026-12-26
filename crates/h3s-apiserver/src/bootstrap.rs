@@ -866,4 +866,34 @@ mod tests {
             "8193 CSR rejected"
         );
     }
+
+    /// Verify `parse_serving_request` accepts an 8192-byte CSR and rejects 8193 bytes.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the HTTP request fixture cannot be constructed.
+    #[tokio::test]
+    async fn parse_serving_request_enforces_exact_csr_limit() {
+        let req_for = |len: usize| {
+            let body = serde_json::json!({"csr_pem": "a".repeat(len)}).to_string();
+            Request::builder()
+                .method("POST")
+                .uri("/v1-h3s/serving")
+                .header("content-type", "application/json")
+                .body(Body::from(body))
+                .unwrap()
+        };
+        assert!(
+            parse_serving_request(req_for(8192)).await.is_ok(),
+            "8192 ok"
+        );
+        assert_eq!(
+            parse_serving_request(req_for(8193))
+                .await
+                .err()
+                .map(|f| f.code),
+            Some(400),
+            "8193 rejected"
+        );
+    }
 }

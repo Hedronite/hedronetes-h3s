@@ -213,7 +213,7 @@ fn split_label_requirement(s: &str) -> (&str, &str, bool) {
 fn parse_int_value(value: &str) -> Result<i64> {
     parse_value(value)?
         .parse()
-        .map_err(|_| bad("selector comparison needs an integer"))
+        .map_err(|error| bad(format!("selector comparison needs an integer: {error}")))
 }
 
 /// # Errors
@@ -522,5 +522,16 @@ mod tests {
                 .exact_name(),
             Some("a,b=c")
         );
+    }
+
+    /// # Panics
+    /// Panics if label length boundary or integer comparison parsing differs.
+    #[test]
+    fn split_labels_length_limit_and_parse_int_value() {
+        let at_limit = "a".repeat(8192);
+        assert!(split_labels(&at_limit).is_ok(), "8192 allowed");
+        let over_limit = "a".repeat(8193);
+        assert!(split_labels(&over_limit).is_err(), "8193 rejected");
+        assert_eq!(parse_int_value("42").ok(), Some(42), "exact integer parsed");
     }
 }
