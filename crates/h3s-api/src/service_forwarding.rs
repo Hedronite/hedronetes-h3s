@@ -29,37 +29,15 @@ impl ServiceForwarding {
             return Self::ExternalName;
         }
         if spec["clusterIP"].as_str() == Some("None") {
-            // A headless Service has no node frontend to program.
-            return if kind == "ClusterIP" {
-                Self::Headless
-            } else {
-                Self::UnsupportedType
-            };
+            return classify_headless(kind);
         }
-        if !matches!(kind, "ClusterIP" | "NodePort" | "LoadBalancer") {
+        let Some(forwarding) = classify_proxied_kind(kind) else {
             return Self::UnsupportedType;
-        }
-        if spec["sessionAffinity"]
-            .as_str()
-            .is_some_and(|s| s != "None")
-            || spec["externalIPs"]
-                .as_array()
-                .is_some_and(|values| !values.is_empty())
-            || !spec["trafficDistribution"].is_null()
-            || spec["externalTrafficPolicy"]
-                .as_str()
-                .is_some_and(|p| p != "Cluster")
-            || spec["healthCheckNodePort"].as_i64().is_some_and(|p| p != 0)
-        {
+        };
+        if has_unsupported_policy(spec) {
             return Self::UnsupportedPolicy;
         }
-        if kind == "NodePort" {
-            return Self::NodePort;
-        }
-        if kind == "LoadBalancer" {
-            return Self::LoadBalancer;
-        }
-        Self::ClusterIp
+        forwarding
     }
 
     pub fn proxied(self) -> bool {
@@ -69,6 +47,38 @@ impl ServiceForwarding {
     pub fn skip_in_plan(self) -> bool {
         !self.proxied()
     }
+}
+
+fn classify_headless(kind: &str) -> ServiceForwarding {
+    // A headless Service has no node frontend to program.
+    if kind == "ClusterIP" {
+        ServiceForwarding::Headless
+    } else {
+        ServiceForwarding::UnsupportedType
+    }
+}
+
+fn classify_proxied_kind(kind: &str) -> Option<ServiceForwarding> {
+    match kind {
+        "ClusterIP" => Some(ServiceForwarding::ClusterIp),
+        "NodePort" => Some(ServiceForwarding::NodePort),
+        "LoadBalancer" => Some(ServiceForwarding::LoadBalancer),
+        _ => None,
+    }
+}
+
+fn has_unsupported_policy(spec: &Value) -> bool {
+    spec["sessionAffinity"]
+        .as_str()
+        .is_some_and(|s| s != "None")
+        || spec["externalIPs"]
+            .as_array()
+            .is_some_and(|values| !values.is_empty())
+        || !spec["trafficDistribution"].is_null()
+        || spec["externalTrafficPolicy"]
+            .as_str()
+            .is_some_and(|p| p != "Cluster")
+        || spec["healthCheckNodePort"].as_i64().is_some_and(|p| p != 0)
 }
 
 #[cfg(test)]
@@ -130,6 +140,8 @@ mod tests {
         for rejected in [
             json!({"type":"NodePort","clusterIP":"10.43.0.10","externalTrafficPolicy":"Local","ports":[{"port":80,"nodePort":30080}]}),
             json!({"type":"NodePort","clusterIP":"10.43.0.10","externalTrafficPolicy":"Cluster","healthCheckNodePort":30081,"ports":[{"port":80,"nodePort":30080}]}),
+            json!({"type":"ClusterIP","clusterIP":"10.43.0.10","trafficDistribution":"PreferClose","ports":[{"port":80}]}),
+            json!({"type":"ClusterIP","clusterIP":"10.43.0.10","externalIPs":["198.51.100.1"],"ports":[{"port":80}]}),
         ] {
             assert_eq!(
                 ServiceForwarding::classify(&rejected),

@@ -908,10 +908,7 @@ async fn maintain_forever(
 
 async fn run_server(args: ServerArgs) -> RunResult {
     let node = local_node(&args)?;
-    let cluster_dns = args
-        .cluster_dns
-        .map(|ip| h3s_kubelet::ClusterDns::new(ip, args.cluster_domain.clone()))
-        .transpose()?;
+    let cluster_dns = resolve_cluster_dns(args.cluster_dns, false, &args.cluster_domain)?;
     let server_dir = args.data_dir.join("server");
     let mut sans = vec![
         "localhost".into(),
@@ -1377,6 +1374,23 @@ async fn fetch_server_ca_any(
 
 type AgentResult<T> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
+const DEFAULT_CLUSTER_DNS: std::net::Ipv4Addr = std::net::Ipv4Addr::new(10, 43, 0, 10);
+
+/// Resolve cluster DNS, defaulting to 10.43.0.10 only for native h3s mode.
+///
+/// # Errors
+/// Returns an error for an invalid cluster DNS IP or domain.
+fn resolve_cluster_dns(
+    explicit: Option<std::net::Ipv4Addr>,
+    kubeconfig_mode: bool,
+    domain: &str,
+) -> AgentResult<Option<h3s_kubelet::ClusterDns>> {
+    let ip = explicit.or_else(|| (!kubeconfig_mode).then_some(DEFAULT_CLUSTER_DNS));
+    ip.map(|addr| h3s_kubelet::ClusterDns::new(addr, domain.to_owned()))
+        .transpose()
+        .map_err(Into::into)
+}
+
 /// Parse common agent cluster DNS and node label configuration.
 ///
 /// # Errors
@@ -1387,10 +1401,11 @@ fn agent_common(
     Option<h3s_kubelet::ClusterDns>,
     std::collections::BTreeMap<String, String>,
 )> {
-    let cluster_dns = args
-        .cluster_dns
-        .map(|ip| h3s_kubelet::ClusterDns::new(ip, args.cluster_domain.clone()))
-        .transpose()?;
+    let cluster_dns = resolve_cluster_dns(
+        args.cluster_dns,
+        args.kubeconfig.is_some(),
+        &args.cluster_domain,
+    )?;
     let node_labels = h3s_kubelet::parse_node_labels(&args.node_labels)?;
     Ok((cluster_dns, node_labels))
 }
@@ -2790,6 +2805,28 @@ mod tests {
         let mut bad = parse_agent(&[]).unwrap();
         bad.node_labels = vec!["k8s.io/private=x".into()];
         assert!(agent_common(&bad).is_err(), "restricted label rejected");
+    }
+
+    /// # Panics
+    /// Panics when default cluster DNS handling differs by join mode.
+    #[test]
+    fn agent_common_defaults_cluster_dns_only_in_native_mode() {
+        let mut native = parse_agent(&[]).unwrap();
+        native.kubeconfig = None;
+        let (native_dns, _) = agent_common(&native).unwrap();
+        assert!(format!("{native_dns:?}").contains("10.43.0.10"));
+
+        native.cluster_dns = Some(std::net::Ipv4Addr::new(10, 96, 0, 10));
+        let (explicit_dns, _) = agent_common(&native).unwrap();
+        assert!(format!("{explicit_dns:?}").contains("10.96.0.10"));
+
+        let kubeconfig = parse_agent(&[]).unwrap();
+        let (kc_dns, _) = agent_common(&kubeconfig).unwrap();
+        assert!(kc_dns.is_none());
+
+        let kc_explicit = parse_agent(&["--cluster-dns", "10.96.0.10"]).unwrap();
+        let (kc_explicit_dns, _) = agent_common(&kc_explicit).unwrap();
+        assert!(format!("{kc_explicit_dns:?}").contains("10.96.0.10"));
     }
 
     /// # Panics

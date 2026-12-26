@@ -31,18 +31,7 @@ impl NodeCidrAllocations {
             .cluster_cidr
             .parse::<Ipv4Net>()
             .map_err(|_| "cluster CIDR must be IPv4")?;
-        let services: Ipv4Net = "10.43.0.0/16".parse().unwrap();
-        if self.version != 1
-            || pool.to_string() != self.cluster_cidr
-            || pool.addr() != pool.network()
-            || !pool.network().is_private()
-            || !pool.broadcast().is_private()
-            || self.node_prefix < pool.prefix_len()
-            || self.node_prefix > 30
-            || self.node_prefix - pool.prefix_len() > 12
-            || pool.contains(&services.network())
-            || services.contains(&pool.network())
-        {
+        if !valid_pool_config(self.version, pool, &self.cluster_cidr, self.node_prefix) {
             return Err("require a canonical private IPv4 pool, at most 4096 node subnets through /30, disjoint from Service CIDR 10.43.0.0/16");
         }
         Ok(pool)
@@ -106,6 +95,29 @@ impl NodeCidrAllocations {
     }
 }
 
+fn is_canonical_private_pool(pool: Ipv4Net, raw: &str) -> bool {
+    pool.to_string() == raw
+        && pool.addr() == pool.network()
+        && pool.network().is_private()
+        && pool.broadcast().is_private()
+}
+
+fn valid_node_prefix(pool: Ipv4Net, node_prefix: u8) -> bool {
+    node_prefix >= pool.prefix_len() && node_prefix <= 30 && node_prefix - pool.prefix_len() <= 12
+}
+
+fn disjoint_from_services(pool: Ipv4Net) -> bool {
+    let services = Ipv4Net::new_assert(std::net::Ipv4Addr::new(10, 43, 0, 0), 16);
+    !pool.contains(&services.network()) && !services.contains(&pool.network())
+}
+
+fn valid_pool_config(version: u8, pool: Ipv4Net, raw: &str, node_prefix: u8) -> bool {
+    version == 1
+        && is_canonical_private_pool(pool, raw)
+        && valid_node_prefix(pool, node_prefix)
+        && disjoint_from_services(pool)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -119,6 +131,8 @@ mod tests {
             ("2001:db8::/64", 24),
             ("10.42.0.0/24", 23),
             ("10.42.0.0/24", 31),
+            ("10.244.0.0/16", 29),
+            ("10.43.1.0/24", 26),
         ] {
             assert!(
                 NodeCidrAllocations::new(pool, prefix).is_err(),

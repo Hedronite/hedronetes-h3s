@@ -66,48 +66,85 @@ impl PodRuntimeProfile {
     pub fn container(&self, spec: &Value, c: &Value) -> Result<ContainerExecution> {
         let sc = &c["securityContext"];
         let ps = &spec["securityContext"];
-        let uid = sc["runAsUser"].as_i64().or(ps["runAsUser"].as_i64());
-        let Some(uid) = uid.filter(|u| (1..=MAX_UID).contains(u)) else {
-            return Err(Unsupported("runtime requires an explicit non-root UID"));
-        };
-        let gid = sc["runAsGroup"].as_i64().or(ps["runAsGroup"].as_i64());
-        if gid.is_some_and(|g| !(1..=MAX_UID).contains(&g)) {
-            return Err(Unsupported("runtime requires a non-root GID"));
-        }
-        if sc["allowPrivilegeEscalation"] != false {
-            return Err(Unsupported(
-                "runtime requires allowPrivilegeEscalation=false",
-            ));
-        }
-        fields(&sc["capabilities"], &["add", "drop"])?;
-        if sc["capabilities"]["add"]
-            .as_array()
-            .is_some_and(|a| !a.is_empty())
-            || !sc["capabilities"]["drop"]
-                .as_array()
-                .is_some_and(|a| a.iter().any(|v| v == "ALL"))
-        {
-            return Err(Unsupported("runtime requires all capabilities dropped"));
-        }
-        let seccomp = if sc["seccompProfile"].is_null() {
-            &ps["seccompProfile"]
-        } else {
-            &sc["seccompProfile"]
-        };
-        if seccomp["type"] != "RuntimeDefault" || fields(seccomp, &["type"]).is_err() {
-            return Err(Unsupported("runtime-default seccomp is required"));
-        }
-        if !sc["readOnlyRootFilesystem"].is_null() && !sc["readOnlyRootFilesystem"].is_boolean() {
-            return Err(Unsupported("readOnlyRootFilesystem must be a boolean"));
-        }
+        let uid = resolve_uid(sc, ps)?;
+        let gid = resolve_gid(sc, ps, uid)?;
+        check_container_security(sc, ps)?;
+        let read_only_root_filesystem = resolve_read_only_root(sc)?;
         Ok(ContainerExecution {
             run_as_user: uid,
             // youki/CRI treat a missing GID as 0; that fails OCI create for a
             // non-root UID, so the UID doubles as the GID.
-            run_as_group: gid.unwrap_or(uid),
-            read_only_root_filesystem: sc["readOnlyRootFilesystem"].as_bool().unwrap_or(false),
+            run_as_group: gid,
+            read_only_root_filesystem,
         })
     }
+}
+
+/// # Errors
+fn resolve_uid(sc: &Value, ps: &Value) -> Result<i64> {
+    sc["runAsUser"]
+        .as_i64()
+        .or_else(|| ps["runAsUser"].as_i64())
+        .filter(|u| (1..=MAX_UID).contains(u))
+        .ok_or(Unsupported("runtime requires an explicit non-root UID"))
+}
+
+/// # Errors
+fn resolve_gid(sc: &Value, ps: &Value, uid: i64) -> Result<i64> {
+    let gid = sc["runAsGroup"]
+        .as_i64()
+        .or_else(|| ps["runAsGroup"].as_i64());
+    if gid.is_some_and(|g| !(1..=MAX_UID).contains(&g)) {
+        return Err(Unsupported("runtime requires a non-root GID"));
+    }
+    Ok(gid.unwrap_or(uid))
+}
+
+/// # Errors
+fn check_capabilities(sc: &Value) -> Result<()> {
+    let caps = &sc["capabilities"];
+    fields(caps, &["add", "drop"])?;
+    let added = caps["add"].as_array().is_some_and(|a| !a.is_empty());
+    let dropped_all = caps["drop"]
+        .as_array()
+        .is_some_and(|a| a.iter().any(|v| v == "ALL"));
+    if added || !dropped_all {
+        return Err(Unsupported("runtime requires all capabilities dropped"));
+    }
+    Ok(())
+}
+
+/// # Errors
+fn check_seccomp(sc: &Value, ps: &Value) -> Result<()> {
+    let seccomp = if sc["seccompProfile"].is_null() {
+        &ps["seccompProfile"]
+    } else {
+        &sc["seccompProfile"]
+    };
+    if seccomp["type"] != "RuntimeDefault" || fields(seccomp, &["type"]).is_err() {
+        return Err(Unsupported("runtime-default seccomp is required"));
+    }
+    Ok(())
+}
+
+/// # Errors
+fn check_container_security(sc: &Value, ps: &Value) -> Result<()> {
+    if sc["allowPrivilegeEscalation"] != false {
+        return Err(Unsupported(
+            "runtime requires allowPrivilegeEscalation=false",
+        ));
+    }
+    check_capabilities(sc)?;
+    check_seccomp(sc, ps)
+}
+
+/// # Errors
+fn resolve_read_only_root(sc: &Value) -> Result<bool> {
+    let value = &sc["readOnlyRootFilesystem"];
+    if !value.is_null() && !value.is_boolean() {
+        return Err(Unsupported("readOnlyRootFilesystem must be a boolean"));
+    }
+    Ok(value.as_bool().unwrap_or(false))
 }
 
 /// Volume names the runtime mounts from a node-local claim.
@@ -134,78 +171,137 @@ fn claims(spec: &Value) -> Result<Vec<String>> {
     }
     Ok(names)
 }
-/// The projected service-account volume the API injects: exactly the bound
-/// token, the cluster CA and the namespace, and nothing else.
-fn projection(volume: &Value) -> Result<bool> {
-    if volume["projected"].is_null() {
-        return Ok(false);
-    }
-    let projected = &volume["projected"];
-    fields(projected, &["defaultMode", "sources"])?;
-    if !projected["defaultMode"].is_null()
-        && projected["defaultMode"].as_u64().is_none_or(|m| m > 0o777)
-    {
+#[derive(Default)]
+struct ProjectedCounts {
+    token: u8,
+    ca: u8,
+    namespace: u8,
+}
+
+/// # Errors
+fn check_projected_mode(projected: &Value) -> Result<()> {
+    let mode = &projected["defaultMode"];
+    if !mode.is_null() && mode.as_u64().is_none_or(|m| m > 0o777) {
         return Err(Unsupported(
             "projected volume mode must be within 0000-0777",
         ));
     }
-    let (mut token, mut ca, mut namespace) = (0, 0, 0);
+    Ok(())
+}
+
+/// # Errors
+fn check_token_lifetime_and_audience(source: &Value) -> Result<()> {
+    if source["expirationSeconds"]
+        .as_i64()
+        .is_some_and(|v| !(600..=86_400).contains(&v))
+    {
+        return Err(Unsupported("token lifetime must be 600..86400 seconds"));
+    }
+    if source["audience"]
+        .as_str()
+        .is_some_and(|a| a.is_empty() || a.len() > 256)
+    {
+        return Err(Unsupported("invalid token audience"));
+    }
+    Ok(())
+}
+
+/// # Errors
+fn check_token_source(source: &Value) -> Result<()> {
+    fields(source, &["audience", "expirationSeconds", "path"])?;
+    if text(source, "path")? != "token" {
+        return Err(Unsupported("the bound token projects at `token`"));
+    }
+    check_token_lifetime_and_audience(source)
+}
+
+/// # Errors
+fn check_ca_source(source: &Value) -> Result<()> {
+    fields(source, &["name", "items", "optional"])?;
+    if text(source, "name")? != "kube-root-ca.crt" || source["optional"] == true {
+        return Err(Unsupported("the cluster CA projects from kube-root-ca.crt"));
+    }
+    Ok(())
+}
+
+/// # Errors
+fn single_downward_item(source: &Value) -> Result<&Value> {
+    source["items"]
+        .as_array()
+        .filter(|i| i.len() == 1)
+        .and_then(|i| i.first())
+        .ok_or(Unsupported("only the namespace is projected"))
+}
+
+/// # Errors
+fn check_downward_item(item: &Value) -> Result<()> {
+    fields(item, &["path", "fieldRef"])?;
+    let field_path = item
+        .get("fieldRef")
+        .and_then(|field_ref| field_ref.get("fieldPath"))
+        .and_then(Value::as_str);
+    if text(item, "path")? != "namespace" || field_path != Some("metadata.namespace") {
+        return Err(Unsupported("only the namespace is projected"));
+    }
+    Ok(())
+}
+
+/// # Errors
+fn check_downward_api_source(source: &Value) -> Result<()> {
+    fields(source, &["items"])?;
+    let item = single_downward_item(source)?;
+    check_downward_item(item)
+}
+
+/// # Errors
+fn record_projected_source(source: &Value, counts: &mut ProjectedCounts) -> Result<()> {
+    if !source["serviceAccountToken"].is_null() {
+        counts.token += 1;
+        check_token_source(&source["serviceAccountToken"])
+    } else if !source["configMap"].is_null() {
+        counts.ca += 1;
+        check_ca_source(&source["configMap"])
+    } else if !source["downwardAPI"].is_null() {
+        counts.namespace += 1;
+        check_downward_api_source(&source["downwardAPI"])
+    } else {
+        Err(Unsupported("unsupported projected volume source"))
+    }
+}
+
+/// # Errors
+fn check_projected_sources(projected: &Value) -> Result<()> {
     let sources = projected["sources"]
         .as_array()
         .filter(|s| s.len() == 3)
         .ok_or(Unsupported(
         "a projected volume must carry the service-account token, the cluster CA and the namespace",
     ))?;
+    let mut counts = ProjectedCounts::default();
     for source in sources {
-        if !source["serviceAccountToken"].is_null() {
-            let source = &source["serviceAccountToken"];
-            fields(source, &["audience", "expirationSeconds", "path"])?;
-            if text(source, "path")? != "token" {
-                return Err(Unsupported("the bound token projects at `token`"));
-            }
-            if source["expirationSeconds"]
-                .as_i64()
-                .is_some_and(|v| !(600..=86_400).contains(&v))
-            {
-                return Err(Unsupported("token lifetime must be 600..86400 seconds"));
-            }
-            if source["audience"]
-                .as_str()
-                .is_some_and(|a| a.is_empty() || a.len() > 256)
-            {
-                return Err(Unsupported("invalid token audience"));
-            }
-            token += 1;
-        } else if !source["configMap"].is_null() {
-            let source = &source["configMap"];
-            fields(source, &["name", "items", "optional"])?;
-            if text(source, "name")? != "kube-root-ca.crt" || source["optional"] == true {
-                return Err(Unsupported("the cluster CA projects from kube-root-ca.crt"));
-            }
-            ca += 1;
-        } else if !source["downwardAPI"].is_null() {
-            let source = &source["downwardAPI"];
-            fields(source, &["items"])?;
-            let items = source["items"]
-                .as_array()
-                .filter(|i| i.len() == 1)
-                .ok_or(Unsupported("only the namespace is projected"))?;
-            fields(&items[0], &["path", "fieldRef"])?;
-            if text(&items[0], "path")? != "namespace"
-                || items[0]["fieldRef"]["fieldPath"] != "metadata.namespace"
-            {
-                return Err(Unsupported("only the namespace is projected"));
-            }
-            namespace += 1;
-        } else {
-            return Err(Unsupported("unsupported projected volume source"));
-        }
+        record_projected_source(source, &mut counts)?;
     }
-    if (token, ca, namespace) != (1, 1, 1) {
+    if (counts.token, counts.ca, counts.namespace) != (1, 1, 1) {
         return Err(Unsupported(
             "a projected volume must carry the service-account token, the cluster CA and the namespace",
         ));
     }
+    Ok(())
+}
+
+/// The projected service-account volume the API injects: exactly the bound
+/// token, the cluster CA and the namespace, and nothing else.
+///
+/// # Errors
+/// Returns `Unsupported` when projected mode or sources do not match the contract.
+fn projection(volume: &Value) -> Result<bool> {
+    if volume["projected"].is_null() {
+        return Ok(false);
+    }
+    let projected = &volume["projected"];
+    fields(projected, &["defaultMode", "sources"])?;
+    check_projected_mode(projected)?;
+    check_projected_sources(projected)?;
     Ok(true)
 }
 /// # Errors
@@ -254,12 +350,16 @@ fn strip_probe(probe: &mut Value, stripped: &[String]) {
 /// The spec the generated overlay reads: volumes and mounts it predates are
 /// removed, an explicit bound-token request becomes the profile default, and
 /// a validated runtimeClassName is stripped before the overlay sees it.
+fn has_extension(claims: &[String], projected: &[String], automount: bool, rc: bool) -> bool {
+    !claims.is_empty() || !projected.is_empty() || automount || rc
+}
+
 fn extension(spec: &Value) -> Result<Option<Value>> {
     let claims = claims(spec)?;
     let automount = spec["automountServiceAccountToken"] == true;
     let projected = collect_projected(spec)?;
     let runtime_class = crate::runtime_class::name(spec)?.is_some();
-    if claims.is_empty() && projected.is_empty() && !automount && !runtime_class {
+    if !has_extension(&claims, &projected, automount, runtime_class) {
         return Ok(None);
     }
     let stripped: Vec<String> = claims.into_iter().chain(projected).collect();
@@ -270,24 +370,57 @@ fn extension(spec: &Value) -> Result<Option<Value>> {
     Ok(Some(probe))
 }
 
-/// ConfigMap and Secret volumes only; returns the declared volume names.
-/// Readiness only: exec, HTTP without a host, or a TCP port.
-pub fn probe(v: &Value) -> Result<()> {
-    for field in [
-        "initialDelaySeconds",
-        "periodSeconds",
-        "timeoutSeconds",
-        "successThreshold",
-        "failureThreshold",
+/// # Errors
+fn check_probe_timings(v: &Value) -> Result<()> {
+    for (field, min) in [
+        ("initialDelaySeconds", 0),
+        ("periodSeconds", 1),
+        ("timeoutSeconds", 1),
+        ("successThreshold", 1),
+        ("failureThreshold", 1),
     ] {
-        if !v[field].is_null()
-            && !v[field]
-                .as_i64()
-                .is_some_and(|n| n >= if field == "initialDelaySeconds" { 0 } else { 1 })
-        {
+        if !v[field].is_null() && !v[field].as_i64().is_some_and(|n| n >= min) {
             return Err(Unsupported("invalid readiness timing or threshold"));
         }
     }
+    Ok(())
+}
+
+/// # Errors
+fn check_probe_handlers(v: &Value) -> Result<()> {
+    let present = ["exec", "httpGet", "tcpSocket"]
+        .iter()
+        .filter(|k| !v[**k].is_null())
+        .count();
+    if present != 1 {
+        return Err(Unsupported("invalid readiness probe"));
+    }
+    fields(&v["exec"], &["command"])?;
+    fields(&v["httpGet"], &["path", "port", "scheme"])?;
+    fields(&v["tcpSocket"], &["port"])
+}
+
+/// # Errors
+fn check_probe_http(http: &Value) -> Result<()> {
+    if http["scheme"].as_str().is_some_and(|s| s != "HTTP") {
+        return Err(Unsupported("only HTTP readiness is supported"));
+    }
+    if http["path"]
+        .as_str()
+        .is_some_and(|s| !s.starts_with('/') || s.starts_with("//"))
+    {
+        return Err(Unsupported("invalid readiness path"));
+    }
+    Ok(())
+}
+
+/// ConfigMap and Secret volumes only; returns the declared volume names.
+/// Readiness only: exec, HTTP without a host, or a TCP port.
+///
+/// # Errors
+/// Returns `Unsupported` when probe timings, handler fields, or HTTP settings are invalid.
+pub fn probe(v: &Value) -> Result<()> {
+    check_probe_timings(v)?;
     fields(
         v,
         &[
@@ -301,27 +434,8 @@ pub fn probe(v: &Value) -> Result<()> {
             "failureThreshold",
         ],
     )?;
-    if ["exec", "httpGet", "tcpSocket"]
-        .iter()
-        .filter(|k| !v[**k].is_null())
-        .count()
-        != 1
-    {
-        return Err(Unsupported("invalid readiness probe"));
-    }
-    fields(&v["exec"], &["command"])?;
-    fields(&v["httpGet"], &["path", "port", "scheme"])?;
-    fields(&v["tcpSocket"], &["port"])?;
-    if v["httpGet"]["scheme"].as_str().is_some_and(|s| s != "HTTP") {
-        return Err(Unsupported("only HTTP readiness is supported"));
-    }
-    if v["httpGet"]["path"]
-        .as_str()
-        .is_some_and(|s| !s.starts_with('/') || s.starts_with("//"))
-    {
-        return Err(Unsupported("invalid readiness path"));
-    }
-    Ok(())
+    check_probe_handlers(v)?;
+    check_probe_http(&v["httpGet"])
 }
 
 /// A required, non-empty string field.
@@ -751,5 +865,81 @@ mod tests {
             .and_then(Value::as_array)
             .map(Vec::len);
         assert_eq!(mounts, Some(2));
+    }
+
+    fn base_projected_volume() -> Value {
+        json!({
+            "name": "token",
+            "projected": {
+                "sources": [
+                    {"serviceAccountToken": {"path": "token", "expirationSeconds": 3600}},
+                    {"configMap": {"name": "kube-root-ca.crt"}},
+                    {"downwardAPI": {"items": [{"path": "namespace", "fieldRef": {"fieldPath": "metadata.namespace"}}]}}
+                ]
+            }
+        })
+    }
+
+    fn projected_with(pointer: &str, value: Value) -> Value {
+        let mut volume = base_projected_volume();
+        set(&mut volume, pointer, value);
+        volume
+    }
+
+    /// # Panics
+    #[test]
+    fn projected_volume_mode_and_token_bounds() {
+        assert_eq!(
+            projection(&projected_with("/projected/defaultMode", json!(0o777))),
+            Ok(true)
+        );
+        assert!(projection(&projected_with("/projected/defaultMode", json!(0o1000))).is_err());
+        let tok = "/projected/sources/0/serviceAccountToken";
+        assert_eq!(
+            projection(&projected_with(
+                &format!("{tok}/audience"),
+                json!("a".repeat(256))
+            )),
+            Ok(true)
+        );
+        for (field, val) in [
+            ("audience", json!("a".repeat(257))),
+            ("audience", json!("")),
+            ("expirationSeconds", json!(599)),
+        ] {
+            assert!(projection(&projected_with(&format!("{tok}/{field}"), val)).is_err());
+        }
+    }
+
+    /// # Panics
+    #[test]
+    fn projected_volume_rejects_invalid_sources() {
+        for (ptr, val) in [
+            (
+                "/projected/sources/0/serviceAccountToken/path",
+                json!("other"),
+            ),
+            ("/projected/sources/1/configMap/name", json!("other")),
+            ("/projected/sources/1/configMap/optional", json!(true)),
+            (
+                "/projected/sources/2/downwardAPI/items/0/path",
+                json!("other"),
+            ),
+            (
+                "/projected/sources/2/downwardAPI/items/0/fieldRef/fieldPath",
+                json!("metadata.name"),
+            ),
+            ("/projected/sources/2/downwardAPI/extra", json!(true)),
+            (
+                "/projected/sources",
+                json!([
+                    {"serviceAccountToken": {"path": "token"}},
+                    {"serviceAccountToken": {"path": "token"}},
+                    {"configMap": {"name": "kube-root-ca.crt"}}
+                ]),
+            ),
+        ] {
+            assert!(projection(&projected_with(ptr, val)).is_err(), "{ptr}");
+        }
     }
 }

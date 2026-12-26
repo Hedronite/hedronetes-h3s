@@ -5,6 +5,9 @@ exclude_re = [
   "tests/",
   "benches/",
   "examples/",
+  # Equivalent mutant: 0-arg wrapper over const NIXOS_MODULE is identically true
+  # whenever integration/tower/nixos/h3s.nix passes module_encodes_persistence.
+  "crates/h3s-packaging/src/lib\\.rs:[0-9]+:[0-9]+: replace nixos_module_encodes_persistence -> bool with true$",
 ]
 examine_re = ["src/"]
 timeout_multiplier = 2.0

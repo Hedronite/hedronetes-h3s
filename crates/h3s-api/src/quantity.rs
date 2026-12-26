@@ -58,50 +58,70 @@ fn syntax_valid(s: &str) -> bool {
     )
 }
 
-/// Exact fixed-point conversion; round fractional units up like Kubernetes.
-fn scaled(s: &str, cpu: bool) -> Option<i64> {
+const SUFFIXES: &[(&str, i128, i128, bool, bool)] = &[
+    ("", 1, 1, true, true),
+    ("m", 1, 1000, true, true),
+    ("u", 1, 1_000_000, true, false),
+    ("n", 1, 1_000_000_000, true, false),
+    ("Ki", 1024, 1, false, true),
+    ("Mi", 1024 * 1024, 1, false, true),
+    ("Gi", 1024 * 1024 * 1024, 1, false, true),
+    ("Ti", 1024 * 1024 * 1024 * 1024, 1, false, true),
+    ("k", 1000, 1, false, true),
+    ("K", 1000, 1, false, true),
+    ("M", 1_000_000, 1, false, true),
+    ("G", 1_000_000_000, 1, false, true),
+];
+
+fn parse_frac(frac: &str) -> Option<i128> {
+    if frac.is_empty() {
+        Some(0)
+    } else {
+        frac.parse::<i128>().ok()
+    }
+}
+
+fn parse_fixed_base(n: &str) -> Option<(i128, i128)> {
+    let (whole, frac) = n.split_once('.').unwrap_or((n, ""));
+    let scale = 10i128.pow(frac.len() as u32);
+    let frac_val = parse_frac(frac)?;
+    let base = whole
+        .parse::<i128>()
+        .ok()?
+        .checked_mul(scale)?
+        .checked_add(frac_val)?;
+    Some((base, scale))
+}
+
+fn suffix_factors(suffix: &str, cpu: bool) -> Option<(i128, i128)> {
+    let &(_, mul, div, cpu_ok, mem_ok) = SUFFIXES.iter().find(|entry| entry.0 == suffix)?;
+    let allowed = if cpu { cpu_ok } else { mem_ok };
+    allowed.then_some((mul, div))
+}
+
+fn split_quantity(s: &str) -> (&str, &str) {
     let split = s
         .find(|c: char| !c.is_ascii_digit() && c != '.')
         .unwrap_or(s.len());
-    let (n, suffix) = s.split_at(split);
-    let (whole, frac) = n.split_once('.').unwrap_or((n, ""));
-    let scale = 10i128.pow(frac.len() as u32);
-    let base = whole
-        .parse::<i128>()
-        .ok()
-        .and_then(|x| x.checked_mul(scale))
-        .and_then(|x| {
-            x.checked_add(if frac.is_empty() {
-                0
-            } else {
-                frac.parse::<i128>().ok()?
-            })
-        })?;
-    let (mul, div) = match suffix {
-        "" => (1, 1),
-        "m" => (1, 1000),
-        "u" => (1, 1_000_000),
-        "n" => (1, 1_000_000_000),
-        "Ki" => (1024, 1),
-        "Mi" => (1024 * 1024, 1),
-        "Gi" => (1024 * 1024 * 1024, 1),
-        "Ti" => (1024i128.pow(4), 1),
-        "k" | "K" => (1000, 1),
-        "M" => (1_000_000, 1),
-        "G" => (1_000_000_000, 1),
-        _ => return None,
-    };
-    if cpu && matches!(suffix, "Ki" | "Mi" | "Gi" | "Ti" | "k" | "K" | "M" | "G") {
-        return None;
-    }
-    if !cpu && matches!(suffix, "u" | "n") {
-        return None;
-    }
-    let numerator = base
-        .checked_mul(mul)
-        .and_then(|x| x.checked_mul(if cpu { 1000 } else { 1 }))?;
-    let denominator = scale * div;
+    s.split_at(split)
+}
+
+fn round_div_i64(numerator: i128, denominator: i128) -> Option<i64> {
     i64::try_from(numerator / denominator + i128::from(numerator % denominator != 0)).ok()
+}
+
+fn scaled_numerator(base: i128, mul: i128, cpu: bool) -> Option<i128> {
+    let unit = if cpu { 1000 } else { 1 };
+    base.checked_mul(mul)?.checked_mul(unit)
+}
+
+/// Exact fixed-point conversion; round fractional units up like Kubernetes.
+fn scaled(s: &str, cpu: bool) -> Option<i64> {
+    let (n, suffix) = split_quantity(s);
+    let (base, scale) = parse_fixed_base(n)?;
+    let (mul, div) = suffix_factors(suffix, cpu)?;
+    let numerator = scaled_numerator(base, mul, cpu)?;
+    round_div_i64(numerator, scale * div)
 }
 
 #[cfg(test)]

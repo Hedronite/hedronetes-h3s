@@ -1090,4 +1090,25 @@ mod mutation_tests {
         assert!(!runtime.valid);
         assert!(runtime.rules.is_none());
     }
+
+    #[tokio::test]
+    /// # Panics
+    async fn apply_snapshot_skips_record_installed_when_reconcile_is_noop() {
+        let dir = tempfile::tempdir().unwrap();
+        let state_dir = dir.path().join("state");
+        h3s_certs::private::directory(&state_dir).unwrap();
+        let mut runtime = fixture_runtime(dir.path());
+        let snapshot = fixture_snapshot();
+        let ready = AtomicBool::new(false);
+        runtime.apply_snapshot(&snapshot, &ready).await.unwrap();
+        let status = state_dir.join("status.json");
+        std::fs::remove_file(&status).unwrap();
+        std::fs::create_dir(&status).unwrap();
+        // Second apply sees matching clean rules so reconcile returns Ok(false)
+        // and skips record_installed (which would fail on the status directory).
+        runtime.apply_snapshot(&snapshot, &ready).await.unwrap();
+        assert!(ready.load(Ordering::Relaxed));
+        assert!(runtime.valid);
+        assert!(runtime.rules.is_some());
+    }
 }
