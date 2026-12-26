@@ -922,6 +922,7 @@ second versioning axis.
 | **v0.13.0** (shipped, tag) | **`KP-38` Multi-Server HA + `NodeRestriction` hardening** — Postgres CAS/PKI/read-replica refusal, Lease leader election, multi-endpoint agent failover + WSS tunnel fanout, live 3-server proof | the HA control-plane slice before `v1.0.0` release automation, conformance and soak |
 | **v0.14.0** (shipped, tag) | **`KP-39` static `musl` attested releases + `KP-42` soak slice + GKE join** — external lazy runtime installer, native Postgres `rustls` TLS (`--datastore-ca-file`, `sslmode`), `h3s agent --kubeconfig` for stock Kubernetes/GKE Standard `v1.34`, `--max-nodes` (`1..=192`), live GKE Standard `v1.34` join and GCE 3-server HA/TLS soak proofs (2 agents + 3 servers) | the release-artifact, TLS and soak slice before `v1.0.0` conformance |
 | **v0.15.0** (shipped, tag) | **Event-driven POIRE performance & typed kubelet FSM (`#42`, `#46`)** — `WatchHub`, SQLite WAL reader pool, Postgres pool + `LISTEN/NOTIFY` with reconnect resync, RBAC/SA/Node-ref caches, watch-driven scheduler/controllers/proxy/kubelet, `spawn_blocking` volume prep, pure typed Pod/Container FSM, CRAP/coverage ratchets across all 6 hot crates, stripped static `musl` binaries (`26.82` / `21.59 MiB`), loopback & live GCE 3-server HA/TLS soak re-proof (2 agents + 3 servers: `29.5 MiB` idle, `994/994` ops, `0` errors, Pod Ready `p50 988 ms`) | the performance, watch, and decomposition slice before `v1.0.0` conformance |
+| **v0.16.0** (shipped, tag) | **Live cert hot-reload (`#40`), `kubectl` UX, and zero handwritten CRAP `> 9.0`** — `ReloadableServerCert`/`ReloadableClientCert`, authenticated `POST /v1-h3s/renew` (`403` cross-node/non-node), atomic `0600` admin kubeconfig rewrite (root CA rotation remains manual), discovery `shortNames` + server-side `meta.k8s.io/v1` `Table` (`-o wide`), default `--cluster-dns 10.43.0.10` on native `h3s agent`, `h3s-proxy` & `gce-soak.sh` fixes, and `0` handwritten production functions `> 9.0` CRAP across all 13 crates | the cert-lifecycle, operator UX, and maintainability slice before `v1.0.0` conformance |
 | **v1.0.0** (reserved) | **M2** — conformance/50-node soak milestone: official Kubernetes conformance (`KP-41` Sonobuoy `v1.34`), 50-node soak, remaining security baseline (no Raft or read-replica auto-promotion; etcd/MySQL/Xline not implemented) | the rest of “v0.3 — HA and hardening” merged with the old “v1.0” conformance list |
 
 ### v0.9.0 — M1 subset (shipped)
@@ -1166,6 +1167,41 @@ Shipped on `e64c14c4fa9b00035a6f65fcf2ef974ed354464c`, merged in PR #71 on
 - **Not in this release:** 50-node soak, official Kubernetes conformance
   (`KP-41` Sonobuoy), cert hot-reload (`#40`), Firecracker, `libkrun`, macOS
   `h3s agent`, and `v1.0.0`.
+
+### v0.16.0 — live cert hot-reload (`#40`), `kubectl` UX & zero handwritten CRAP `> 9.0` (shipped)
+
+- **Live certificate renewal and hot-reload (`#40`):**
+  `ReloadableServerCert` and `ReloadableClientCert` in `h3s-certs` swap
+  serving TLS leaves, node client certificates, and WSS supervisor tunnel
+  identities in memory with zero restart. `h3s server` runs a background
+  expiry check (`DEFAULT_ROTATION_INTERVAL = 3600s`) and atomically rewrites
+  the admin kubeconfig (`0600`). Enrolled nodes renew live via authenticated
+  `POST /v1-h3s/renew` (`system:node:<name>`, returning `403` for non-node or
+  cross-node identities). **Boundary:** root CA private key rotation is NOT
+  automated and remains a manual maintenance procedure.
+- **Stock `kubectl` UX:** discovery serves standard `shortNames` (`po`, `svc`,
+  `no`, `cm`, `sa`, `ns`, `deploy`, `rs`, `pv`, `pvc`, `sc`, `ing`), and
+  server-side `meta.k8s.io/v1` `Table` negotiation renders `READY`, `STATUS`,
+  `RESTARTS`, `TYPE`, `CLUSTER-IP`, `EXTERNAL-IP`, `PORT(S)`, `UP-TO-DATE`,
+  `AVAILABLE`, `DATA`, `AGE`, and `-o wide` (`IP`, `NODE`, `SELECTOR`).
+- **Agent defaults and fixes:** native `h3s agent` defaults `--cluster-dns`
+  to `10.43.0.10` (`--kubeconfig` mode stays unset unless specified);
+  deterministic `h3s-proxy::Runtime::apply_snapshot` test and
+  `integration/soak/gce-soak.sh` `/tmp/youki-{src,bin}` collision fix.
+- **Workspace CRAP & coverage ledger (all 13 crates):** `0` handwritten
+  production functions `> 9.0` CRAP across the workspace; 12 of 13 crates
+  have empty `coverage` debt (`h3s-storage` retains `src/geode.rs: 0.0` and
+  `src/postgres.rs: 81.94`). Deferred exceptions: `h3s-api/src/pod_profile_gen.rs`
+  (3 generated fns), `h3s-cri/build.rs::main` (`12.0`), and
+  `h3s-storage/src/geode.rs` (3 stubs).
+- **Loopback proof (`v0.16.0`):** `h3s` and `h3s-apiserver` `cert_reload`
+  tests pass (live leaf swap, atomic kubeconfig rewrite, live agent
+  `/v1-h3s/renew`, `403` guards), and stock `kubectl v1.35.3` verifies
+  `api-resources`, `get po,svc,deploy,cm,ns`, `get pods -o wide`, and
+  `get svc -o wide`.
+- **Not in this release:** automatic CA rotation, `StatefulSet`, `Job`,
+  `DaemonSet`, `NetworkPolicy`, 50-node soak, official Kubernetes conformance
+  (`KP-41` Sonobuoy), Firecracker, `libkrun`, macOS `h3s agent`, and `v1.0.0`.
 
 ### v1.0.0 — M2 (reserved; contains the old “v0.3” and “v1.0” scopes)
 

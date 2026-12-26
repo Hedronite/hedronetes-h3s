@@ -10,7 +10,7 @@ For multi-server layouts, `h3s server --pki-dir` points every server at one shar
 
 `h3s-auth` evaluates stock `k8s-openapi` v1.34 Role, ClusterRole, RoleBinding, and ClusterRoleBinding objects supplied by the API. It denies by default, isolates namespace RoleBindings, resolves User/Group/ServiceAccount subjects, and matches exact resource names, verbs/groups/resources, `*/subresource`, and nonresource URL prefixes. A node certificate does not by itself authorize access to arbitrary objects. The Kubernetes `system:masters` break-glass group is the only built-in unrestricted identity.
 
-The executable API checkpoint now uses verified TLS identities and this RBAC evaluator for its implemented resource handlers. Complete RBAC mutation validation and privilege-escalation prevention, remaining NodeRestriction coverage, bootstrap-token exchange, bound ServiceAccount tokens, certificate renewal, and the full cluster workflow remain implementation work. The tests do not claim these capabilities are complete.
+The executable API checkpoint now uses verified TLS identities and this RBAC evaluator for its implemented resource handlers. Complete RBAC mutation validation and privilege-escalation prevention, remaining NodeRestriction coverage, bootstrap-token exchange, bound ServiceAccount tokens, root CA key rotation, and the full cluster workflow remain implementation work (leaf renewal shipped in `0.16.0`; see below). The tests do not claim these capabilities are complete.
 
 Validation includes actual rustls handshake/data exchange, foreign CA and wrong-EKU rejection, hostname verification, expiry, corrupt/key-mismatched bundle rejection, private modes, concurrent bootstrap, and scoped RBAC decisions. The compiler pin remains 1.98.1; minimum Rust support was deliberately raised to 1.88 for rcgen 0.14.10 and is checked separately.
 
@@ -36,3 +36,29 @@ expired, mismatched or insecure bundles still fail rather than being reset.
 Subsequent opens are byte-stable. This targeted repair is not general renewal
 or an expired-certificate recovery mechanism; legacy client renewal remains
 separate work. The server must restart to begin serving the repaired leaf.
+
+## Live leaf, node, and admin certificate rotation (`#40`, `0.16.0`)
+
+`h3s` `0.16.0` rotates expiring **leaf** certificates without restarting
+running servers or agents:
+
+- **Server serving & admin certs:** `h3s server` serves TLS through
+  `h3s_certs::ReloadableServerCert` and runs a background renewal loop
+  (`crates/h3s/src/cert_reload.rs`, hourly poll against
+  `h3s_certs::SERVING_RENEWAL_WINDOW`). When a serving leaf enters the renewal
+  window, it persists the renewed bundle under the PKI advisory lock and swaps
+  the live resolver in memory with zero restart and unchanged CA. When the
+  bootstrap admin leaf renews, the admin kubeconfig is atomically rewritten
+  (`0600` temp file + fsync + rename).
+- **Agent client, tunnel & serving certs:** native `h3s agent` uses
+  `h3s_certs::ReloadableClientCert` for both API HTTPS requests and WSS
+  supervisor tunnels, plus `ReloadableServerCert` for kubelet serving TLS.
+  Nodes renew client certificates live via authenticated
+  `POST /v1-h3s/renew`. The handler requires a verified
+  `system:node:<name>` client identity for the enrolled node matching the CSR
+  and returns `403` for non-node and cross-node renewal requests. In
+  `--kubeconfig` join mode, `h3s` does not run `/v1-h3s/renew`.
+- **CA private-key lifetime boundary (honest non-claim):** automatic renewal
+  covers serving, node, and admin **leaf** certificates only. It does **NOT**
+  rotate the root CA key (10-year ECDSA validity). Root CA rotation remains a
+  planned manual maintenance procedure.

@@ -3,6 +3,54 @@
 All notable changes to h3s are recorded here. The version is the git tag,
 the Cargo workspace version, and `h3s --version`.
 
+## [0.16.0] - 2026-12-26
+
+Live certificate hot-reload (`#40`), stock `kubectl` UX, and zero handwritten
+production functions `> 9.0` CRAP across all 13 workspace crates. Not Kubernetes
+conformance. Not `v1.0.0`.
+
+### Added
+
+- **Live certificate renewal & hot-reload (`#40`):** `ReloadableServerCert`
+  and `ReloadableClientCert` in `h3s-certs`, background server rotation loop
+  with atomic `0600` admin kubeconfig rewrite (`crates/h3s/src/cert_reload.rs`),
+  authenticated `POST /v1-h3s/renew` (`system:node:<name>`, `403` on
+  non-node/cross-node callers), and live agent client/tunnel/serving renewal
+  (native mode only; `--kubeconfig` mode unaffected). Root CA rotation remains
+  manual.
+- **Stock `kubectl` discovery `shortNames` & server-side `Table`:** standard
+  short names (`po`, `svc`, `no`, `cm`, `sa`, `ns`, `deploy`, `rs`, `pv`,
+  `pvc`, `sc`, `ing`) and `meta.k8s.io/v1` `Table` responses including `-o wide`
+  columns (`IP`, `NODE`, `SELECTOR`).
+- **Default native agent DNS:** `h3s agent` defaults `--cluster-dns` to
+  `10.43.0.10` in native join mode (`--kubeconfig` mode remains unset).
+
+### Changed
+
+- Workspace and internal `h3s-*` Cargo pins bumped from `0.15.0` to `0.16.0`
+  (external dependencies unchanged); `h3s --version` reports `h3s 0.16.0`.
+- Decomposed remaining handwritten `> 9.0` CRAP functions across `h3s`,
+  `h3s-api`, `h3s-apiserver`, `h3s-auth`, `h3s-certs`, `h3s-packaging`, and
+  `h3s-supervisor` so **`0` handwritten production functions `> 9.0` CRAP**
+  remain across all 13 crates (deferred: generated
+  `h3s-api/src/pod_profile_gen.rs`, `h3s-cri/build.rs::main`, and
+  `h3s-storage/src/geode.rs` stubs). 12 of 13 crates carry empty `coverage`
+  debt (`h3s-storage` keeps `src/geode.rs: 0.0` and `src/postgres.rs: 81.94`).
+- Fixed `integration/soak/gce-soak.sh` `/tmp/youki-src` & `/tmp/youki-bin`
+  collision and added a deterministic `h3s-proxy::Runtime::apply_snapshot`
+  branch test.
+- Updated `README.md`, `SPEC.md` §16, `docs/security-foundation.md`, and
+  `docs/ha-control-plane.md` with explicit CA lifetime boundaries and
+  measured `0.16.0` loopback proofs.
+
+### Verified
+
+- Loopback `#40` live cert-rotation tests pass (`h3s::cert_reload`,
+  `cert_reload::tests::server_rotation_loop_hot_swaps_tls_leaf_and_rewrites_kubeconfig`,
+  and `h3s-apiserver::cert_reload`).
+- Stock `kubectl v1.35.3` loopback proof passes (`api-resources`,
+  `get po,svc,deploy,cm,ns`, `get pods -o wide`, `get svc -o wide`).
+
 ## 0.15.0 — 2026-12-25
 
 Event-driven performance, structural decomposition, and typed kubelet FSM on 0.x.
