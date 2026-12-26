@@ -278,10 +278,14 @@ const SHORT_NAMES: &[(&str, &[&str])] = &[
     ("ServiceAccount", &["sa"]),
     ("Deployment", &["deploy"]),
     ("ReplicaSet", &["rs"]),
+    ("DaemonSet", &["ds"]),
+    ("StatefulSet", &["sts"]),
+    ("CronJob", &["cj"]),
     ("PersistentVolume", &["pv"]),
     ("PersistentVolumeClaim", &["pvc"]),
     ("StorageClass", &["sc"]),
     ("Ingress", &["ing"]),
+    ("NetworkPolicy", &["netpol"]),
 ];
 
 fn short_names(kind: &str) -> &'static [&'static str] {
@@ -378,5 +382,12 @@ mod tests {
     fn discovery_serves_apis_and_group_paths() {
         assert!(discovery("/apis").is_some());
         assert!(discovery("/apis/apps").is_some());
+        assert!(discovery("/apis/batch").is_some());
+        assert!(discovery("/apis/batch/v1").is_some());
+        assert_eq!(short_names("DaemonSet"), &["ds"]);
+        assert_eq!(short_names("StatefulSet"), &["sts"]);
+        assert_eq!(short_names("CronJob"), &["cj"]);
+        assert_eq!(short_names("NetworkPolicy"), &["netpol"]);
+        assert!(short_names("Job").is_empty());
     }
 }

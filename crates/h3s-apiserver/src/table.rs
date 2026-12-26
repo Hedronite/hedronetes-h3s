@@ -99,6 +99,58 @@ const RS_COLS: &[ColDef] = &[
     col("CONTAINERS", "string", 1, "Container names"),
     col("IMAGES", "string", 1, "Container images"),
 ];
+const DS_COLS: &[ColDef] = &[
+    col("NAME", "string", 0, "Name of the daemonset"),
+    col("DESIRED", "integer", 0, "Desired scheduled pods"),
+    col("CURRENT", "integer", 0, "Current scheduled pods"),
+    col("READY", "integer", 0, "Ready pods"),
+    col("UP-TO-DATE", "integer", 0, "Updated scheduled pods"),
+    col("AVAILABLE", "integer", 0, "Available pods"),
+    col("NODE SELECTOR", "string", 0, "Node selector labels"),
+    col("AGE", "string", 0, "Time since creation"),
+    col("CONTAINERS", "string", 1, "Container names"),
+    col("IMAGES", "string", 1, "Container images"),
+    col("SELECTOR", "string", 1, "Pod label selector"),
+];
+const STS_COLS: &[ColDef] = &[
+    col("NAME", "string", 0, "Name of the statefulset"),
+    col("READY", "string", 0, "Ready replicas over desired"),
+    col("AGE", "string", 0, "Time since creation"),
+    col("CONTAINERS", "string", 1, "Container names"),
+    col("IMAGES", "string", 1, "Container images"),
+];
+const JOB_COLS: &[ColDef] = &[
+    col("NAME", "string", 0, "Name of the job"),
+    col("STATUS", "string", 0, "Job execution state"),
+    col(
+        "COMPLETIONS",
+        "string",
+        0,
+        "Succeeded over target completions",
+    ),
+    col("DURATION", "string", 0, "Elapsed run duration"),
+    col("AGE", "string", 0, "Time since creation"),
+    col("CONTAINERS", "string", 1, "Container names"),
+    col("IMAGES", "string", 1, "Container images"),
+    col("SELECTOR", "string", 1, "Pod label selector"),
+];
+const CRONJOB_COLS: &[ColDef] = &[
+    col("NAME", "string", 0, "Name of the cronjob"),
+    col("SCHEDULE", "string", 0, "Cron schedule expression"),
+    col("TIMEZONE", "string", 0, "Schedule timezone"),
+    col("SUSPEND", "boolean", 0, "Whether scheduling is suspended"),
+    col("ACTIVE", "integer", 0, "Active job count"),
+    col("LAST SCHEDULE", "string", 0, "Age since last schedule"),
+    col("AGE", "string", 0, "Time since creation"),
+    col("CONTAINERS", "string", 1, "Container names"),
+    col("IMAGES", "string", 1, "Container images"),
+    col("SELECTOR", "string", 1, "Pod label selector"),
+];
+const NETPOL_COLS: &[ColDef] = &[
+    col("NAME", "string", 0, "Name of the networkpolicy"),
+    col("POD-SELECTOR", "string", 0, "Target pod label selector"),
+    col("AGE", "string", 0, "Time since creation"),
+];
 const SVC_COLS: &[ColDef] = &[
     col("NAME", "string", 0, "Name of the service"),
     col("TYPE", "string", 0, "Service type"),
@@ -196,6 +248,11 @@ const KIND_COLUMNS: &[(&str, &[ColDef])] = &[
     ("Node", NODE_COLS),
     ("Deployment", DEPLOY_COLS),
     ("ReplicaSet", RS_COLS),
+    ("DaemonSet", DS_COLS),
+    ("StatefulSet", STS_COLS),
+    ("Job", JOB_COLS),
+    ("CronJob", CRONJOB_COLS),
+    ("NetworkPolicy", NETPOL_COLS),
     ("Service", SVC_COLS),
     ("EndpointSlice", EPS_COLS),
     ("Namespace", NS_COLS),
@@ -414,10 +471,13 @@ fn array_len(v: &Value, path: &[&str]) -> Value {
     json!(json_at(v, path).as_array().map_or(0, Vec::len))
 }
 
+fn now_secs() -> i64 {
+    time::OffsetDateTime::now_utc().unix_timestamp()
+}
+
 fn age_cell(item: &Value) -> Value {
     let raw = json_at(item, &["metadata", "creationTimestamp"]).as_str();
-    let now = time::OffsetDateTime::now_utc().unix_timestamp();
-    json!(format_age(raw, now))
+    json!(format_age(raw, now_secs()))
 }
 
 fn format_age(timestamp: Option<&str>, now_secs: i64) -> String {
@@ -516,6 +576,11 @@ const KIND_CELLS: &[(&str, CellFn)] = &[
     ("Node", node_cells),
     ("Deployment", deployment_cells),
     ("ReplicaSet", replicaset_cells),
+    ("DaemonSet", daemonset_cells),
+    ("StatefulSet", statefulset_cells),
+    ("Job", job_cells),
+    ("CronJob", cronjob_cells),
+    ("NetworkPolicy", netpol_cells),
     ("Service", service_cells),
     ("EndpointSlice", endpointslice_cells),
     ("Ingress", ingress_cells),
@@ -630,8 +695,8 @@ fn node_cells(item: &Value) -> Vec<Value> {
     ]
 }
 
-fn container_field_csv(item: &Value, field: &str) -> String {
-    let values: Vec<&str> = json_at(item, &["spec", "template", "spec", "containers"])
+fn template_container_field_csv(item: &Value, path: &[&str], field: &str) -> String {
+    let values: Vec<&str> = json_at(item, path)
         .as_array()
         .map_or(&[][..], Vec::as_slice)
         .iter()
@@ -642,6 +707,154 @@ fn container_field_csv(item: &Value, field: &str) -> String {
     } else {
         values.join(",")
     }
+}
+
+fn container_field_csv(item: &Value, field: &str) -> String {
+    template_container_field_csv(item, &["spec", "template", "spec", "containers"], field)
+}
+
+fn daemonset_cells(item: &Value) -> Vec<Value> {
+    vec![
+        str_or(item, &["metadata", "name"], ""),
+        int_at(item, &["status", "desiredNumberScheduled"]),
+        int_at(item, &["status", "currentNumberScheduled"]),
+        int_at(item, &["status", "numberReady"]),
+        int_at(item, &["status", "updatedNumberScheduled"]),
+        int_at(item, &["status", "numberAvailable"]),
+        json!(map_kv_csv(
+            item,
+            &["spec", "template", "spec", "nodeSelector"],
+            "<none>"
+        )),
+        age_cell(item),
+        json!(container_field_csv(item, "name")),
+        json!(container_field_csv(item, "image")),
+        json!(map_kv_csv(
+            item,
+            &["spec", "selector", "matchLabels"],
+            "<none>"
+        )),
+    ]
+}
+
+fn statefulset_cells(item: &Value) -> Vec<Value> {
+    let desired = json_at(item, &["spec", "replicas"]).as_i64().unwrap_or(1);
+    let ready = json_at(item, &["status", "readyReplicas"])
+        .as_i64()
+        .unwrap_or(0);
+    vec![
+        str_or(item, &["metadata", "name"], ""),
+        json!(format!("{ready}/{desired}")),
+        age_cell(item),
+        json!(container_field_csv(item, "name")),
+        json!(container_field_csv(item, "image")),
+    ]
+}
+
+fn job_condition_true(item: &Value, cond_type: &str) -> bool {
+    json_at(item, &["status", "conditions"])
+        .as_array()
+        .is_some_and(|list| {
+            list.iter().any(|c| {
+                c.get("type").and_then(Value::as_str) == Some(cond_type)
+                    && c.get("status").and_then(Value::as_str) == Some("True")
+            })
+        })
+}
+
+fn job_status_text(item: &Value) -> &'static str {
+    if json_at(item, &["spec", "suspend"]).as_bool() == Some(true) {
+        "Suspended"
+    } else if job_condition_true(item, "Complete") {
+        "Complete"
+    } else if job_condition_true(item, "Failed") {
+        "Failed"
+    } else {
+        "Running"
+    }
+}
+
+fn job_duration_text(item: &Value, now: i64) -> String {
+    let Some(start) = json_at(item, &["status", "startTime"]).as_str() else {
+        return "<none>".to_owned();
+    };
+    let end = json_at(item, &["status", "completionTime"])
+        .as_str()
+        .and_then(parse_rfc3339_secs)
+        .unwrap_or(now);
+    format_age(Some(start), end)
+}
+
+fn job_cells(item: &Value) -> Vec<Value> {
+    let completions = json_at(item, &["spec", "completions"])
+        .as_i64()
+        .unwrap_or(1);
+    let succeeded = json_at(item, &["status", "succeeded"])
+        .as_i64()
+        .unwrap_or(0);
+    vec![
+        str_or(item, &["metadata", "name"], ""),
+        json!(job_status_text(item)),
+        json!(format!("{succeeded}/{completions}")),
+        json!(job_duration_text(item, now_secs())),
+        age_cell(item),
+        json!(container_field_csv(item, "name")),
+        json!(container_field_csv(item, "image")),
+        json!(map_kv_csv(
+            item,
+            &["spec", "selector", "matchLabels"],
+            "<none>"
+        )),
+    ]
+}
+
+fn cronjob_last_schedule(item: &Value, now: i64) -> String {
+    match json_at(item, &["status", "lastScheduleTime"]).as_str() {
+        Some(ts) => format_age(Some(ts), now),
+        None => "<none>".to_owned(),
+    }
+}
+
+fn cronjob_cells(item: &Value) -> Vec<Value> {
+    let tpl = &[
+        "spec",
+        "jobTemplate",
+        "spec",
+        "template",
+        "spec",
+        "containers",
+    ];
+    let suspend = json_at(item, &["spec", "suspend"])
+        .as_bool()
+        .unwrap_or(false);
+    vec![
+        str_or(item, &["metadata", "name"], ""),
+        str_or(item, &["spec", "schedule"], ""),
+        str_or(item, &["spec", "timeZone"], "<none>"),
+        json!(suspend),
+        array_len(item, &["status", "active"]),
+        json!(cronjob_last_schedule(item, now_secs())),
+        age_cell(item),
+        json!(template_container_field_csv(item, tpl, "name")),
+        json!(template_container_field_csv(item, tpl, "image")),
+        json!(map_kv_csv(
+            item,
+            &["spec", "jobTemplate", "spec", "selector", "matchLabels"],
+            "<none>"
+        )),
+    ]
+}
+
+fn netpol_cells(item: &Value) -> Vec<Value> {
+    vec![
+        str_or(item, &["metadata", "name"], ""),
+        json!(map_kv_csv(
+            item,
+            &["spec", "podSelector", "matchLabels"],
+            "<none>"
+        )),
+        age_cell(item),
+    ]
 }
 
 fn deployment_cells(item: &Value) -> Vec<Value> {
@@ -1287,8 +1500,8 @@ mod tests {
         let cell = age_cell(&ts);
         let text = cell.as_str().unwrap_or("");
         assert!(
-            !text.is_empty() && text.ends_with(['s', 'm', 'h', 'd']),
-            "age={cell}"
+            text.ends_with('d') && text != "0d",
+            "age={cell} should reflect elapsed days since 2023"
         );
     }
 
@@ -1311,5 +1524,114 @@ mod tests {
             "status": {"conditions": [{"type": "Ready", "status": "True"}]}
         });
         assert_eq!(node_status_text(&ready), "Ready");
+    }
+
+    /// # Panics
+    /// Panics when DaemonSet or StatefulSet table cells or column widths drift.
+    #[test]
+    fn daemonset_and_statefulset_cells_match_columns() {
+        let ds = json!({
+            "metadata": {"name": "agent"},
+            "spec": {
+                "selector": {"matchLabels": {"app": "agent"}},
+                "template": {"spec": {"nodeSelector": {"role": "worker"}, "containers": [{"name": "c", "image": "img:1"}]}}
+            },
+            "status": {"desiredNumberScheduled": 2, "currentNumberScheduled": 2, "numberReady": 1, "updatedNumberScheduled": 2, "numberAvailable": 1}
+        });
+        let ds_row = row_cells("DaemonSet", &ds);
+        assert_eq!(ds_row.len(), columns_for("DaemonSet").len(), "ds cols");
+        assert_eq!(ds_row.get(1), Some(&json!(2)), "ds desired");
+        assert_eq!(
+            ds_row.get(6),
+            Some(&json!("role=worker")),
+            "ds nodeSelector"
+        );
+        assert_eq!(ds_row.get(10), Some(&json!("app=agent")), "ds selector");
+
+        let sts = json!({
+            "metadata": {"name": "db"},
+            "spec": {"replicas": 3, "template": {"spec": {"containers": [{"name": "pg", "image": "pg:18"}]}}},
+            "status": {"readyReplicas": 2}
+        });
+        let sts_row = row_cells("StatefulSet", &sts);
+        assert_eq!(sts_row.len(), columns_for("StatefulSet").len(), "sts cols");
+        assert_eq!(sts_row.get(1), Some(&json!("2/3")), "sts ready");
+        assert_eq!(sts_row.get(3), Some(&json!("pg")), "sts containers");
+    }
+
+    /// # Panics
+    /// Panics when Job status, duration, or cells drift.
+    #[test]
+    fn job_status_duration_and_cells_cover_states() {
+        assert_eq!(
+            job_status_text(&json!({"spec": {"suspend": true}})),
+            "Suspended"
+        );
+        let complete = json!({
+            "metadata": {"name": "done"},
+            "spec": {"completions": 2, "selector": {"matchLabels": {"job": "done"}}, "template": {"spec": {"containers": [{"name": "w", "image": "w:1"}]}}},
+            "status": {"succeeded": 2, "startTime": "2025-01-01T00:00:00Z", "completionTime": "2025-01-01T00:01:30Z", "conditions": [{"type": "Complete", "status": "True"}]}
+        });
+        let row = row_cells("Job", &complete);
+        assert_eq!(row.len(), columns_for("Job").len(), "job cols");
+        assert_eq!(row.get(1), Some(&json!("Complete")), "job status");
+        assert_eq!(row.get(2), Some(&json!("2/2")), "job completions");
+        assert_eq!(row.get(3), Some(&json!("1m")), "job duration");
+        assert_eq!(
+            job_status_text(
+                &json!({"status": {"conditions": [{"type": "Failed", "status": "True"}]}})
+            ),
+            "Failed"
+        );
+        assert_eq!(job_status_text(&json!({})), "Running");
+        assert_eq!(
+            job_status_text(&json!({"spec": {"suspend": false}})),
+            "Running"
+        );
+        assert_eq!(
+            job_status_text(
+                &json!({"status": {"conditions": [{"type": "Complete", "status": "False"}]}})
+            ),
+            "Running"
+        );
+        assert_eq!(
+            job_status_text(
+                &json!({"status": {"conditions": [{"type": "Other", "status": "True"}]}})
+            ),
+            "Running"
+        );
+        assert_eq!(job_duration_text(&json!({}), 100), "<none>");
+    }
+
+    /// # Panics
+    /// Panics when CronJob or NetworkPolicy cells drift.
+    #[test]
+    fn cronjob_and_netpol_cells_match_columns() {
+        let cj = json!({
+            "metadata": {"name": "nightly"},
+            "spec": {
+                "schedule": "0 2 * * *",
+                "timeZone": "UTC",
+                "suspend": true,
+                "jobTemplate": {"spec": {"selector": {"matchLabels": {"j": "n"}}, "template": {"spec": {"containers": [{"name": "t", "image": "t:1"}]}}}}
+            },
+            "status": {"active": [{}], "lastScheduleTime": "2025-01-01T02:00:00Z"}
+        });
+        let cj_row = row_cells("CronJob", &cj);
+        assert_eq!(cj_row.len(), columns_for("CronJob").len(), "cj cols");
+        assert_eq!(cj_row.get(2), Some(&json!("UTC")), "cj tz");
+        assert_eq!(cj_row.get(3), Some(&json!(true)), "cj suspend");
+        assert_eq!(cj_row.get(4), Some(&json!(1)), "cj active");
+        assert_eq!(cronjob_last_schedule(&json!({}), 100), "<none>");
+        assert_eq!(cronjob_last_schedule(&cj, 1_735_696_810), "10s");
+
+        let np = json!({"metadata": {"name": "deny"}, "spec": {"podSelector": {"matchLabels": {"app": "api"}}}});
+        let np_row = row_cells("NetworkPolicy", &np);
+        assert_eq!(np_row.len(), columns_for("NetworkPolicy").len(), "np cols");
+        assert_eq!(np_row.get(1), Some(&json!("app=api")), "np selector");
+        assert_eq!(
+            row_cells("NetworkPolicy", &json!({"metadata": {"name": "all"}})).get(1),
+            Some(&json!("<none>"))
+        );
     }
 }

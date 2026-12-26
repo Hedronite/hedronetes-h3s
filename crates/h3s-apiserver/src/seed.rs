@@ -67,7 +67,9 @@ pub(crate) async fn cluster(api: &Api) -> Result {
                 {"apiGroups":[""],"resources":["configmaps"],"verbs":["get","watch","update"],"resourceNames":["kube-root-ca.crt"]},
                 {"apiGroups":[""],"resources":["serviceaccounts","configmaps"],"verbs":["create"]},
                 {"apiGroups":[""],"resources":["pods","services","configmaps","secrets","serviceaccounts"],"verbs":["list","delete"]},
-                {"apiGroups":["apps"],"resources":["deployments","replicasets"],"verbs":["list","delete"]},
+                {"apiGroups":["apps"],"resources":["deployments","replicasets","daemonsets","statefulsets"],"verbs":["list","delete"]},
+                {"apiGroups":["batch"],"resources":["jobs","cronjobs"],"verbs":["list","delete"]},
+                {"apiGroups":["networking.k8s.io"],"resources":["networkpolicies"],"verbs":["list","delete"]},
                 {"apiGroups":["discovery.k8s.io"],"resources":["endpointslices"],"verbs":["list","delete"]},
                 {"apiGroups":["rbac.authorization.k8s.io"],"resources":["roles","rolebindings"],"verbs":["list","delete"]},
                 {"apiGroups":["coordination.k8s.io"],"resources":["leases"],"verbs":["list","delete"]}
@@ -129,11 +131,59 @@ pub(crate) async fn cluster(api: &Api) -> Result {
             ]),
         ),
         (
+            "h3s-daemonset-controller",
+            "system:h3s:daemonset-controller",
+            json!([
+                {"apiGroups":["apps"],"resources":["daemonsets"],"verbs":["get","list","watch","update"]},
+                {"apiGroups":["apps"],"resources":["daemonsets/status"],"verbs":["update"]},
+                {"apiGroups":[""],"resources":["nodes"],"verbs":["get","list","watch"]},
+                {"apiGroups":[""],"resources":["pods"],"verbs":["get","list","watch","create","delete","update"]}
+            ]),
+        ),
+        (
+            "h3s-statefulset-controller",
+            "system:h3s:statefulset-controller",
+            json!([
+                {"apiGroups":["apps"],"resources":["statefulsets"],"verbs":["get","list","watch","update"]},
+                {"apiGroups":["apps"],"resources":["statefulsets/status"],"verbs":["update"]},
+                {"apiGroups":[""],"resources":["pods"],"verbs":["get","list","watch","create","delete","update"]},
+                {"apiGroups":[""],"resources":["persistentvolumeclaims"],"verbs":["get","list","watch","create","delete"]}
+            ]),
+        ),
+        (
+            "h3s-job-controller",
+            "system:h3s:job-controller",
+            json!([
+                {"apiGroups":["batch"],"resources":["jobs"],"verbs":["get","list","watch","update","delete"]},
+                {"apiGroups":["batch"],"resources":["jobs/status"],"verbs":["update"]},
+                {"apiGroups":[""],"resources":["pods"],"verbs":["get","list","watch","create","delete","update"]}
+            ]),
+        ),
+        (
+            "h3s-cronjob-controller",
+            "system:h3s:cronjob-controller",
+            json!([
+                {"apiGroups":["batch"],"resources":["cronjobs"],"verbs":["get","list","watch","update"]},
+                {"apiGroups":["batch"],"resources":["cronjobs/status"],"verbs":["update"]},
+                {"apiGroups":["batch"],"resources":["jobs"],"verbs":["get","list","watch","create","delete"]}
+            ]),
+        ),
+        (
+            "h3s-coredns-controller",
+            "system:h3s:coredns-controller",
+            json!([
+                {"apiGroups":[""],"resources":["serviceaccounts","configmaps","services"],"verbs":["get","list","watch","create","update"]},
+                {"apiGroups":["apps"],"resources":["deployments"],"verbs":["get","list","watch","create","update"]},
+                {"apiGroups":["rbac.authorization.k8s.io"],"resources":["clusterroles","clusterrolebindings"],"verbs":["get","list","watch","create","update"]}
+            ]),
+        ),
+        (
             "h3s-workload-gc",
             "system:h3s:workload-gc",
             json!([
-                {"apiGroups":["apps"],"resources":["deployments","replicasets"],"verbs":["get","list","watch"]},
+                {"apiGroups":["apps"],"resources":["deployments","replicasets","daemonsets","statefulsets"],"verbs":["get","list","watch"]},
                 {"apiGroups":["apps"],"resources":["replicasets"],"verbs":["delete"]},
+                {"apiGroups":["batch"],"resources":["jobs","cronjobs"],"verbs":["get","list","watch","delete"]},
                 {"apiGroups":[""],"resources":["pods"],"verbs":["list","watch","delete"]}
             ]),
         ),

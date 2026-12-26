@@ -149,7 +149,7 @@ async fn get_with_accept(s: &Server, path: &str, accept: &str) -> (u16, Value) {
     )
 }
 
-fn expected_short_names() -> [(&'static str, &'static [&'static str]); 20] {
+fn expected_short_names() -> [(&'static str, &'static [&'static str]); 25] {
     [
         ("Namespace", &["ns"]),
         ("ConfigMap", &["cm"]),
@@ -159,6 +159,11 @@ fn expected_short_names() -> [(&'static str, &'static [&'static str]); 20] {
         ("ServiceAccount", &["sa"]),
         ("Deployment", &["deploy"]),
         ("ReplicaSet", &["rs"]),
+        ("DaemonSet", &["ds"]),
+        ("StatefulSet", &["sts"]),
+        ("Job", &[]),
+        ("CronJob", &["cj"]),
+        ("NetworkPolicy", &["netpol"]),
         ("PersistentVolume", &["pv"]),
         ("PersistentVolumeClaim", &["pvc"]),
         ("StorageClass", &["sc"]),
@@ -206,6 +211,7 @@ async fn discovery_advertises_standard_short_names_only_for_shipped_kinds() {
     for path in [
         "/api/v1",
         "/apis/apps/v1",
+        "/apis/batch/v1",
         "/apis/discovery.k8s.io/v1",
         "/apis/coordination.k8s.io/v1",
         "/apis/rbac.authorization.k8s.io/v1",
