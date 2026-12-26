@@ -34,6 +34,7 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 h3s-scheduler = { path = "../h3s-scheduler", version = "0.15.0" }
 hostname = "0.4"
+time = { version = "0.3", features = ["formatting"] }
 h3s-api = { path = "../h3s-api", version = "0.15.0" }
 kube.workspace = true
 

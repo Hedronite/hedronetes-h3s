@@ -2,17 +2,16 @@
   "version": 2,
   "crate": "h3s",
   "functions": {
-    "src/main.rs::rotate_token": 8.087791495198903,
-    "src/main.rs::run_server": 2060.1575314689308
+    "src/main.rs::rotate_token": 8.087791495198903
   },
   "coverage": {},
   "lints": {
-    "src/main.rs::clippy::clone_on_ref_ptr": 7,
+    "src/main.rs::clippy::clone_on_ref_ptr": 3,
     "src/main.rs::clippy::indexing_slicing": 2,
     "src/main.rs::clippy::let_underscore_must_use": 4,
     "src/main.rs::clippy::needless_pass_by_value": 4,
     "src/main.rs::clippy::panic": 3,
-    "src/main.rs::clippy::too_many_lines": 3,
+    "src/main.rs::clippy::too_many_lines": 1,
     "tests/durability.rs::clippy::indexing_slicing": 2,
     "tests/durability.rs::clippy::let_underscore_must_use": 1,
     "tests/durability.rs::clippy::too_many_lines": 1,

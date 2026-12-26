@@ -7,21 +7,23 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 mod agent_servers;
 mod backup;
+mod cert_reload;
 mod config;
 mod kubeconfig;
 mod leader;
 mod local_node;
 mod observe;
 mod runtime_inspect;
+mod server;
 
 const LONG_VERSION: &str = concat!(
     env!("CARGO_PKG_VERSION"),
     "\nKubernetes 1.34\nyouki 0.7.0-h3s.1\ncontainerd 2.3.5"
 );
 pub(crate) const DEFAULT_CONFIG: &str = "/etc/hedronetes/config.yaml";
-const ADMIN_PORT_OFFSET: u16 = 1;
+pub(crate) const ADMIN_PORT_OFFSET: u16 = 1;
 /// Revisions of MVCC history kept behind the head; see `Storage::maintain`.
-const GC_WINDOW: h3s_storage::ResourceVersion = 1024;
+pub(crate) const GC_WINDOW: h3s_storage::ResourceVersion = 1024;
 const GC_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60);
 pub(crate) static SUPERVISOR_RESTARTS: AtomicU64 = AtomicU64::new(0);
 
@@ -131,7 +133,7 @@ fn parse_store(value: &str) -> Result<String, String> {
 
 /// Server configuration; runtime data is isolated from companion stores.
 #[derive(Debug, Args)]
-struct ServerArgs {
+pub(crate) struct ServerArgs {
     /// Read flat or server-scoped YAML before applying command-line overrides.
     #[arg(long, value_name = "FILE")]
     _config: Option<std::path::PathBuf>,
@@ -224,13 +226,13 @@ struct ServerArgs {
 }
 
 impl ServerArgs {
-    fn pki_directory(&self, server_dir: &std::path::Path) -> std::path::PathBuf {
+    pub(crate) fn pki_directory(&self, server_dir: &std::path::Path) -> std::path::PathBuf {
         self.pki_dir
             .clone()
             .unwrap_or_else(|| server_dir.join("tls"))
     }
 
-    fn agent_config(
+    pub(crate) fn agent_config(
         &self,
         endpoint: String,
         ca_file: std::path::PathBuf,
@@ -382,7 +384,9 @@ pub(crate) fn input_error(message: impl Into<String>) -> std::io::Error {
     std::io::Error::new(std::io::ErrorKind::InvalidInput, message.into())
 }
 
-fn postgres_endpoint<'a>(
+/// # Errors
+/// Returns an error when postgres storage lacks a datastore endpoint.
+pub(crate) fn postgres_endpoint<'a>(
     store: &str,
     endpoint: Option<&'a str>,
 ) -> Result<Option<&'a str>, std::io::Error> {
@@ -400,7 +404,7 @@ fn postgres_endpoint<'a>(
     Ok(Some(endpoint))
 }
 
-fn postgres_secrets_dir(endpoint: &str) -> std::path::PathBuf {
+pub(crate) fn postgres_secrets_dir(endpoint: &str) -> std::path::PathBuf {
     std::env::temp_dir()
         .join("h3s-postgres-secrets")
         .join(hex_digest(endpoint))
@@ -466,7 +470,10 @@ impl rustls::client::danger::ServerCertVerifier for BootstrapVerifier {
 }
 
 /// Validate the `--disable` list. Only shipped add-ons may be turned off.
-fn parse_addons(disabled: &[String]) -> std::result::Result<(bool, bool), String> {
+///
+/// # Errors
+/// Returns an error when an unknown add-on name is passed.
+pub(crate) fn parse_addons(disabled: &[String]) -> std::result::Result<(bool, bool), String> {
     let mut traefik = true;
     let mut servicelb = true;
     for name in disabled {
@@ -502,216 +509,10 @@ async fn maintain_forever(
     }
 }
 
-async fn run_server(args: ServerArgs) -> RunResult {
-    let node = local_node::resolve(
-        args.disable_agent,
-        args.node_name.as_deref(),
-        args.node_ip,
-        args.bind_address,
-    )?;
-    let cluster_dns = resolve_cluster_dns(args.cluster_dns, false, &args.cluster_domain)?;
-    let server_dir = args.data_dir.join("server");
-    let mut sans = vec![
-        "localhost".into(),
-        "127.0.0.1".into(),
-        "kubernetes".into(),
-        "kubernetes.default".into(),
-        "kubernetes.default.svc".into(),
-        "kubernetes.default.svc.cluster.local".into(),
-        "10.43.0.1".into(),
-    ];
-    if cluster_dns.is_some() {
-        sans.push(format!("kubernetes.default.svc.{}", args.cluster_domain));
-    }
-    if !args.bind_address.is_unspecified() {
-        sans.push(args.bind_address.to_string());
-    }
-    if args.bind_address.is_ipv6() {
-        sans.push("::1".into());
-    }
-    sans.extend(args.tls_san.clone());
-    sans.sort();
-    sans.dedup();
-    let tls_dir = args.pki_directory(&server_dir);
-    h3s_certs::ClusterPki::renew_serving_certificate_if_expiring(&tls_dir, &sans)?;
-    let pki = std::sync::Arc::new(h3s_certs::ClusterPki::open_or_create(&tls_dir, &sans)?);
-    let token = config::read_token(
-        args.token.as_ref(),
-        args.token_file.as_deref(),
-        Some((&server_dir, pki.ca_pem())),
-    )?
-    .expect("server token generated");
-    let ca_file = server_dir.join("ca.crt");
-    ensure_ca_export(&ca_file, pki.ca_pem())?;
-    ensure_ca_export(&tls_dir.join("ca.crt"), pki.ca_pem())?;
-    let db_dir = server_dir.join("db");
-    let _registry_lock = if args.store == h3s_storage::SqliteStore::DEFAULT_BACKEND {
-        let mut builder = std::fs::DirBuilder::new();
-        builder.recursive(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::DirBuilderExt;
-            builder.mode(0o700);
-        }
-        builder.create(&db_dir)?;
-        let metadata = std::fs::symlink_metadata(&db_dir)?;
-        if !metadata.is_dir() || metadata.file_type().is_symlink() {
-            return Err("registry directory must not be a symlink".into());
-        }
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            if metadata.permissions().mode() & 0o077 != 0 {
-                return Err("registry directory requires mode 0700".into());
-            }
-        }
-        Some(
-            h3s_certs::private::exclusive_process_lock(&db_dir.join(".registry.lock")).map_err(
-                |error| {
-                    format!(
-                        "registry {} is locked by another h3s server: {error}",
-                        db_dir.display()
-                    )
-                },
-            )?,
-        )
-    } else {
-        None
-    };
-    let postgres_endpoint = postgres_endpoint(&args.store, args.datastore_endpoint.as_deref())?;
-    let secrets_dir = postgres_endpoint
-        .map(postgres_secrets_dir)
-        .unwrap_or_else(|| server_dir.join("secrets"));
-    let geode = if args.secrets_encryption {
-        let mut candidates: Vec<std::path::PathBuf> = Vec::new();
-        if let Some(paths) = std::env::var_os("PATH") {
-            for dir in std::env::split_paths(&paths) {
-                candidates.push(dir.join("geode"));
-            }
-        }
-        if let Some(home) = std::env::var_os("HOME") {
-            candidates.push(std::path::PathBuf::from(home).join(".cargo/bin/geode"));
-        }
-        let binary = candidates
-            .into_iter()
-            .find(|path| path.is_file())
-            .ok_or_else(|| input_error("--secrets-encryption requires the geode binary on PATH"))?;
-        Some(h3s_storage::GeodeSealer::create(binary, secrets_dir)?)
-    } else {
-        None
-    };
-    let store: std::sync::Arc<dyn h3s_storage::Storage> = match args.store.as_str() {
-        "postgres" => {
-            let endpoint =
-                postgres_endpoint.expect("postgres endpoint validated before opening store");
-            let store = h3s_storage::PostgresStore::open_with_tls(
-                endpoint,
-                args.datastore_ca_file.as_deref(),
-            )
-            .await?;
-            match geode {
-                Some(sealer) => std::sync::Arc::new(store.with_secrets_sealer(sealer)),
-                None => std::sync::Arc::new(store),
-            }
-        }
-        "sqlite" | "memory" => {
-            let store =
-                h3s_storage::SqliteStore::open_backend(&args.store, db_dir.join("h3s.db")).await?;
-            match geode {
-                Some(sealer) => std::sync::Arc::new(store.with_secrets_sealer(sealer)),
-                None => std::sync::Arc::new(store),
-            }
-        }
-        _ => unreachable!("clap store parser admits only supported backends"),
-    };
-    // Bound the MVCC log before the API serves. A store error fails start.
-    store.maintain(GC_WINDOW).await?;
-    let api = h3s_apiserver::Api::new(store.clone())
-        .await?
-        .with_max_nodes(usize::from(args.max_nodes))
-        .with_node_cidrs(&args.cluster_cidr, args.node_cidr_mask_size)
-        .await?
-        .with_bootstrap(pki.clone(), &token)?;
-    let listener =
-        tokio::net::TcpListener::bind((args.bind_address, args.https_listen_port)).await?;
-    let local = listener.local_addr()?;
-    let admin_port = match args.observability_port {
-        Some(port) => port,
-        None => local
-            .port()
-            .checked_add(ADMIN_PORT_OFFSET)
-            .ok_or_else(|| input_error("HTTPS listen port leaves no observability port"))?,
-    };
-    let observe_listener = tokio::net::TcpListener::bind((args.bind_address, admin_port)).await?;
-    let observe_local = observe_listener.local_addr()?;
-    let connect_ip = if args.bind_address.is_unspecified() {
-        if args.bind_address.is_ipv6() {
-            std::net::Ipv6Addr::LOCALHOST.into()
-        } else {
-            std::net::Ipv4Addr::LOCALHOST.into()
-        }
-    } else {
-        args.bind_address
-    };
-    let endpoint = format!(
-        "https://{}",
-        std::net::SocketAddr::new(connect_ip, local.port())
-    );
-    let (traefik_on, servicelb_on) =
-        parse_addons(&args.disable).map_err(|message| input_error(&message))?;
-    let config = pki.kubeconfig(&endpoint, pki.admin())?;
-    kubeconfig::write_kubeconfig(&args.write_kubeconfig, &config)?;
-    tracing::info!(
-        api = %format!("https://{local}"),
-        metrics = %format!("http://{observe_local}/metrics"),
-        kubeconfig = %args.write_kubeconfig.display(),
-        store = %args.store,
-        "h3s server listening"
-    );
-    let observe = tokio::spawn(observe::serve_observability(observe_listener, api.clone()));
-    let shutdown = tokio_util::sync::CancellationToken::new();
-    let signals = tokio::spawn(leader::watch_shutdown(shutdown.clone()));
-    let leader_task = tokio::spawn(leader::run(
-        leader::LeaderConfig {
-            pki: std::sync::Arc::clone(&pki),
-            endpoint: endpoint.clone(),
-            node_name: node.as_ref().map(|(name, _)| name.clone()),
-            servicelb: servicelb_on,
-            traefik: traefik_on.then_some((connect_ip, args.traefik_http_port)),
-            store: std::sync::Arc::clone(&store),
-            timing: leader::Timing::default(),
-        },
-        shutdown.clone(),
-    ));
-    let server = h3s_apiserver::serve(
-        listener,
-        pki.server_config()?,
-        api.router(),
-        leader::server_shutdown(shutdown.clone(), leader_task),
-    );
-    // The local embedded agent is active-active and supervised on every server.
-    let mut children = tokio::task::JoinSet::new();
-    // Enrollment is polled alongside serving: awaiting it before the API is
-    // driven would deadlock this process against its own TLS listener. The
-    // agent may die and come back; the API does not follow it down.
-    if let Some(node) = node {
-        let config = args.agent_config(endpoint, ca_file, node, token, cluster_dns);
-        children.spawn(supervise("local agent", move || {
-            run_native_agent(config.clone())
-        }));
-    }
-    // API shutdown waits for leader children to stop and release the Lease.
-    server.await?;
-    observe.abort();
-    signals.abort();
-    shutdown.cancel();
-    children.abort_all();
-    Ok(())
-}
 /// Copied from the kubelet tunnel loop: a child that returns or fails is
 /// restarted after a delay that doubles up to 30s and resets once a run has
 /// stayed up for a minute. Nothing a child does ends the process.
-async fn supervise<F, Fut, E>(name: &'static str, mut start: F)
+pub(crate) async fn supervise<F, Fut, E>(name: &'static str, mut start: F)
 where
     F: FnMut() -> Fut,
     Fut: std::future::Future<Output = Result<(), E>>,
@@ -766,7 +567,7 @@ fn export_ca_result(
 ///
 /// # Errors
 /// Returns existence, read, write or mismatch failures.
-fn ensure_ca_export(path: &std::path::Path, ca_pem: &str) -> RunResult {
+pub(crate) fn ensure_ca_export(path: &std::path::Path, ca_pem: &str) -> RunResult {
     let expected = ca_pem.as_bytes();
     if path.try_exists()? {
         return verify_ca_export(path, expected);
@@ -836,7 +637,7 @@ const DEFAULT_CLUSTER_DNS: std::net::Ipv4Addr = std::net::Ipv4Addr::new(10, 43, 
 ///
 /// # Errors
 /// Returns an error for an invalid cluster DNS IP or domain.
-fn resolve_cluster_dns(
+pub(crate) fn resolve_cluster_dns(
     explicit: Option<std::net::Ipv4Addr>,
     kubeconfig_mode: bool,
     domain: &str,
@@ -938,7 +739,8 @@ fn kubeconfig_agent_config(
         token_audience: args.token_audience.clone(),
     }
 }
-async fn run_native_agent(config: h3s_kubelet::Config) -> RunResult {
+/// # Errors
+pub(crate) async fn run_native_agent(config: h3s_kubelet::Config) -> RunResult {
     let agent = h3s_kubelet::Agent::connect(config).await?;
     tracing::info!("h3s agent enrolled; Node readiness follows configured runtime health");
     agent.run().await?;
@@ -946,7 +748,7 @@ async fn run_native_agent(config: h3s_kubelet::Config) -> RunResult {
 }
 async fn run_command(command: Command) -> RunResult {
     match command {
-        Command::Server(args) => run_server(args).await,
+        Command::Server(args) => server::run(args).await,
         Command::Agent(args) => run_agent(args).await,
         Command::RuntimeInfo(args) => {
             runtime_inspect::runtime_info(&args.container_runtime_endpoint).await
@@ -969,7 +771,7 @@ async fn main() {
     init_tracing(command_log_format(&command));
     let result = match command {
         Multicall::H3s(cli) => run_command(cli.command).await,
-        Multicall::Server(args) => run_server(args).await,
+        Multicall::Server(args) => server::run(args).await,
         Multicall::Agent(args) => run_agent(args).await,
         Multicall::RuntimeInfo(args) => {
             runtime_inspect::runtime_info(&args.container_runtime_endpoint).await
@@ -1358,7 +1160,7 @@ mod tests {
         else {
             return;
         };
-        let error = run_server(args).await.expect_err("postgres open failure");
+        let error = server::run(args).await.expect_err("postgres open failure");
         let text = error.to_string();
         assert!(text.contains("postgres connect"), "error: {text}");
     }

@@ -1022,11 +1022,47 @@ impl Agent {
         );
         Ok((listener, target))
     }
+    /// Run one client and serving cert renewal pass in `JoinMode::H3s`.
+    async fn renew_certs_once(
+        &self,
+        serving_resolver: &h3s_certs::ReloadableServerCert,
+        window: time::Duration,
+    ) {
+        use std::io::Write;
+        if let Err(error) = self.renew_client_cert_if_expiring(window).await {
+            drop(writeln!(
+                std::io::stderr(),
+                "h3s agent {}: client cert renewal: {error}; retrying",
+                self.name
+            ));
+        }
+        if let Err(error) = self
+            .renew_serving_cert_if_expiring(serving_resolver, window)
+            .await
+        {
+            drop(writeln!(
+                std::io::stderr(),
+                "h3s agent {}: serving cert renewal: {error}; retrying",
+                self.name
+            ));
+        }
+    }
+    async fn cert_renewal_loop(&self, serving_resolver: h3s_certs::ReloadableServerCert) {
+        let mut interval = tokio::time::interval(Duration::from_secs(3600));
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        interval.tick().await;
+        loop {
+            interval.tick().await;
+            self.renew_certs_once(&serving_resolver, h3s_certs::SERVING_RENEWAL_WINDOW)
+                .await;
+        }
+    }
     /// # Errors
     async fn serve_h3s(
         &self,
         listener: tokio::net::TcpListener,
         tls: rustls::ServerConfig,
+        serving_resolver: h3s_certs::ReloadableServerCert,
         target: std::net::SocketAddr,
     ) -> Result<()> {
         let serving = service::serve(
@@ -1039,6 +1075,7 @@ impl Agent {
         let heartbeats = self.heartbeat_loop();
         let workloads = self.workload_loop();
         let proxy = self.proxy_loop();
+        let renewal = self.cert_renewal_loop(serving_resolver);
         let tunnel = async {
             h3s_supervisor::run_workers(&self.tunnel_urls, Arc::clone(&self.tunnel_tls), target)
                 .await;
@@ -1049,6 +1086,7 @@ impl Agent {
             _ = tokio::signal::ctrl_c() => Ok(()),
             result = serving => result,
             _ = heartbeats => Ok(()),
+            _ = renewal => Ok(()),
             _ = tunnel => Ok(()),
             _ = workloads => Ok(()),
             result = proxy => result,
@@ -1131,9 +1169,10 @@ impl Agent {
         if self.join_mode == JoinMode::Kubeconfig {
             return self.run_kubeconfig().await;
         }
-        let (tls, _serving_resolver) = service::configuration_with_resolver(self).await?;
+        let (tls, serving_resolver) = service::configuration_with_resolver(self).await?;
         let (listener, target) = self.bind_kubelet_listener().await?;
-        self.serve_h3s(listener, tls, target).await
+        self.serve_h3s(listener, tls, serving_resolver, target)
+            .await
     }
     /// Stock Kubernetes / GKE mode: no serving cert, loopback kubelet or tunnel.
     ///
@@ -2483,7 +2522,12 @@ connection: close
         assert_eq!(agent.observe_readiness().await.reason, "RuntimeNotReady");
         let (listener, target) = agent.bind_kubelet_listener().await.expect("bind");
         let tls = pki.server_config().expect("tls");
-        assert!(agent.serve_h3s(listener, tls, target).await.is_err());
+        let resolver =
+            h3s_certs::ReloadableServerCert::from_identity(pki.server()).expect("resolver");
+        assert!(agent
+            .serve_h3s(listener, tls, resolver, target)
+            .await
+            .is_err());
         let ep = format!("unix://{}", sock.display());
         agent.runtime = Some(Arc::new(
             runtime::Runtime::new(ep, dir.path().join("pki"), None, "runc".into()).expect("rt"),
@@ -2510,6 +2554,33 @@ connection: close
             .await
             .expect("kubeconfig noop");
         assert!(!rotated, "kubeconfig mode never calls /v1-h3s/renew");
+    }
+    /// # Panics
+    /// Panics when renew_certs_once fails to rotate an expiring client identity.
+    #[tokio::test]
+    async fn renew_certs_once_rotates_client_identity() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (agent, _resolver, s1, s2, task) = renew_fixture(dir.path()).await;
+        let pki = h3s_certs::ClusterPki::open_or_create(
+            &dir.path().join("pki"),
+            &["localhost".to_owned(), "127.0.0.1".to_owned()],
+        )
+        .expect("pki");
+        let srv_resolver =
+            h3s_certs::ReloadableServerCert::from_identity(pki.server()).expect("srv resolver");
+        agent
+            .renew_certs_once(&srv_resolver, time::Duration::days(400))
+            .await;
+        let raw = std::fs::read(agent.agent_dir.join("identity.json")).expect("read id");
+        let after: Enrollment = serde_json::from_slice(&raw).expect("parse id");
+        let cert = after.certificate_pem.expect("cert pem");
+        let serial = Identity::from_pem(cert, after.private_key_pem)
+            .expect("id")
+            .serial_number()
+            .expect("serial");
+        assert_ne!(serial, s1, "client serial must rotate");
+        assert_eq!(serial, s2, "client serial matches renewed cert");
+        task.abort();
     }
 
     /// # Panics
