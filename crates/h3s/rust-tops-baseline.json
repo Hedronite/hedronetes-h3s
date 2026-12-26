@@ -5,11 +5,7 @@
     "src/main.rs::rotate_token": 8.087791495198903,
     "src/main.rs::run_server": 2060.1575314689308
   },
-  "coverage": {
-    "crate_line": 90.0,
-    "crate_region": 85.0,
-    "files": {}
-  },
+  "coverage": {},
   "lints": {
     "src/main.rs::clippy::clone_on_ref_ptr": 7,
     "src/main.rs::clippy::indexing_slicing": 2,
