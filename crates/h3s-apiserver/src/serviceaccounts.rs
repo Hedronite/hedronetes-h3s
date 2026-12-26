@@ -250,3 +250,33 @@ fn validate_secret_references(spec: &Value, account: &Value) -> Result<()> {
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::stored;
+
+    /// # Panics
+    /// Panics if active or terminating ServiceAccount checks differ.
+    #[test]
+    fn ensure_account_active_accepts_live_and_rejects_terminating() {
+        let sa_key = key("/registry/serviceaccounts/default/app".into());
+        assert!(sa_key.is_ok(), "key");
+        let Ok(sa_key) = sa_key else { return };
+        let live = stored(sa_key.clone(), &json!({"metadata": {"name": "app"}}));
+        assert!(live.is_ok(), "live stored");
+        let Ok(live) = live else { return };
+        assert!(ensure_account_active(live).is_ok(), "live account allowed");
+        let term = stored(
+            sa_key,
+            &json!({"metadata": {"name": "app", "deletionTimestamp": "2026-01-01T00:00:00Z"}}),
+        );
+        assert!(term.is_ok(), "term stored");
+        let Ok(term) = term else { return };
+        assert_eq!(
+            ensure_account_active(term).err().map(|f| f.code),
+            Some(403),
+            "terminating account rejected"
+        );
+    }
+}

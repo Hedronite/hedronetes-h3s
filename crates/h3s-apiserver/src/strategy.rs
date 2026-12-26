@@ -1519,4 +1519,97 @@ mod tests {
         assert!(validate_port_name(&json!({"name":"bad name"}), true, &mut names).is_err());
         assert!(validate_port_name(&json!({"name":""}), false, &mut names).is_ok());
     }
+
+    /// # Panics
+    /// Panics if claim validation or immutability checks differ.
+    #[test]
+    fn claim_and_update_helpers_enforce_immutability_and_size() {
+        let mut spec = json!({"accessModes": ["ReadWriteOnce"], "resources": {"requests": {"storage": "1Gi"}}});
+        assert_eq!(
+            validate_claim_spec(&mut spec).ok(),
+            Some(1_073_741_824),
+            "valid claim spec"
+        );
+        assert!(claim(&mut spec, None).is_ok(), "create ok");
+        let old_same = json!({"volumeMode": "Filesystem", "accessModes": ["ReadWriteOnce"], "resources": {"requests": {"storage": "1Gi"}}, "volumeName": "pv1"});
+        let changed_sc = json!({"volumeMode": "Filesystem", "storageClassName": "other", "accessModes": ["ReadWriteOnce"], "resources": {"requests": {"storage": "1Gi"}}});
+        assert!(
+            check_claim_immutable_fields(&changed_sc, &old_same).is_err(),
+            "class immutable"
+        );
+        assert!(
+            check_claim_update(&spec, &old_same, 1024).is_err(),
+            "shrink rejected"
+        );
+        assert!(
+            check_claim_update(&spec, &old_same, 1_073_741_824).is_err(),
+            "volumeName immutable"
+        );
+        let same_vol = json!({"volumeMode": "Filesystem", "accessModes": ["ReadWriteOnce"], "resources": {"requests": {"storage": "1Gi"}}, "volumeName": "pv1"});
+        assert!(
+            check_claim_update(&same_vol, &old_same, 1_073_741_824).is_ok(),
+            "equal size & vol ok"
+        );
+        assert!(check_claim_update(&json!({"accessModes": ["ReadWriteOnce"], "volumeName": ""}), &json!({"accessModes": ["ReadWriteOnce"], "resources": {"requests": {"storage": "1Gi"}}, "volumeName": ""}), 1_073_741_824).is_ok(), "empty volName ok");
+    }
+
+    /// # Panics
+    /// Panics if PersistentVolume mode or local path checks differ.
+    #[test]
+    fn volume_helpers_reject_hostpath_traversal_and_bad_modes() {
+        let mut bad_mode = json!({"volumeMode": "Block", "accessModes": ["ReadWriteOnce"]});
+        assert!(
+            validate_volume_modes(&mut bad_mode).is_err(),
+            "Block rejected"
+        );
+        assert!(
+            validate_local_volume_path(
+                &json!({"hostPath": {"path": "/x"}, "local": {"path": "/var/lib/custom-pv"}})
+            )
+            .is_err(),
+            "hostPath rejected"
+        );
+        assert!(
+            validate_local_volume_path(&json!({"local": {"path": "/tmp/../etc"}})).is_err(),
+            ".. rejected"
+        );
+        assert!(
+            validate_local_volume_path(
+                &json!({"local": {"path": "/var/lib/hedronetes/local-path"}})
+            )
+            .is_err(),
+            "owned dir rejected"
+        );
+        assert!(
+            validate_local_volume_path(&json!({"local": {"path": "/var/lib/custom-pv"}})).is_ok(),
+            "custom path ok"
+        );
+    }
+
+    /// # Panics
+    /// Panics if EndpointSlice address, entry, or port checks differ.
+    #[test]
+    fn endpoints_helpers_validate_addresses_entries_and_ports() {
+        assert!(valid_endpoint_address("IPv4", "10.0.0.1"), "ipv4 ok");
+        assert!(
+            !valid_endpoint_address("IPv4", "not-ip"),
+            "bad ipv4 rejected"
+        );
+        assert!(
+            validate_endpoint_entries(&json!({"endpoints": [{"addresses": ["not-ip"]}]}), "IPv4")
+                .is_err(),
+            "bad entry"
+        );
+        assert!(
+            validate_endpoint_ports(&mut json!({"ports": [{"port": 99999}]})).is_err(),
+            "bad port"
+        );
+        let mut slice = json!({"addressType": "IPv4", "endpoints": [{"addresses": ["10.0.0.1"]}], "ports": [{"port": 80}]});
+        assert!(endpoints(&mut slice).is_ok(), "valid slice ok");
+        assert!(
+            endpoints(&mut json!({"addressType": "IPv4", "endpoints": [{"addresses": ["bad"]}]}))
+                .is_err(),
+            "invalid slice err"
+        );
+    }
 }

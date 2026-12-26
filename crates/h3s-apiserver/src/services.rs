@@ -851,4 +851,65 @@ mod tests {
             }
         );
     }
+
+    /// # Panics
+    /// Panics if published IP/port tracking or uid exclusion differs.
+    #[tokio::test]
+    async fn published_tracks_other_service_ips_and_node_ports() {
+        let sql = h3s_storage::SqliteStore::open(":memory:").await;
+        assert!(sql.is_ok(), "sqlite");
+        let Ok(sql) = sql else { return };
+        let store: Arc<dyn Storage> = Arc::new(sql);
+        let doc1 = json!({"metadata": {"uid": "u1"}, "spec": {"clusterIP": "10.43.0.10", "ports": [{"port": 80, "nodePort": 30010}]}});
+        let doc2 = json!({"metadata": {"uid": "u2"}, "spec": {"clusterIP": "10.43.0.11", "ports": [{"port": 80, "nodePort": 30011}]}});
+        for (p, doc) in [
+            ("/registry/services/default/s1", &doc1),
+            ("/registry/services/default/s2", &doc2),
+        ] {
+            if let Ok(k) = crate::key(p.into()) {
+                if let Ok(rec) = crate::stored(k, doc) {
+                    assert!(store.create(rec).await.is_ok(), "seed {p}");
+                }
+            }
+        }
+        let res = published(&store, "u1").await;
+        assert!(res.is_ok(), "published ok");
+        let Ok((ips, ports)) = res else { return };
+        let (ip1, ip2) = (
+            "10.43.0.10".parse::<Ipv4Addr>(),
+            "10.43.0.11".parse::<Ipv4Addr>(),
+        );
+        assert!(
+            matches!(ip1, Ok(ref ip) if !ips.contains(ip)),
+            "excludes own ip"
+        );
+        assert!(
+            matches!(ip2, Ok(ref ip) if ips.contains(ip)),
+            "includes other ip"
+        );
+        assert!(!ports.contains(&30010), "excludes own nodePort");
+        assert!(ports.contains(&30011), "includes other nodePort");
+    }
+
+    /// # Panics
+    /// Panics if previous nodePort lookup or immutability check differs.
+    #[test]
+    fn previous_and_select_node_port_enforce_immutability() {
+        let port = json!({"port": 80, "protocol": "TCP", "nodePort": 30020});
+        let prev = json!({"ports": [{"port": 80, "protocol": "TCP", "nodePort": 30020}]});
+        assert_eq!(
+            previous_node_port(Some(&prev), &port),
+            Some(30020),
+            "finds previous"
+        );
+        assert_eq!(
+            select_node_port(&port, Some(30020), &BTreeSet::new()).ok(),
+            Some(30020),
+            "same ok"
+        );
+        assert!(
+            select_node_port(&port, Some(30021), &BTreeSet::new()).is_err(),
+            "changed rejected"
+        );
+    }
 }
