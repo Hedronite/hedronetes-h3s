@@ -1,6 +1,6 @@
 # Multi-server HA control plane
 
-`h3s` 0.15.0 runs up to three active-active `h3s server` processes against one
+`h3s` 0.16.0 runs up to three active-active `h3s server` processes against one
 Postgres primary. Every server serves the authenticated Kubernetes API, TLS
 watches, `/livez`, `/readyz` and `/metrics`; one server holds the
 `coordination.k8s.io/v1` Lease `kube-system/h3s-controller-leader` and runs all
@@ -23,7 +23,11 @@ supplied. Do not expose a plaintext Postgres port publicly.
   server, plus one shared `--token-file` (mode 0600, 32–256 printable ASCII
   bytes). Every server needs the same `--tls-san` union covering all API
   endpoints, VIPs and client names. `--pki-dir` serializes initial bundle
-  creation/renewal and fails closed on a divergent `ca.crt` export.
+  creation/renewal and fails closed on a divergent `ca.crt` export. In
+  `0.16.0`, each server polls expiry hourly and hot-swaps its own
+  `ReloadableServerCert` in memory without restart (plus atomic `0600`
+  rewrite of its admin kubeconfig when the admin leaf renews); root CA key
+  rotation remains a manual maintenance procedure.
 - **Replica refusal:** `PostgresStore::open` checks
   `pg_is_in_recovery()` and `transaction_read_only` before any schema DDL and
   refuses a hot standby/read-only replica with an explicit read-only replica
