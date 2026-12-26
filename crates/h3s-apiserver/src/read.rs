@@ -1,6 +1,6 @@
 //! Reads: a single object, a paged list snapshot, or a watch stream. Node
 //! grants pass a relationship guard that is re-checked as items are served.
-use crate::{bad, named, nodes, object, resources::Target, Api, Failure, Result};
+use crate::{bad, named, nodes, object, resources::Target, table, Api, Failure, Result};
 use axum::{
     body::{Body, Bytes},
     response::{IntoResponse, Response},
@@ -16,15 +16,35 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::{collections::BTreeMap, convert::Infallible, sync::Arc, time::Duration};
 
+fn format_get_body(
+    table_req: Option<table::TableRequest>,
+    kind: &str,
+    value: serde_json::Value,
+) -> serde_json::Value {
+    match table_req {
+        Some(req) => table::render_single(req, kind, value),
+        None => value,
+    }
+}
+
 /// # Errors
 /// Returns an error when the operation or validation fails.
-pub(crate) async fn get(api: &Api, target: &Target) -> Result<Response> {
+pub(crate) async fn get(
+    api: &Api,
+    target: &Target,
+    table_req: Option<table::TableRequest>,
+) -> Result<Response> {
     let obj = api
         .store
         .get(&named(target)?)
         .await?
         .ok_or_else(|| Failure::new(404, "NotFound", "object not found"))?;
-    Ok(Json(object(obj)?).into_response())
+    Ok(Json(format_get_body(
+        table_req,
+        target.resource.kind,
+        object(obj)?,
+    ))
+    .into_response())
 }
 
 #[derive(Serialize, Deserialize)]
@@ -249,6 +269,79 @@ fn continue_token(
     .unwrap_or_default()
 }
 
+/// Decodes and appends a matching object to `items` if allowed by `context`.
+///
+/// # Errors
+/// Returns `InternalError` when decoding or relationship guards fail.
+async fn push_table_item(
+    context: &ListContext<'_>,
+    stored: h3s_storage::StoredObject,
+    items: &mut Vec<serde_json::Value>,
+) -> Result<()> {
+    if let Some(value) = selected_object(context.api, stored, context.selection, context.read_guard)
+        .await
+        .map_err(|error| Failure::new(500, "InternalError", error.to_string()))?
+    {
+        items.push(value);
+    }
+    Ok(())
+}
+
+/// Scans one storage page into `items`, returning `Some(continue_cursor)` when stopped.
+///
+/// # Errors
+/// Returns an error when object decoding or relationship guards fail.
+async fn collect_table_page(
+    context: &ListContext<'_>,
+    page: ObjectList,
+    scanned: &mut usize,
+    items: &mut Vec<serde_json::Value>,
+) -> Result<Option<Option<StoreKey>>> {
+    let page_next = page.next_after;
+    let count = page.items.len();
+    for (index, stored) in page.items.into_iter().enumerate() {
+        *scanned += 1;
+        let cursor = stored.key.clone();
+        push_table_item(context, stored, items).await?;
+        if list_stopped(items.len(), context.limit, *scanned) {
+            return Ok(Some(
+                (index + 1 < count || page_next.is_some()).then_some(cursor),
+            ));
+        }
+    }
+    Ok(page_next.is_none().then_some(None))
+}
+
+/// Collects matched list items for server-side `Table` rendering.
+///
+/// # Errors
+/// Returns an error when storage reads or relationship guards fail.
+async fn collect_table_items(
+    api: &Api,
+    first_page: ObjectList,
+    query: &mut ListQuery,
+    selection: &crate::selectors::Selection,
+    read_guard: Option<&nodes::ReadGuard>,
+) -> Result<(Vec<serde_json::Value>, Option<StoreKey>)> {
+    let context = ListContext {
+        api,
+        selection,
+        read_guard,
+        limit: query.limit,
+    };
+    let mut page = first_page;
+    let mut items = Vec::new();
+    let mut scanned = 0;
+    loop {
+        let page_next = page.next_after.clone();
+        if let Some(done) = collect_table_page(&context, page, &mut scanned, &mut items).await? {
+            return Ok((items, done));
+        }
+        query.select.start_after = page_next;
+        page = api.store.list(query.select.clone()).await?;
+    }
+}
+
 /// # Errors
 /// Returns an error when the operation or validation fails.
 pub(crate) async fn list(
@@ -257,11 +350,31 @@ pub(crate) async fn list(
     q: &BTreeMap<String, String>,
     selection: crate::selectors::Selection,
     read_guard: Option<nodes::ReadGuard>,
+    table_req: Option<table::TableRequest>,
 ) -> Result<Response> {
     let mut query = parse_list_query(target, q)?;
     let page = api.store.list(query.select.clone()).await?;
     let revision = page.revision;
     query.select.at_revision = Some(revision);
+    if let Some(req) = table_req {
+        let (items, next) =
+            collect_table_items(api, page, &mut query, &selection, read_guard.as_ref()).await?;
+        let token = continue_token(
+            revision,
+            next.as_ref(),
+            &target.prefix(),
+            &query.labels,
+            &query.fields,
+        );
+        let body = table::render_list(
+            req,
+            target.resource.kind,
+            &revision.to_string(),
+            &token,
+            items,
+        );
+        return Ok(Json(body).into_response());
+    }
     let store = Arc::clone(&api.store);
     let prefix = target.prefix();
     let start = list_start(target);
