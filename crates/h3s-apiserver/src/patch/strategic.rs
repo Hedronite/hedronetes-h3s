@@ -758,7 +758,15 @@ mod tests {
             // them is an explicit error, not a guess.
             if matches!(
                 resource.kind,
-                "PersistentVolume" | "PersistentVolumeClaim" | "StorageClass" | "Ingress"
+                "PersistentVolume"
+                    | "PersistentVolumeClaim"
+                    | "StorageClass"
+                    | "Ingress"
+                    | "DaemonSet"
+                    | "StatefulSet"
+                    | "Job"
+                    | "CronJob"
+                    | "NetworkPolicy"
             ) {
                 assert!(schemas()["roots"][resource.kind].is_null());
             } else {

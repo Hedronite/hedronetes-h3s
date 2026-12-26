@@ -1,12 +1,13 @@
 use k8s_openapi::api::{
-    apps::v1::{Deployment, ReplicaSet},
+    apps::v1::{DaemonSet, Deployment, ReplicaSet, StatefulSet},
+    batch::v1::{CronJob, Job},
     coordination::v1::Lease,
     core::v1::{
         ConfigMap, Namespace, Node, PersistentVolume, PersistentVolumeClaim, Pod, Secret, Service,
         ServiceAccount,
     },
     discovery::v1::EndpointSlice,
-    networking::v1::Ingress,
+    networking::v1::{Ingress, NetworkPolicy},
     node::v1::RuntimeClass,
     rbac::v1::{ClusterRole, ClusterRoleBinding, Role, RoleBinding},
     storage::v1::StorageClass,
@@ -190,6 +191,46 @@ pub(crate) const RESOURCES: &[Resource] = &[
         namespaced: false,
         convert: convert::<RuntimeClass>,
     },
+    Resource {
+        group: "apps",
+        version: "v1",
+        plural: "daemonsets",
+        kind: "DaemonSet",
+        namespaced: true,
+        convert: convert::<DaemonSet>,
+    },
+    Resource {
+        group: "apps",
+        version: "v1",
+        plural: "statefulsets",
+        kind: "StatefulSet",
+        namespaced: true,
+        convert: convert::<StatefulSet>,
+    },
+    Resource {
+        group: "batch",
+        version: "v1",
+        plural: "jobs",
+        kind: "Job",
+        namespaced: true,
+        convert: convert::<Job>,
+    },
+    Resource {
+        group: "batch",
+        version: "v1",
+        plural: "cronjobs",
+        kind: "CronJob",
+        namespaced: true,
+        convert: convert::<CronJob>,
+    },
+    Resource {
+        group: "networking.k8s.io",
+        version: "v1",
+        plural: "networkpolicies",
+        kind: "NetworkPolicy",
+        namespaced: true,
+        convert: convert::<NetworkPolicy>,
+    },
 ];
 impl Resource {
     pub fn valid_name(&self, name: &str) -> bool {
@@ -216,12 +257,19 @@ impl Resource {
                 | "Namespace"
                 | "Deployment"
                 | "ReplicaSet"
+                | "DaemonSet"
+                | "StatefulSet"
+                | "Job"
+                | "CronJob"
                 | "PersistentVolumeClaim"
                 | "Ingress"
         )
     }
     pub fn has_generation(&self) -> bool {
-        matches!(self.kind, "Pod" | "Deployment" | "ReplicaSet")
+        matches!(
+            self.kind,
+            "Pod" | "Deployment" | "ReplicaSet" | "DaemonSet" | "StatefulSet" | "Job" | "CronJob"
+        )
     }
     pub fn api_version(&self) -> String {
         if self.group.is_empty() {
@@ -444,5 +492,22 @@ mod tests {
             valid_target_names(pod, Some("default"), Some("ok")),
             "valid ns and name accepted"
         );
+    }
+
+    /// # Panics
+    /// Panics when `has_status` or `has_generation` disagrees for workload/netpol kinds.
+    #[test]
+    fn workload_and_netpol_status_and_generation_flags() {
+        for kind in ["DaemonSet", "StatefulSet", "Job", "CronJob"] {
+            let res = RESOURCES.iter().find(|r| r.kind == kind).unwrap();
+            assert!(res.has_status(), "{kind} has status");
+            assert!(res.has_generation(), "{kind} has generation");
+        }
+        let netpol = RESOURCES
+            .iter()
+            .find(|r| r.kind == "NetworkPolicy")
+            .unwrap();
+        assert!(!netpol.has_status(), "NetworkPolicy has no status");
+        assert!(!netpol.has_generation(), "NetworkPolicy has no generation");
     }
 }
