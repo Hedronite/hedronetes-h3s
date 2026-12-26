@@ -264,6 +264,63 @@ fn normalize_request(target: &Target, verb: &str, value: Value) -> Result<(Value
 }
 
 /// # Errors
+/// Returns 422/409 when patched metadata or resourceVersion validation fails.
+fn finalize_patched(patched: &mut Value, revision: String) -> Result<()> {
+    ensure_patched_metadata(patched)?;
+    apply_patched_revision(patched, revision)
+}
+
+/// # Errors
+/// Returns 422 when a patch drops the top-level object or its metadata map.
+fn ensure_patched_metadata(patched: &Value) -> Result<()> {
+    if !patched.is_object() || !patched["metadata"].is_object() {
+        return Err(Failure::new(
+            422,
+            "Invalid",
+            "patch must preserve object metadata",
+        ));
+    }
+    Ok(())
+}
+
+/// # Errors
+/// Returns 422 for non-string resourceVersion or 409 when it disagrees with `revision`.
+fn validate_patched_revision(rv: &Value, revision: &str) -> Result<()> {
+    if !rv.is_null() && !rv.is_string() {
+        return Err(Failure::new(
+            422,
+            "Invalid",
+            "resourceVersion must be a string",
+        ));
+    }
+    if rv.as_str().is_some_and(|found| found != revision) {
+        return Err(Failure::new(
+            409,
+            "Conflict",
+            "patch resourceVersion precondition failed",
+        ));
+    }
+    Ok(())
+}
+
+/// # Errors
+/// Returns 422 for missing metadata/non-string resourceVersion or 409 on precondition mismatch.
+fn apply_patched_revision(patched: &mut Value, revision: String) -> Result<()> {
+    let Some(meta) = patched.get_mut("metadata").and_then(Value::as_object_mut) else {
+        return Err(Failure::new(
+            422,
+            "Invalid",
+            "patch must preserve object metadata",
+        ));
+    };
+    if let Some(rv) = meta.get("resourceVersion") {
+        validate_patched_revision(rv, &revision)?;
+    }
+    meta.insert("resourceVersion".into(), revision.into());
+    Ok(())
+}
+
+/// # Errors
 /// Returns an error when the operation or validation fails.
 fn applied_value(
     resource: resources::Resource,
@@ -455,33 +512,7 @@ impl Write<'_> {
         let revision = current.revision.to_string();
         let mut patched =
             patch::apply(self.target.resource, object(current)?, bytes, content_type)?;
-        if !patched.is_object() || !patched["metadata"].is_object() {
-            return Err(Failure::new(
-                422,
-                "Invalid",
-                "patch must preserve object metadata",
-            ));
-        }
-        if !patched["metadata"]["resourceVersion"].is_null()
-            && !patched["metadata"]["resourceVersion"].is_string()
-        {
-            return Err(Failure::new(
-                422,
-                "Invalid",
-                "resourceVersion must be a string",
-            ));
-        }
-        if patched["metadata"]["resourceVersion"]
-            .as_str()
-            .is_some_and(|rv| rv != revision)
-        {
-            return Err(Failure::new(
-                409,
-                "Conflict",
-                "patch resourceVersion precondition failed",
-            ));
-        }
-        patched["metadata"]["resourceVersion"] = revision.into();
+        finalize_patched(&mut patched, revision)?;
         Ok(patched)
     }
     /// # Errors
