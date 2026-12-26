@@ -66,6 +66,102 @@ pub(crate) async fn snapshot(
     Ok(load(store, configured).await?.1)
 }
 /// # Errors
+/// Returns a corrupt error when a stored Node lacks `metadata.name`.
+fn stored_node_name(node: &Value) -> Result<&str> {
+    node.get("metadata")
+        .and_then(|m| m.get("name"))
+        .and_then(Value::as_str)
+        .ok_or_else(|| corrupt("stored Node name missing"))
+}
+
+/// # Errors
+/// Returns validation or storage errors when importing one stored Node record.
+/// # Errors
+/// Returns validation errors if the node CIDR reservation fails.
+fn reserve_node_if_allocated(node: &Value, state: &mut NodeCidrAllocations) -> Result<()> {
+    if let Some(cidr) = node_cidr(node)? {
+        let name = stored_node_name(node)?;
+        state.reserve(name, cidr).map_err(invalid)?;
+    }
+    Ok(())
+}
+
+/// # Errors
+/// Returns decode or reservation errors for one stored Node.
+fn reserve_stored_node(saved: StoredObject, state: &mut NodeCidrAllocations) -> Result<()> {
+    let node = object(saved)?;
+    reserve_node_if_allocated(&node, state)
+}
+
+/// # Errors
+/// Returns validation or storage errors while scanning the Node registry snapshot.
+async fn import_stored_nodes(
+    store: &Arc<dyn Storage>,
+    state: &mut NodeCidrAllocations,
+) -> Result<()> {
+    let mut selection = ListSelect::new("/registry/nodes/");
+    loop {
+        let page = store.list(selection.clone()).await?;
+        selection.at_revision = Some(page.revision);
+        for saved in page.items {
+            reserve_stored_node(saved, state)?;
+        }
+        let Some(cursor) = page.next_after else {
+            return Ok(());
+        };
+        selection.start_after = Some(cursor);
+    }
+}
+
+/// # Errors
+/// Returns serialization or key errors when encoding the ledger object.
+fn encode_ledger(state: &NodeCidrAllocations) -> Result<StoredObject> {
+    let value = serde_json::to_value(state)?;
+    stored(key(KEY.into())?, &value)
+}
+
+/// # Errors
+/// Returns storage errors when creating or updating the initial ledger object.
+async fn write_initial_ledger(
+    store: &Arc<dyn Storage>,
+    existing: Option<StoredObject>,
+    obj: StoredObject,
+) -> Result<()> {
+    let Some(old) = existing else {
+        store.create(obj).await?;
+        return Ok(());
+    };
+    if old.value != obj.value {
+        store.update(obj, old.revision).await?;
+    }
+    Ok(())
+}
+
+/// # Errors
+/// Returns serialization or storage errors when persisting the initial ledger.
+async fn persist_initial_ledger(
+    store: &Arc<dyn Storage>,
+    existing: Option<StoredObject>,
+    state: &NodeCidrAllocations,
+) -> Result<()> {
+    let obj = encode_ledger(state)?;
+    write_initial_ledger(store, existing, obj).await
+}
+
+/// # Errors
+/// Returns storage or validation errors when loading an existing ledger.
+async fn load_or_clone_ledger(
+    store: &Arc<dyn Storage>,
+    existing: &Option<StoredObject>,
+    configured: &NodeCidrAllocations,
+) -> Result<NodeCidrAllocations> {
+    if existing.is_some() {
+        return Ok(load(store, configured).await?.1);
+    }
+    Ok(configured.clone())
+}
+
+/// # Errors
 /// Returns an error when the operation or validation fails.
 pub(crate) async fn initialize(
     store: &Arc<dyn Storage>,
@@ -73,42 +169,9 @@ pub(crate) async fn initialize(
 ) -> Result<()> {
     configured.validate().map_err(invalid)?;
     let existing = store.get(&key(KEY.into())?).await?;
-    let mut state = if existing.is_some() {
-        load(store, configured).await?.1
-    } else {
-        configured.clone()
-    };
-    // Import the complete fixed registry snapshot before any reservation commit.
-    let mut selection = ListSelect::new("/registry/nodes/");
-    loop {
-        let page = store.list(selection.clone()).await?;
-        selection.at_revision = Some(page.revision);
-        for saved in page.items {
-            let node = object(saved)?;
-            if let Some(cidr) = node_cidr(&node)? {
-                let name = node["metadata"]["name"]
-                    .as_str()
-                    .ok_or_else(|| corrupt("stored Node name missing"))?;
-                state.reserve(name, cidr).map_err(invalid)?;
-            }
-        }
-        let Some(cursor) = page.next_after else {
-            break;
-        };
-        selection.start_after = Some(cursor);
-    }
-    let value = serde_json::to_value(&state)?;
-    let obj = stored(key(KEY.into())?, &value)?;
-    match existing {
-        Some(old) if old.value != obj.value => {
-            store.update(obj, old.revision).await?;
-        }
-        None => {
-            store.create(obj).await?;
-        }
-        _ => {}
-    }
-    Ok(())
+    let mut state = load_or_clone_ledger(store, &existing, configured).await?;
+    import_stored_nodes(store, &mut state).await?;
+    persist_initial_ledger(store, existing, &state).await
 }
 /// Return a requested pod CIDR while enforcing immutability against the stored Node.
 ///
