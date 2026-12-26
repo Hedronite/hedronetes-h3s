@@ -111,6 +111,131 @@ fn read_only(method: &str, what: &'static str) -> Result<()> {
     Ok(())
 }
 
+/// Executes a classified non-resource route.
+///
+/// # Errors
+/// Propagates validation, authorization, or backend errors.
+async fn serve_non_resource(
+    route: NonResourceRoute,
+    api: &Api,
+    user: &User,
+    meta: (&str, &str, &Query, Option<&HeaderValue>),
+) -> Result<Response> {
+    let (method, path, query, accept) = meta;
+    match route {
+        NonResourceRoute::NodeCidrs => serve_node_cidrs(api, user, method, path, query).await,
+        NonResourceRoute::Discovery(v) => serve_discovery(api, user, method, path, v).await,
+        NonResourceRoute::OpenApi => serve_openapi(api, user, method, query, accept).await,
+    }
+}
+
+/// # Errors
+/// Returns an error when the operation or validation fails.
+/// Node CIDR ledger, discovery and OpenAPI. `None` means the path is a
+/// resource request.
+/// # Errors
+/// Returns an error when method, query, authz, or CIDR snapshot fails.
+async fn serve_node_cidrs(
+    api: &Api,
+    user: &User,
+    method: &str,
+    path: &str,
+    query: &Query,
+) -> Result<Response> {
+    read_only(method, "node CIDR ledger is read-only")?;
+    // client-go appends its transport deadline as `timeout`, including to
+    // kubectl --raw requests. It does not change snapshot semantics.
+    validate_cidr_query(query)?;
+    authz::non_resource(api, user, path, "node CIDR snapshot access denied").await?;
+    let configured = require_node_cidrs(api)?;
+    let snapshot = node_cidrs::snapshot(&api.store, configured).await?;
+    Ok(Json(snapshot).into_response())
+}
+
+/// Ensures only the `timeout` parameter is present on CIDR snapshot reads.
+///
+/// # Errors
+/// Returns `BadRequest` for any unrecognized query parameter.
+fn validate_cidr_query(query: &Query) -> Result<()> {
+    if query.params.keys().any(|key| key != "timeout") {
+        return Err(bad(
+            "node CIDR snapshot accepts only the client timeout parameter",
+        ));
+    }
+    Ok(())
+}
+
+/// Returns the configured node CIDR allocator or 503 ServiceUnavailable.
+///
+/// # Errors
+/// Returns `ServiceUnavailable` when node CIDR allocation is disabled.
+fn require_node_cidrs(api: &Api) -> Result<&h3s_api::network::NodeCidrAllocations> {
+    api.node_cidrs.as_ref().ok_or_else(|| {
+        Failure::new(
+            503,
+            "ServiceUnavailable",
+            "node CIDR allocation is not configured",
+        )
+    })
+}
+
+/// # Errors
+/// Returns an error when method or authorization denies discovery access.
+async fn serve_discovery(
+    api: &Api,
+    user: &User,
+    method: &str,
+    path: &str,
+    value: Value,
+) -> Result<Response> {
+    read_only(method, "discovery is read-only")?;
+    authz::non_resource(api, user, path, "discovery access denied").await?;
+    Ok(Json(value).into_response())
+}
+
+/// # Errors
+/// Returns an error when method, query, or authorization denies OpenAPI access.
+async fn serve_openapi(
+    api: &Api,
+    user: &User,
+    method: &str,
+    query: &Query,
+    accept: Option<&HeaderValue>,
+) -> Result<Response> {
+    read_only(method, "OpenAPI is read-only")?;
+    if query
+        .params
+        .keys()
+        .any(|key| !matches!(key.as_str(), "timeout" | "timeoutSeconds"))
+    {
+        return Err(bad("OpenAPI accepts only the client timeout parameter"));
+    }
+    authz::non_resource(api, user, "/openapi/v2", "OpenAPI access denied").await?;
+    Ok(openapi::v2(accept))
+}
+
+/// # Errors
+/// Returns an error when the operation or validation fails.
+/// Node CIDR ledger, discovery and OpenAPI. `None` means the path is a
+/// resource request.
+enum NonResourceRoute {
+    NodeCidrs,
+    Discovery(Value),
+    OpenApi,
+}
+
+fn classify_non_resource(path: &str) -> Option<NonResourceRoute> {
+    if path == h3s_api::network::NODE_CIDR_PATH {
+        Some(NonResourceRoute::NodeCidrs)
+    } else if let Some(value) = discovery(path) {
+        Some(NonResourceRoute::Discovery(value))
+    } else if matches!(path, "/openapi/v2" | "/swagger.json") {
+        Some(NonResourceRoute::OpenApi)
+    } else {
+        None
+    }
+}
+
 /// # Errors
 /// Returns an error when the operation or validation fails.
 /// Node CIDR ledger, discovery and OpenAPI. `None` means the path is a
@@ -123,44 +248,12 @@ pub(crate) async fn non_resource(
     query: &Query,
     accept: Option<&HeaderValue>,
 ) -> Result<Option<Response>> {
-    if path == h3s_api::network::NODE_CIDR_PATH {
-        read_only(method, "node CIDR ledger is read-only")?;
-        // client-go appends its transport deadline as `timeout`, including to
-        // kubectl --raw requests. It does not change snapshot semantics.
-        if query.params.keys().any(|key| key != "timeout") {
-            return Err(bad(
-                "node CIDR snapshot accepts only the client timeout parameter",
-            ));
-        }
-        authz::non_resource(api, user, path, "node CIDR snapshot access denied").await?;
-        let configured = api.node_cidrs.as_ref().ok_or_else(|| {
-            Failure::new(
-                503,
-                "ServiceUnavailable",
-                "node CIDR allocation is not configured",
-            )
-        })?;
-        let snapshot = node_cidrs::snapshot(&api.store, configured).await?;
-        return Ok(Some(Json(snapshot).into_response()));
-    }
-    if let Some(discovery) = discovery(path) {
-        read_only(method, "discovery is read-only")?;
-        authz::non_resource(api, user, path, "discovery access denied").await?;
-        return Ok(Some(Json(discovery).into_response()));
-    }
-    if path == "/openapi/v2" || path == "/swagger.json" {
-        read_only(method, "OpenAPI is read-only")?;
-        if query
-            .params
-            .keys()
-            .any(|key| !matches!(key.as_str(), "timeout" | "timeoutSeconds"))
-        {
-            return Err(bad("OpenAPI accepts only the client timeout parameter"));
-        }
-        authz::non_resource(api, user, "/openapi/v2", "OpenAPI access denied").await?;
-        return Ok(Some(openapi::v2(accept)));
-    }
-    Ok(None)
+    let Some(route) = classify_non_resource(path) else {
+        return Ok(None);
+    };
+    Ok(Some(
+        serve_non_resource(route, api, user, (method, path, query, accept)).await?,
+    ))
 }
 
 struct DiscoveryIndex {
@@ -176,6 +269,28 @@ fn group_json(name: &str) -> Value {
     json!({"name":name,"versions":[{"groupVersion":format!("{name}/v1"),"version":"v1"}],"preferredVersion":{"groupVersion":format!("{name}/v1"),"version":"v1"}})
 }
 
+const SHORT_NAMES: &[(&str, &[&str])] = &[
+    ("Namespace", &["ns"]),
+    ("ConfigMap", &["cm"]),
+    ("Pod", &["po"]),
+    ("Node", &["no"]),
+    ("Service", &["svc"]),
+    ("ServiceAccount", &["sa"]),
+    ("Deployment", &["deploy"]),
+    ("ReplicaSet", &["rs"]),
+    ("PersistentVolume", &["pv"]),
+    ("PersistentVolumeClaim", &["pvc"]),
+    ("StorageClass", &["sc"]),
+    ("Ingress", &["ing"]),
+];
+
+fn short_names(kind: &str) -> &'static [&'static str] {
+    SHORT_NAMES
+        .iter()
+        .find(|(k, _)| *k == kind)
+        .map_or(&[], |(_, names)| *names)
+}
+
 fn resource_entries(resources: &[&crate::resources::Resource]) -> Vec<Value> {
     let mut entries = Vec::new();
     for resource in resources {
@@ -183,10 +298,14 @@ fn resource_entries(resources: &[&crate::resources::Resource]) -> Vec<Value> {
         if resource.kind != "Namespace" {
             verbs.push("delete");
         }
-        let mut entry = json!({"name":resource.plural,"singularName":resource.kind.to_ascii_lowercase(),"namespaced":resource.namespaced,"kind":resource.kind,"verbs":verbs,"shortNames":[]});
-        if resource.kind == "Namespace" {
-            entry["shortNames"] = json!(["ns"]);
-        }
+        let entry = json!({
+            "name": resource.plural,
+            "singularName": resource.kind.to_ascii_lowercase(),
+            "namespaced": resource.namespaced,
+            "kind": resource.kind,
+            "verbs": verbs,
+            "shortNames": short_names(resource.kind),
+        });
         entries.push(entry);
         if resource.kind == "Pod" {
             entries.push(json!({"name":"pods/binding","singularName":"","namespaced":true,"kind":"Binding","verbs":["create"]}));

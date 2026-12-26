@@ -1,6 +1,7 @@
 mod common;
 use common::Server;
-use serde_json::json;
+use http_body_util::BodyExt;
+use serde_json::{json, Value};
 use std::time::Duration;
 
 #[tokio::test]
@@ -127,4 +128,420 @@ async fn discovery_advertises_namespace_short_name_ns() {
         .filter_map(|v| v.as_str())
         .collect();
     assert!(short_names.contains(&"ns"), "{ns}");
+}
+
+const TABLE_V1: &str = "application/json;as=Table;v=v1;g=meta.k8s.io";
+const TABLE_KUBECTL: &str = "application/json;as=Table;v=v1;g=meta.k8s.io,application/json;as=Table;g=meta.k8s.io;v=v1beta1,application/json";
+const TABLE_BETA: &str = "application/json;as=Table;g=meta.k8s.io;v=v1beta1";
+
+/// Fetches a JSON body with explicit `Accept` header.
+async fn get_with_accept(s: &Server, path: &str, accept: &str) -> (u16, Value) {
+    let resp = s
+        .raw(s.admin(), "GET", path, json!({}), &[("accept", accept)])
+        .await;
+    let status = resp.status().as_u16();
+    let Ok(collected) = resp.into_body().collect().await else {
+        return (status, Value::Null);
+    };
+    (
+        status,
+        serde_json::from_slice(&collected.to_bytes()).unwrap_or(Value::Null),
+    )
+}
+
+fn expected_short_names() -> [(&'static str, &'static [&'static str]); 20] {
+    [
+        ("Namespace", &["ns"]),
+        ("ConfigMap", &["cm"]),
+        ("Pod", &["po"]),
+        ("Node", &["no"]),
+        ("Service", &["svc"]),
+        ("ServiceAccount", &["sa"]),
+        ("Deployment", &["deploy"]),
+        ("ReplicaSet", &["rs"]),
+        ("PersistentVolume", &["pv"]),
+        ("PersistentVolumeClaim", &["pvc"]),
+        ("StorageClass", &["sc"]),
+        ("Ingress", &["ing"]),
+        ("Secret", &[]),
+        ("EndpointSlice", &[]),
+        ("Lease", &[]),
+        ("Role", &[]),
+        ("RoleBinding", &[]),
+        ("ClusterRole", &[]),
+        ("ClusterRoleBinding", &[]),
+        ("RuntimeClass", &[]),
+    ]
+}
+
+fn collect_short_names(doc: &Value, found: &mut std::collections::BTreeMap<String, Vec<String>>) {
+    let Some(entries) = doc.get("resources").and_then(Value::as_array) else {
+        return;
+    };
+    for entry in entries {
+        let name = entry.get("name").and_then(Value::as_str).unwrap_or("");
+        if name.contains('/') {
+            continue;
+        }
+        let kind = entry.get("kind").and_then(Value::as_str).unwrap_or("");
+        let shorts: Vec<String> = entry
+            .get("shortNames")
+            .and_then(Value::as_array)
+            .map_or(&[][..], Vec::as_slice)
+            .iter()
+            .filter_map(Value::as_str)
+            .map(str::to_owned)
+            .collect();
+        found.insert(kind.to_owned(), shorts);
+    }
+}
+
+/// # Panics
+/// Panics when discovery shortNames differ from standard Kubernetes definitions.
+#[tokio::test]
+async fn discovery_advertises_standard_short_names_only_for_shipped_kinds() {
+    let Ok(dir) = tempfile::tempdir() else { return };
+    let s = Server::start(dir.path()).await;
+    let mut found = std::collections::BTreeMap::new();
+    for path in [
+        "/api/v1",
+        "/apis/apps/v1",
+        "/apis/discovery.k8s.io/v1",
+        "/apis/coordination.k8s.io/v1",
+        "/apis/rbac.authorization.k8s.io/v1",
+        "/apis/storage.k8s.io/v1",
+        "/apis/networking.k8s.io/v1",
+        "/apis/node.k8s.io/v1",
+    ] {
+        let (code, doc) = s.json(s.admin(), "GET", path, json!({})).await;
+        assert_eq!(code, 200, "{path}: {doc}");
+        collect_short_names(&doc, &mut found);
+    }
+    let expected = expected_short_names();
+    assert_eq!(found.len(), expected.len(), "only shipped kinds advertised");
+    for (kind, shorts) in expected {
+        assert_eq!(
+            found.get(kind),
+            Some(&shorts.iter().map(|v| (*v).to_owned()).collect()),
+            "kind={kind}"
+        );
+    }
+}
+
+fn restricted_sc() -> Value {
+    json!({"allowPrivilegeEscalation":false,"capabilities":{"drop":["ALL"]},"runAsNonRoot":true,"runAsUser":65534,"seccompProfile":{"type":"RuntimeDefault"}})
+}
+
+fn workload_fixtures() -> Vec<(&'static str, Value)> {
+    let sc = restricted_sc();
+    let tpl = |lbl: &str| json!({"metadata":{"labels":{"app":lbl}},"spec":{"containers":[{"name":"app","image":"nginx:1","securityContext":sc}]}});
+    let pod = json!({"apiVersion":"v1","kind":"Pod","metadata":{"name":"pod1"},"spec":{"containers":[{"name":"c","image":"busybox:1","securityContext":sc}]}});
+    let dep = json!({"apiVersion":"apps/v1","kind":"Deployment","metadata":{"name":"dep1"},"spec":{"replicas":2,"selector":{"matchLabels":{"app":"d"}},"template":tpl("d")}});
+    let rs = json!({"apiVersion":"apps/v1","kind":"ReplicaSet","metadata":{"name":"rs1"},"spec":{"replicas":1,"selector":{"matchLabels":{"app":"r"}},"template":tpl("r")}});
+    vec![
+        ("/api/v1/namespaces/default/pods", pod),
+        ("/apis/apps/v1/namespaces/default/deployments", dep),
+        ("/apis/apps/v1/namespaces/default/replicasets", rs),
+    ]
+}
+
+fn other_table_fixtures() -> Vec<(&'static str, Value)> {
+    let node = json!({"apiVersion":"v1","kind":"Node","metadata":{"name":"n1","labels":{"node-role.kubernetes.io/control-plane":""}}});
+    let cm = json!({"apiVersion":"v1","kind":"ConfigMap","metadata":{"name":"cm1"},"data":{"a":"1","b":"2"}});
+    let sec = json!({"apiVersion":"v1","kind":"Secret","metadata":{"name":"sec1"},"type":"Opaque","data":{"k":"dg=="}});
+    let svc = json!({"apiVersion":"v1","kind":"Service","metadata":{"name":"svc1"},"spec":{"ports":[{"port":80,"protocol":"TCP"}],"selector":{"app":"web"}}});
+    let rc = json!({"apiVersion":"node.k8s.io/v1","kind":"RuntimeClass","metadata":{"name":"rc1"},"handler":"runc"});
+    let lease = json!({"apiVersion":"coordination.k8s.io/v1","kind":"Lease","metadata":{"name":"n1"},"spec":{"holderIdentity":"n1"}});
+    let role = json!({"apiVersion":"rbac.authorization.k8s.io/v1","kind":"Role","metadata":{"name":"r1"},"rules":[{"verbs":["get"],"apiGroups":[""],"resources":["pods"]}]});
+    vec![
+        ("/api/v1/nodes", node),
+        ("/api/v1/namespaces/default/configmaps", cm),
+        ("/api/v1/namespaces/default/secrets", sec),
+        ("/api/v1/namespaces/default/services", svc),
+        ("/apis/node.k8s.io/v1/runtimeclasses", rc),
+        (
+            "/apis/coordination.k8s.io/v1/namespaces/kube-node-lease/leases",
+            lease,
+        ),
+        (
+            "/apis/rbac.authorization.k8s.io/v1/namespaces/default/roles",
+            role,
+        ),
+    ]
+}
+
+const TABLE_CASES: &[(&str, &str, &[&str])] = &[
+    (
+        "/api/v1/namespaces/default/pods",
+        "/api/v1/namespaces/default/pods/pod1",
+        &["NAME", "READY", "STATUS", "RESTARTS", "AGE", "IP", "NODE"],
+    ),
+    (
+        "/api/v1/nodes",
+        "/api/v1/nodes/n1",
+        &[
+            "NAME",
+            "STATUS",
+            "ROLES",
+            "AGE",
+            "VERSION",
+            "INTERNAL-IP",
+            "OS-IMAGE",
+            "CONTAINER-RUNTIME",
+        ],
+    ),
+    (
+        "/api/v1/namespaces/default/services",
+        "/api/v1/namespaces/default/services/svc1",
+        &[
+            "NAME",
+            "TYPE",
+            "CLUSTER-IP",
+            "EXTERNAL-IP",
+            "PORT(S)",
+            "AGE",
+            "SELECTOR",
+        ],
+    ),
+    (
+        "/apis/apps/v1/namespaces/default/deployments",
+        "/apis/apps/v1/namespaces/default/deployments/dep1",
+        &[
+            "NAME",
+            "READY",
+            "UP-TO-DATE",
+            "AVAILABLE",
+            "AGE",
+            "CONTAINERS",
+            "IMAGES",
+        ],
+    ),
+    (
+        "/apis/apps/v1/namespaces/default/replicasets",
+        "/apis/apps/v1/namespaces/default/replicasets/rs1",
+        &[
+            "NAME",
+            "DESIRED",
+            "CURRENT",
+            "READY",
+            "AGE",
+            "CONTAINERS",
+            "IMAGES",
+        ],
+    ),
+    (
+        "/api/v1/namespaces/default/configmaps",
+        "/api/v1/namespaces/default/configmaps/cm1",
+        &["NAME", "DATA", "AGE"],
+    ),
+    (
+        "/api/v1/namespaces/default/secrets",
+        "/api/v1/namespaces/default/secrets/sec1",
+        &["NAME", "TYPE", "DATA", "AGE"],
+    ),
+    (
+        "/api/v1/namespaces",
+        "/api/v1/namespaces/default",
+        &["NAME", "STATUS", "AGE"],
+    ),
+    (
+        "/apis/node.k8s.io/v1/runtimeclasses",
+        "/apis/node.k8s.io/v1/runtimeclasses/rc1",
+        &["NAME", "HANDLER", "AGE"],
+    ),
+    (
+        "/apis/coordination.k8s.io/v1/namespaces/kube-node-lease/leases",
+        "/apis/coordination.k8s.io/v1/namespaces/kube-node-lease/leases/n1",
+        &["NAME", "HOLDER", "AGE"],
+    ),
+    (
+        "/apis/rbac.authorization.k8s.io/v1/namespaces/default/roles",
+        "/apis/rbac.authorization.k8s.io/v1/namespaces/default/roles/r1",
+        &["NAME", "AGE"],
+    ),
+];
+
+/// # Panics
+/// Panics if the Table envelope or columns do not match expectations.
+fn assert_table_shape(tbl: &Value, expected_api: &str, expected_cols: &[&str]) {
+    assert_eq!(
+        tbl.get("kind").and_then(Value::as_str),
+        Some("Table"),
+        "{tbl}"
+    );
+    assert_eq!(
+        tbl.get("apiVersion").and_then(Value::as_str),
+        Some(expected_api),
+        "{tbl}"
+    );
+    let rv = tbl
+        .get("metadata")
+        .and_then(|m| m.get("resourceVersion"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    assert!(!rv.is_empty(), "resourceVersion populated: {tbl}");
+    let cols: Vec<&str> = tbl
+        .get("columnDefinitions")
+        .and_then(Value::as_array)
+        .map_or(&[][..], Vec::as_slice)
+        .iter()
+        .filter_map(|c| c.get("name").and_then(Value::as_str))
+        .collect();
+    assert_eq!(cols, expected_cols, "column names");
+    let rows = tbl
+        .get("rows")
+        .and_then(Value::as_array)
+        .map_or(&[][..], Vec::as_slice);
+    assert!(!rows.is_empty(), "rows nonempty: {tbl}");
+    for row in rows {
+        assert_eq!(
+            row.get("cells").and_then(Value::as_array).map(Vec::len),
+            Some(expected_cols.len()),
+            "arity: {row}"
+        );
+    }
+}
+
+/// # Panics
+/// Panics when GET or LIST Table rendering breaks for any representative resource kind.
+#[tokio::test]
+async fn table_get_and_list_render_across_shipped_kinds() {
+    let Ok(dir) = tempfile::tempdir() else { return };
+    let s = Server::start(dir.path()).await;
+    for (path, body) in other_table_fixtures()
+        .into_iter()
+        .chain(workload_fixtures())
+    {
+        let (code, resp) = s.json(s.admin(), "POST", path, body).await;
+        assert_eq!(code, 201, "{path}: {resp}");
+    }
+    for (list_path, get_path, cols) in TABLE_CASES {
+        let (lc, ltbl) = get_with_accept(&s, list_path, TABLE_KUBECTL).await;
+        assert_eq!(lc, 200, "LIST {list_path}: {ltbl}");
+        assert_table_shape(&ltbl, "meta.k8s.io/v1", cols);
+        let list_name = ltbl
+            .get("rows")
+            .and_then(Value::as_array)
+            .and_then(|rows| rows.first())
+            .and_then(|row| row.get("cells"))
+            .and_then(Value::as_array)
+            .and_then(|cells| cells.first())
+            .and_then(Value::as_str);
+        assert!(
+            list_name.is_some_and(|name| !name.is_empty()),
+            "LIST {list_path}: {ltbl}"
+        );
+        let (gc, gtbl) = get_with_accept(&s, get_path, TABLE_V1).await;
+        assert_eq!(gc, 200, "GET {get_path}: {gtbl}");
+        assert_table_shape(&gtbl, "meta.k8s.io/v1", cols);
+    }
+}
+
+fn first_row_object(v: &Value) -> Option<Value> {
+    v.get("rows")?.as_array()?.first()?.get("object").cloned()
+}
+
+/// # Panics
+/// Panics if fixture creation fails.
+async fn seed_cm(s: &Server) {
+    let cm =
+        json!({"apiVersion":"v1","kind":"ConfigMap","metadata":{"name":"cm1"},"data":{"k":"v"}});
+    let (code, _) = s
+        .json(
+            s.admin(),
+            "POST",
+            "/api/v1/namespaces/default/configmaps",
+            cm,
+        )
+        .await;
+    assert_eq!(code, 201, "create cm");
+}
+
+/// # Panics
+/// Panics when includeObject modes or v1beta1 fallback misbehave.
+#[tokio::test]
+async fn table_include_object_modes_and_v1beta1_fallback() {
+    let Ok(dir) = tempfile::tempdir() else { return };
+    let s = Server::start(dir.path()).await;
+    seed_cm(&s).await;
+    let base = "/api/v1/namespaces/default/configmaps/cm1?includeObject=";
+    let (_, full) = get_with_accept(&s, &format!("{base}Object"), TABLE_V1).await;
+    assert!(
+        first_row_object(&full)
+            .and_then(|o| o.get("data").cloned())
+            .is_some(),
+        "full"
+    );
+    let (_, meta) = get_with_accept(&s, &format!("{base}Metadata"), TABLE_V1).await;
+    let mo = first_row_object(&meta);
+    assert!(
+        mo.as_ref().and_then(|o| o.get("metadata")).is_some(),
+        "meta"
+    );
+    assert!(mo.as_ref().and_then(|o| o.get("data")).is_none(), "no data");
+    let (_, none) = get_with_accept(&s, &format!("{base}None"), TABLE_V1).await;
+    assert!(first_row_object(&none).is_none(), "none");
+    let (bc, beta) = get_with_accept(&s, "/api/v1/namespaces/default/configmaps", TABLE_BETA).await;
+    assert_eq!(bc, 200, "v1beta1");
+    assert_table_shape(&beta, "meta.k8s.io/v1beta1", &["NAME", "DATA", "AGE"]);
+}
+
+/// # Panics
+/// Panics when plain JSON reads or watch streams are altered by Table support.
+#[tokio::test]
+async fn plain_json_and_watch_bypass_table_rendering() {
+    let Ok(dir) = tempfile::tempdir() else { return };
+    let s = Server::start(dir.path()).await;
+    seed_cm(&s).await;
+    let (pc, plain) = get_with_accept(
+        &s,
+        "/api/v1/namespaces/default/configmaps",
+        "application/json",
+    )
+    .await;
+    assert_eq!(pc, 200, "plain");
+    assert_eq!(
+        plain.get("kind").and_then(Value::as_str),
+        Some("ConfigMapList"),
+        "unchanged"
+    );
+    let path = "/api/v1/namespaces/default/configmaps?watch=true&timeoutSeconds=1";
+    let resp = s
+        .raw(s.admin(), "GET", path, json!({}), &[("accept", TABLE_V1)])
+        .await;
+    assert_eq!(resp.status().as_u16(), 200, "watch 200");
+    let Ok(collected) = resp.into_body().collect().await else {
+        return;
+    };
+    let bytes = collected.to_bytes();
+    let line = std::str::from_utf8(&bytes)
+        .unwrap_or("")
+        .lines()
+        .next()
+        .unwrap_or("");
+    let ev: Value = serde_json::from_str(line).unwrap_or(Value::Null);
+    assert_eq!(
+        ev.get("type").and_then(Value::as_str),
+        Some("ADDED"),
+        "watch"
+    );
+}
+
+/// # Panics
+/// Panics when `watch=false` or `watch=0` enters the watch stream path.
+#[tokio::test]
+async fn watch_false_and_zero_return_normal_list_response() {
+    let Ok(dir) = tempfile::tempdir() else { return };
+    let s = Server::start(dir.path()).await;
+    seed_cm(&s).await;
+    for q in ["watch=false", "watch=0"] {
+        let path = format!("/api/v1/namespaces/default/configmaps?{q}&timeoutSeconds=1");
+        let (code, body) = get_with_accept(&s, &path, "application/json").await;
+        assert_eq!(code, 200, "{q}: {body}");
+        assert_eq!(
+            body.get("kind").and_then(Value::as_str),
+            Some("ConfigMapList"),
+            "{q}: {body}"
+        );
+    }
 }

@@ -32,6 +32,7 @@ mod serviceaccounts;
 mod services;
 mod strategy;
 mod supervisor;
+mod table;
 mod token;
 mod transport;
 mod wire;
@@ -402,6 +403,80 @@ async fn run_h3s_route(
     }
 }
 
+enum OpenRoute {
+    Cacerts,
+    Join,
+}
+
+fn classify_open_route(path: &str) -> Option<OpenRoute> {
+    match path {
+        "/v1-h3s/server/cacerts" => Some(OpenRoute::Cacerts),
+        "/v1-h3s/join" => Some(OpenRoute::Join),
+        _ => None,
+    }
+}
+
+/// # Errors
+/// Propagates bootstrap handler errors.
+async fn run_open_route(route: OpenRoute, api: &Api, request: Request<Body>) -> Result<Response> {
+    match route {
+        OpenRoute::Cacerts => bootstrap::cacerts(api, request).await,
+        OpenRoute::Join => bootstrap::join(api, request).await,
+    }
+}
+
+/// Serves discovery, OpenAPI, node CIDRs, or delegates to REST resource execution.
+///
+/// # Errors
+/// Returns an error when query parsing, non-resource routing, or REST execution fails.
+async fn dispatch_api_or_rest(
+    api: &Api,
+    user: &h3s_auth::User,
+    path: &str,
+    request: Request<Body>,
+) -> Result<Response> {
+    let query = http::Query::parse(request.uri())?;
+    // Borrow only what the non-resource routes need: the request body is not
+    // Sync, so holding `&request` across an await would make the handler !Send.
+    let method = request.method().as_str();
+    let accept = request.headers().get(axum::http::header::ACCEPT);
+    if let Some(response) = http::non_resource(api, user, method, path, &query, accept).await? {
+        return Ok(response);
+    }
+    rest::execute(api, user, path, query, request).await
+}
+
+/// # Errors
+/// Returns an error when routing, validation, authz, or execution fails.
+async fn dispatch_authenticated(
+    api: &Api,
+    user: &h3s_auth::User,
+    path: &str,
+    request: Request<Body>,
+) -> Result<Response> {
+    if let Some(route) = classify_h3s_route(path) {
+        return run_h3s_route(route, api, user, request).await;
+    }
+    if let Some((node, route)) = kubelet::route(path) {
+        return kubelet::proxy(api, user, node, route, request).await;
+    }
+    dispatch_api_or_rest(api, user, path, request).await
+}
+
+/// Authenticates `request` and dispatches it to protected routes.
+///
+/// # Errors
+/// Returns an error when authentication, routing, or handling fails.
+async fn authenticate_and_dispatch(
+    api: &Api,
+    peer: Peer,
+    path: &str,
+    request: Request<Body>,
+) -> Result<Response> {
+    let user = authn::authenticate(api, peer, authn::credential(&request)?).await?;
+    dispatch_authenticated(api, &user, path, request).await
+}
+
 /// # Errors
 /// Returns an error when the operation or validation fails.
 /// Health and join are open; everything else authenticates first and is then
@@ -412,28 +487,10 @@ async fn dispatch(api: &Api, peer: Peer, request: Request<Body>) -> Result<Respo
         return Ok(response);
     }
     authn::forbid_impersonation(&request)?;
-    if path == "/v1-h3s/server/cacerts" {
-        return bootstrap::cacerts(api, request).await;
+    if let Some(route) = classify_open_route(&path) {
+        return run_open_route(route, api, request).await;
     }
-    if path == "/v1-h3s/join" {
-        return bootstrap::join(api, request).await;
-    }
-    let user = authn::authenticate(api, peer, authn::credential(&request)?).await?;
-    if let Some(route) = classify_h3s_route(&path) {
-        return run_h3s_route(route, api, &user, request).await;
-    }
-    if let Some((node, route)) = kubelet::route(&path) {
-        return kubelet::proxy(api, &user, node, route, request).await;
-    }
-    let query = http::Query::parse(request.uri())?;
-    // Borrow only what the non-resource routes need: the request body is not
-    // Sync, so holding `&request` across an await would make the handler !Send.
-    let method = request.method().as_str();
-    let accept = request.headers().get(axum::http::header::ACCEPT);
-    if let Some(response) = http::non_resource(api, &user, method, &path, &query, accept).await? {
-        return Ok(response);
-    }
-    rest::execute(api, &user, &path, query, request).await
+    authenticate_and_dispatch(api, peer, &path, request).await
 }
 
 #[cfg(test)]

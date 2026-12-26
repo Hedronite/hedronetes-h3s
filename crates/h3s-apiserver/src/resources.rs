@@ -253,42 +253,13 @@ impl Target {
             .or_else(|| Self::parse_resource(path.strip_suffix("/token")?, Some("token")))
     }
     fn parse_resource(path: &str, subresource: Option<&'static str>) -> Option<Self> {
-        let parts: Vec<_> = path.strip_prefix('/')?.split('/').collect();
-        let (group, version, tail) = match parts.as_slice() {
-            ["api", version, tail @ ..] => ("", *version, tail),
-            ["apis", group, version, tail @ ..] => (*group, *version, tail),
-            _ => return None,
-        };
-        let (namespace, plural, name) = match tail {
-            ["namespaces", ns, plural] => (Some((*ns).to_owned()), *plural, None),
-            ["namespaces", ns, plural, name] => {
-                (Some((*ns).to_owned()), *plural, Some((*name).to_owned()))
-            }
-            [plural] => (None, *plural, None),
-            [plural, name] => (None, *plural, Some((*name).to_owned())),
-            _ => return None,
-        };
-        let resource = *RESOURCES
-            .iter()
-            .find(|r| r.group == group && r.version == version && r.plural == plural)?;
-        if namespace.is_some() && !resource.namespaced {
-            return None;
-        }
-        if name.as_ref().is_some_and(|n| !resource.valid_name(n))
-            || namespace.as_ref().is_some_and(|n| !valid_label_name(n))
-        {
-            return None;
-        }
-        if subresource.is_some()
-            && (name.is_none()
-                || match subresource {
-                    Some("status") => !resource.has_status(),
-                    Some("binding") => resource.kind != "Pod",
-                    Some("log") | Some("exec") => resource.kind != "Pod",
-                    Some("token") => resource.kind != "ServiceAccount",
-                    _ => true,
-                })
-        {
+        let (resource, namespace, name) = parse_target_parts(path)?;
+        if !validate_target(
+            &resource,
+            namespace.as_deref(),
+            name.as_deref(),
+            subresource,
+        ) {
             return None;
         }
         Some(Self {
@@ -305,6 +276,86 @@ impl Target {
         }
     }
 }
+fn split_api_path<'a>(parts: &'a [&'a str]) -> Option<(&'a str, &'a str, &'a [&'a str])> {
+    match parts {
+        ["api", version, tail @ ..] => Some(("", *version, tail)),
+        ["apis", group, version, tail @ ..] => Some((*group, *version, tail)),
+        _ => None,
+    }
+}
+
+fn parse_target_parts(path: &str) -> Option<(Resource, Option<String>, Option<String>)> {
+    let parts: Vec<_> = path.strip_prefix('/')?.split('/').collect();
+    let (group, version, tail) = split_api_path(&parts)?;
+    let (namespace, plural, name) = split_resource_tail(tail)?;
+    Some((find_resource(group, version, plural)?, namespace, name))
+}
+
+fn split_named_tail<'a>(tail: &'a [&'a str]) -> Option<(&'a str, Option<String>)> {
+    match tail {
+        [plural] => Some((*plural, None)),
+        [plural, name] => Some((*plural, Some((*name).to_owned()))),
+        _ => None,
+    }
+}
+
+fn split_resource_tail<'a>(
+    tail: &'a [&'a str],
+) -> Option<(Option<String>, &'a str, Option<String>)> {
+    if let ["namespaces", ns, rest @ ..] = tail {
+        if !rest.is_empty() {
+            let (plural, name) = split_named_tail(rest)?;
+            return Some((Some((*ns).to_owned()), plural, name));
+        }
+    }
+    let (plural, name) = split_named_tail(tail)?;
+    Some((None, plural, name))
+}
+
+fn find_resource(group: &str, version: &str, plural: &str) -> Option<Resource> {
+    RESOURCES
+        .iter()
+        .find(|r| r.group == group && r.version == version && r.plural == plural)
+        .copied()
+}
+
+fn valid_target_names(resource: &Resource, namespace: Option<&str>, name: Option<&str>) -> bool {
+    if namespace.is_some() && !resource.namespaced {
+        return false;
+    }
+    !name.is_some_and(|n| !resource.valid_name(n))
+        && !namespace.is_some_and(|n| !valid_label_name(n))
+}
+
+fn subresource_matches_kind(resource: &Resource, sub: &str) -> bool {
+    match sub {
+        "status" => resource.has_status(),
+        "binding" | "log" | "exec" => resource.kind == "Pod",
+        "token" => resource.kind == "ServiceAccount",
+        _ => false,
+    }
+}
+
+fn valid_subresource(
+    resource: &Resource,
+    name: Option<&str>,
+    subresource: Option<&'static str>,
+) -> bool {
+    match subresource {
+        None => true,
+        Some(sub) => name.is_some() && subresource_matches_kind(resource, sub),
+    }
+}
+
+fn validate_target(
+    resource: &Resource,
+    namespace: Option<&str>,
+    name: Option<&str>,
+    subresource: Option<&'static str>,
+) -> bool {
+    valid_target_names(resource, namespace, name) && valid_subresource(resource, name, subresource)
+}
+
 pub(crate) fn valid_label_name(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= 63
@@ -369,5 +420,29 @@ mod tests {
         }
         let pod = RESOURCES.iter().find(|r| r.kind == "Pod").unwrap();
         assert!(pod.normalize(json!({"metadata": "not-an-object"})).is_err());
+    }
+
+    /// # Panics
+    /// Panics when `valid_target_names` accepts invalid namespaces or resource names.
+    #[test]
+    fn valid_target_names_rejects_cluster_ns_and_invalid_names() {
+        let pod = RESOURCES.iter().find(|r| r.kind == "Pod").unwrap();
+        let node = RESOURCES.iter().find(|r| r.kind == "Node").unwrap();
+        assert!(
+            !valid_target_names(node, Some("default"), None),
+            "cluster-scoped rejects ns"
+        );
+        assert!(
+            !valid_target_names(pod, Some("BAD"), None),
+            "invalid ns rejected"
+        );
+        assert!(
+            !valid_target_names(pod, Some("default"), Some("BAD")),
+            "invalid name rejected"
+        );
+        assert!(
+            valid_target_names(pod, Some("default"), Some("ok")),
+            "valid ns and name accepted"
+        );
     }
 }
