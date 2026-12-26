@@ -279,4 +279,27 @@ mod tests {
             "terminating account rejected"
         );
     }
+
+    /// # Panics
+    /// Panics if mountable-secrets annotation parsing differs from truthy values.
+    #[test]
+    fn enforces_mountable_secrets_matches_truthy_values_only() {
+        let acct = |val: &str| json!({"metadata": {"annotations": {"kubernetes.io/enforce-mountable-secrets": val}}});
+        for truthy in ["1", "true", "TRUE", "t", "T"] {
+            assert!(
+                enforces_mountable_secrets(&acct(truthy)),
+                "{truthy} must enforce"
+            );
+        }
+        for falsy in ["0", "false", "no", ""] {
+            assert!(
+                !enforces_mountable_secrets(&acct(falsy)),
+                "{falsy} must not enforce"
+            );
+        }
+        assert!(
+            !enforces_mountable_secrets(&json!({"metadata": {}})),
+            "absent must not enforce"
+        );
+    }
 }
