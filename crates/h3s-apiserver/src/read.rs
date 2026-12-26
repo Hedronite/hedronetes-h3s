@@ -1421,4 +1421,54 @@ mod tests {
         assert_eq!(batch.lines.len(), 1);
         assert_eq!(body.cursor, current + 1);
     }
+
+    /// # Panics
+    /// Panics when `collect_table_page` miscounts scanned items or misses either continue branch.
+    async fn run_table_page_case(with_second_item: bool, with_page_next: bool) {
+        let store: Arc<dyn Storage> = Arc::new(SqliteStore::open(":memory:").await.unwrap());
+        let api = Api::new(store).await.unwrap();
+        let selection = selection();
+        let context = ListContext {
+            api: &api,
+            selection: &selection,
+            read_guard: None,
+            limit: 1,
+        };
+        let key_a = StoreKey::new("/registry/configmaps/team-a/a").unwrap();
+        let key_b = StoreKey::new("/registry/configmaps/team-a/b").unwrap();
+        let obj = |k: &StoreKey, n: &str| StoredObject {
+            key: k.clone(),
+            value: serde_json::to_vec(&json!({"metadata":{"name":n,"namespace":"team-a"}}))
+                .unwrap(),
+            revision: 1,
+        };
+        let list = if with_second_item {
+            vec![obj(&key_a, "a"), obj(&key_b, "b")]
+        } else {
+            vec![obj(&key_a, "a")]
+        };
+        let next_after = with_page_next.then_some(key_b);
+        let (mut scanned, mut items) = (0, Vec::new());
+        let done = collect_table_page(
+            &context,
+            ObjectList {
+                items: list,
+                revision: 1,
+                next_after,
+            },
+            &mut scanned,
+            &mut items,
+        )
+        .await
+        .unwrap();
+        assert_eq!((scanned, items.len(), done), (1, 1, Some(Some(key_a))));
+    }
+
+    /// # Panics
+    /// Panics when `collect_table_page` miscounts scanned items or misses either continue branch.
+    #[tokio::test]
+    async fn collect_table_page_tracks_scanned_and_both_continue_branches() {
+        run_table_page_case(true, false).await;
+        run_table_page_case(false, true).await;
+    }
 }

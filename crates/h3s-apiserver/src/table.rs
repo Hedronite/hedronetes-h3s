@@ -1277,4 +1277,18 @@ mod tests {
             "cells"
         );
     }
+
+    /// # Panics
+    /// Panics when `age_cell` returns null or drops formatted age units.
+    #[test]
+    fn age_cell_returns_formatted_age_or_unknown() {
+        assert_eq!(age_cell(&json!({})), json!("<unknown>"), "missing ts");
+        let ts = json!({"metadata":{"creationTimestamp":"2023-11-14T22:13:20Z"}});
+        let cell = age_cell(&ts);
+        let text = cell.as_str().unwrap_or("");
+        assert!(
+            !text.is_empty() && text.ends_with(['s', 'm', 'h', 'd']),
+            "age={cell}"
+        );
+    }
 }

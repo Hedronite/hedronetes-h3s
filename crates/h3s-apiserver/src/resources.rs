@@ -421,4 +421,28 @@ mod tests {
         let pod = RESOURCES.iter().find(|r| r.kind == "Pod").unwrap();
         assert!(pod.normalize(json!({"metadata": "not-an-object"})).is_err());
     }
+
+    /// # Panics
+    /// Panics when `valid_target_names` accepts invalid namespaces or resource names.
+    #[test]
+    fn valid_target_names_rejects_cluster_ns_and_invalid_names() {
+        let pod = RESOURCES.iter().find(|r| r.kind == "Pod").unwrap();
+        let node = RESOURCES.iter().find(|r| r.kind == "Node").unwrap();
+        assert!(
+            !valid_target_names(node, Some("default"), None),
+            "cluster-scoped rejects ns"
+        );
+        assert!(
+            !valid_target_names(pod, Some("BAD"), None),
+            "invalid ns rejected"
+        );
+        assert!(
+            !valid_target_names(pod, Some("default"), Some("BAD")),
+            "invalid name rejected"
+        );
+        assert!(
+            valid_target_names(pod, Some("default"), Some("ok")),
+            "valid ns and name accepted"
+        );
+    }
 }

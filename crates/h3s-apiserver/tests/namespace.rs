@@ -514,3 +514,22 @@ async fn plain_json_and_watch_bypass_table_rendering() {
         "watch"
     );
 }
+
+/// # Panics
+/// Panics when `watch=false` or `watch=0` enters the watch stream path.
+#[tokio::test]
+async fn watch_false_and_zero_return_normal_list_response() {
+    let Ok(dir) = tempfile::tempdir() else { return };
+    let s = Server::start(dir.path()).await;
+    seed_cm(&s).await;
+    for q in ["watch=false", "watch=0"] {
+        let path = format!("/api/v1/namespaces/default/configmaps?{q}&timeoutSeconds=1");
+        let (code, body) = get_with_accept(&s, &path, "application/json").await;
+        assert_eq!(code, 200, "{q}: {body}");
+        assert_eq!(
+            body.get("kind").and_then(Value::as_str),
+            Some("ConfigMapList"),
+            "{q}: {body}"
+        );
+    }
+}
