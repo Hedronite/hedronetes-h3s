@@ -190,3 +190,12 @@ server+agent peak RSS sum **65.7 MiB** / `67,232` KiB). Under 3.32× higher chur
 (leader) / `1,135.1` KiB/min on servers and `297.1` / `312.8` KiB/min on agents;
 post-settle leader `s2` receded from peak `50,264` to median `45,888` KiB and
 should be monitored in any future multi-hour or 50-node soak.
+
+## Single-active workload controllers & CoreDNS (`0.17.0`)
+
+Under `kube-system/h3s-controller-leader`, the active leader runs all six
+workload controllers (`Deployment`, `ReplicaSet`, `DaemonSet`, `StatefulSet`,
+`Job`, `CronJob`), `workload_gc`, namespace GC, and (unless
+`--disable=coredns` is passed) the idempotent `get`-then-`create` CoreDNS
+add-on bootstrapper (`system:h3s:coredns-controller`). `10.43.0.10` is reserved
+out of automatic `ClusterIP` allocation for `kube-system/kube-dns`.

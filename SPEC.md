@@ -1203,6 +1203,45 @@ Shipped on `e64c14c4fa9b00035a6f65fcf2ef974ed354464c`, merged in PR #71 on
   `DaemonSet`, `NetworkPolicy`, 50-node soak, official Kubernetes conformance
   (`KP-41` Sonobuoy), Firecracker, `libkrun`, macOS `h3s agent`, and `v1.0.0`.
 
+### v0.17.0 — workloads, IPv4 `NetworkPolicy` & CoreDNS add-on (shipped)
+
+- **APIs, validation, `/scale`, and `Table`:** `DaemonSet` (`apps/v1`, `ds`),
+  `StatefulSet` (`apps/v1`, `sts`), `Job` (`batch/v1`), `CronJob` (`batch/v1`,
+  `cj`), and `NetworkPolicy` (`networking.k8s.io/v1`, `netpol`), reserved
+  `10.43.0.10` (`kube-system/kube-dns`), `autoscaling/v1` `/scale` for
+  `Deployment`/`ReplicaSet`/`StatefulSet`, and server-side `meta.k8s.io/v1`
+  `Table` rows (`-o wide`).
+- **Controllers & kubelet DNS:** single-active `DaemonSet`, `Job`, `CronJob`
+  (zero-dep 5-field UTC parser), and `StatefulSet` (`OrderedReady`/`Parallel`,
+  `volumeClaimTemplates`, PVC retention policy, `RollingUpdate`/`OnDelete`)
+  under `LeaderElector`, `workload_gc`/namespace cleanup, `h3s-kubelet`
+  `spec.subdomain` DNS search and `setHostnameAsFQDN`, and headless
+  `EndpointSlice` `hostname` records.
+- **IPv4 `NetworkPolicy` (`ip h3s_netpol`):** node-bound sanitized
+  `GET /v1-h3s/netpol` (`?watch=true`), unchanged `NodeRestriction` `v1/pods`
+  isolation, pure planner/renderer emitting `return` verdicts in `in_*`/`eg_*`
+  subchains (preventing same-node Ingress+Egress bypass), and native-mode
+  `h3s-kubelet` watch runtime (`--kubeconfig` mode untouched). Host
+  prerequisite for same-node bridged pods: `br_netfilter` and
+  `net.bridge.bridge-nf-call-iptables=1`.
+- **CoreDNS add-on (`--disable=coredns`):** leader-gated `get`-then-`create`
+  (`409`-safe) bootstrap of `kube-system/coredns` and `Service/kube-dns`
+  (`10.43.0.10`, `:53 -> :1053`).
+- **Loopback & live Linux proof (`v0.17.0`):** stock `kubectl v1.35.3` macOS
+  loopback verified `api-resources`, CoreDNS auto-bootstrap, `Table` `-o wide`,
+  and `sts` `/scale` (retaining PVCs). On Ubuntu 24.04 (`7.0.0-1022-gcp`,
+  `youki v0.7.0`, `containerd v2.3.5`, `nftables v1.0.9`), `DaemonSet`, `Job`,
+  `CronJob`, `StatefulSet` (`h3s.io/local-path` PVCs + headless `EndpointSlice`),
+  `CoreDNS-1.11.3` DNS resolution (via `ctr --net-host` with the bootstrapped
+  SA token), and live kernel `ip h3s_netpol` allow/drop/unselected/restore (with
+  `br_netfilter=1`) all passed.
+- **Honest follow-ups & not in this release:** `KUBERNETES_SERVICE_HOST`/`PORT`
+  env vars on auto-bootstrapped `coredns`, auto-seeded `default/kubernetes`
+  (`10.43.0.1:443`), `coredns` pod sandbox exit `255` on `systemd-resolved`
+  hosts, default `StorageClass`, automatic CA rotation, IPv6 `NetworkPolicy`,
+  50-node soak, official Kubernetes conformance (`KP-41` Sonobuoy),
+  Firecracker, `libkrun`, macOS `h3s agent`, and `v1.0.0`.
+
 ### v1.0.0 — M2 (reserved; contains the old “v0.3” and “v1.0” scopes)
 
 Not shipped. Nothing below is present tense.

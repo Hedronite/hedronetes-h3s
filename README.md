@@ -1,6 +1,6 @@
 # Hedronetes (h3s)
 
-> **Status:** In production use as daily-driver / dogfood agentic node beside K8s/k3s (v0.16.0). Live serving/node/admin certificate renewal & hot-reload (`#40`, manual CA rotation), stock `kubectl` discovery `shortNames` + server-side `meta.k8s.io/v1` `Table` (`-o wide`), default `--cluster-dns 10.43.0.10` on native `h3s agent`, and `0` handwritten production functions `> 9.0` CRAP across all 13 workspace crates ship in 0.16.0 alongside `WatchHub` / Postgres `LISTEN/NOTIFY`, the typed Pod/Container FSM (`#46`), stripped static `musl` attested releases (`KP-39`), native Postgres TLS, and stock-Kubernetes/GKE Standard `v1.34` `h3s agent --kubeconfig` join. Further stress testing is needed before broad production recommend; automatic CA rotation, 50-node soak, official conformance (`KP-41` Sonobuoy), and `v1.0.0` remain reserved. Not a toy reference.
+> **Status:** In production use as daily-driver / dogfood agentic node beside K8s/k3s (v0.17.0). `DaemonSet` (`ds`), `StatefulSet` (`sts` + `volumeClaimTemplates` + headless DNS + `/scale`), `Job`, `CronJob` (`cj`, pure 5-field UTC parser), IPv4 `NetworkPolicy` (`netpol`) via sanitized node-bound `GET /v1-h3s/netpol` and dedicated `ip h3s_netpol` nftables enforcement, and leader-gated auto-bootstrapped CoreDNS (`--disable=coredns`, `kube-dns` at `10.43.0.10`) ship in 0.17.0 alongside live leaf/node/admin cert hot-reload (`#40`, manual CA rotation), stock `kubectl` `shortNames` / `Table` (`-o wide`), `WatchHub` / Postgres `LISTEN/NOTIFY`, typed Pod/Container FSM (`#46`), and `0` handwritten production functions `> 9.0` CRAP across all 13 crates. Further stress testing is needed before broad production recommend; automatic CA rotation, IPv6 `NetworkPolicy`, 50-node soak, official conformance (`KP-41` Sonobuoy), Firecracker, `libkrun`, macOS `h3s agent`, and `v1.0.0` remain reserved. Not a toy reference.
 
 
 <p align="center">
@@ -9,7 +9,7 @@
 
 <p align="center">
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-Apache--2.0-C9A227?style=flat&colorA=111111" alt="Apache-2.0" /></a>
-  <a href="https://github.com/Hedronite/hedronetes-h3s/releases/tag/v0.16.0"><img src="https://img.shields.io/badge/Release-v0.16.0-C9A227?style=flat&colorA=111111" alt="Release v0.16.0" /></a>
+  <a href="https://github.com/Hedronite/hedronetes-h3s/releases/tag/v0.17.0"><img src="https://img.shields.io/badge/Release-v0.17.0-C9A227?style=flat&colorA=111111" alt="Release v0.17.0" /></a>
   <a href="https://github.com/VirtualMachinist/hedronetes-h3s/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/VirtualMachinist/hedronetes-h3s/ci.yml?style=flat&label=CI&colorA=111111&color=C9A227" alt="CI" /></a>
   <a href="https://www.rust-lang.org"><img src="https://img.shields.io/badge/Rust-0042DB?style=flat&colorA=111111&logo=rust&logoColor=C9A227" alt="Rust" /></a>
 </p>
@@ -24,7 +24,7 @@ Teams on EKS, GKE, AKS, or any stock kube API keep their control plane. They joi
 
 > Kubernetes-compatible. Rust-native. Built to sit **beside** your existing control plane — including k3s — not to replace it.
 
-Status: **0.16.0** · Apache-2.0 · API target Kubernetes **v1.34** · Linux amd64 / arm64
+Status: **0.17.0** · Apache-2.0 · API target Kubernetes **v1.34** · Linux amd64 / arm64
 
 ## What this is
 
@@ -36,7 +36,7 @@ Status: **0.16.0** · Apache-2.0 · API target Kubernetes **v1.34** · Linux amd
 ## What this is not
 
 - **Not** “rip out EKS/GKE and move to h3s.”
-- **Not** a claim of full Kubernetes conformance (see [Implemented API](#implemented-api); StatefulSet/Job/PVC/NetworkPolicy still out).
+- **Not** a claim of full Kubernetes conformance (see [Implemented API](#implemented-api); official `KP-41` Sonobuoy conformance and IPv6 `NetworkPolicy` still out).
 - **Not** federation-as-default (optional enterprise packaging later — not the default install story).
 
 ## How EKS/GKE teams use it
@@ -105,7 +105,7 @@ Stock `kubectl` and Helm work against these kinds only (Kubernetes **v1.34** wir
 | rbac.authorization.k8s.io | v1 | ClusterRole | cluster |
 | rbac.authorization.k8s.io | v1 | ClusterRoleBinding | cluster |
 
-StatefulSet, Job, DaemonSet, PVC, and NetworkPolicy are **not shipped**; they are in development.
+`DaemonSet`, `StatefulSet` (with `volumeClaimTemplates`, headless DNS, and `/scale`), `Job`, `CronJob`, `PVC`, and IPv4 `NetworkPolicy` ship in `0.17.0`. IPv6 `NetworkPolicy` and official conformance remain reserved.
 
 ## Supported workloads
 
@@ -249,6 +249,30 @@ through Kata Containers `4.4.0` `runtime-rs` (`kata-clh`) and `virtiofsd`.
 - **Not shipped:** Firecracker, `libkrun`, macOS `h3s agent`, official
   Kubernetes conformance (`KP-41` Sonobuoy), 50-node soak, and `v1.0.0`.
 
+## Workloads, IPv4 NetworkPolicy, and CoreDNS add-on (0.17.0)
+
+- **API, `/scale`, and `Table` UX:** `DaemonSet` (`apps/v1`, `ds`),
+  `StatefulSet` (`apps/v1`, `sts`), `Job` (`batch/v1`), `CronJob` (`batch/v1`,
+  `cj`), and `NetworkPolicy` (`networking.k8s.io/v1`, `netpol`) with
+  `autoscaling/v1` `/scale` for `Deployment`/`ReplicaSet`/`StatefulSet`,
+  server-side `meta.k8s.io/v1` `Table` (`-o wide`), and reserved `10.43.0.10`
+  for `kube-system/kube-dns`.
+- **Single-active controllers:** `DaemonSet`, `Job`, `CronJob` (zero-dep
+  5-field UTC cron parser), and `StatefulSet` (`OrderedReady`/`Parallel`,
+  `volumeClaimTemplates`, PVC retention policy, `RollingUpdate`/`OnDelete`) plus
+  `h3s-kubelet` `spec.subdomain` DNS search and `setHostnameAsFQDN`.
+- **IPv4 `NetworkPolicy` (`ip h3s_netpol`):** least-privilege node-bound
+  `GET /v1-h3s/netpol` (`?watch=true`) projection keeping `NodeRestriction`
+  `v1/pods` isolation intact; owned `ip h3s_netpol` table using `return`
+  subchains (preventing same-node Ingress+Egress bypass) and trailing `drop`.
+  **Host prerequisite:** same-node L2 bridge traffic requires `br_netfilter` and
+  `net.bridge.bridge-nf-call-iptables=1`.
+- **CoreDNS add-on (`--disable=coredns`):** leader-gated `get`-then-`create`
+  bootstrap of `kube-system/coredns` and `Service/kube-dns` (`10.43.0.10`).
+  Verified live against `h3s 0.17.0` on Linux (`7.0.0-1022-gcp`); follow-up
+  items remain for `KUBERNETES_SERVICE_HOST`/`PORT`, `default/kubernetes`
+  (`10.43.0.1:443`), and `systemd-resolved` stub pod-sandbox behavior.
+
 ## Live certificate hot-reload, kubectl UX, and zero CRAP debt (0.16.0)
 
 - **Live `#40` leaf/node/admin cert rotation:** `ReloadableServerCert` and
@@ -315,9 +339,9 @@ through Kata Containers `4.4.0` `runtime-rs` (`kata-clh`) and `virtiofsd`.
 ## Add-ons
 
 - Flavor follows k3s: optional cluster add-ons manifest-managed by the server, each skippable with `--disable=`.
-- **Shipped today:** `h3s server --disable-agent`, and the packaged add-ons **Traefik + ServiceLB** (default-on; `--disable=traefik,servicelb` skips both — see [Shipped](#shipped)).
-- **CoreDNS:** **not shipped**. The cluster PKI issues the `system:coredns` client identity, so CoreDNS can be run manually against a lab cluster, but no add-on manager applies it today.
-- **`--disable=`** (k3s-style, comma-separated add-on names): shipped for Traefik and ServiceLB; see the add-on table in `SPEC.md` §12.
+- **Shipped today:** `h3s server --disable-agent`, and the packaged add-ons **Traefik + ServiceLB + CoreDNS** (all default-on; `--disable=traefik,servicelb,coredns` opts out — see [Shipped](#shipped)).
+- **CoreDNS:** leader-gated, idempotent `get`-then-`create` (plus `409` race handling) bootstrapper creating `kube-system/coredns` (`ServiceAccount`, `ConfigMap`, `Deployment` on non-privileged `:1053` under `restricted-v1`), `ClusterRole`/`ClusterRoleBinding system:coredns`, and `Service kube-system/kube-dns` (`10.43.0.10`, `53/UDP -> 1053`, `53/TCP -> 1053`, `9153/TCP -> 9153`). Live `0.17.0` proof verified `CoreDNS-1.11.3` resolving headless `StatefulSet` pods and `kube-dns` using the auto-bootstrapped SA token; follow-up work remains to inject `KUBERNETES_SERVICE_HOST`/`PORT` under `enableServiceLinks: false`, auto-seed `default/kubernetes` (`10.43.0.1:443`), and investigate the `systemd-resolved` stub sandbox exit inside `h3s-kubelet`.
+- **`--disable=`** (k3s-style, comma-separated add-on names): shipped for `traefik`, `servicelb`, and `coredns`; see `SPEC.md` §12.
 - **Flannel:** an explicit host daemon (systemd unit via the Nix flake), not a h3s add-on and never a DaemonSet. Run it per node yourself. See [`docs/addons.md`](./docs/addons.md).
 
 ## Platform services (Facet, Geode, HedronDB)
@@ -375,7 +399,6 @@ Shipped on `e64c14c4fa9b00035a6f65fcf2ef974ed354464c` (graded `e64c14c`, merged 
 
 - Full Kubernetes conformance (`KP-41` Sonobuoy), 50-node soak, and release
   backlog beyond the shipped 0.14.0/0.15.0 GKE/GCE proofs (see [Status](#status)).
-- StatefulSet, Job, DaemonSet, and NetworkPolicy in core binary.
 - Ingress via Traefik shipped (see [Shipped](#shipped)); mesh and GitOps in development.
 - Seamless Kubernetes integration.
 
