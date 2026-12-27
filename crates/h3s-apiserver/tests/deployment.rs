@@ -216,7 +216,7 @@ async fn real_api_workload_rollout_scale_replacement_restart_and_collection() {
     }
     assert_eq!(objects(&s, "pods").await.len(), 1);
     // Preserve an unrelated same-label Pod owned by another controller.
-    let foreign=request(&s,"POST","/api/v1/namespaces/default/pods",json!({"apiVersion":"v1","kind":"Pod","metadata":{"name":"foreign","labels":{"app":"web"},"ownerReferences":[{"apiVersion":"apps/v1","kind":"StatefulSet","name":"other","uid":"other-uid","controller":true}]},"spec":spec()})).await;
+    let foreign=request(&s,"POST","/api/v1/namespaces/default/pods",json!({"apiVersion":"v1","kind":"Pod","metadata":{"name":"foreign","labels":{"app":"web"},"ownerReferences":[{"apiVersion":"example.com/v1","kind":"CustomWidget","name":"other","uid":"other-uid","controller":true}]},"spec":spec()})).await;
     remove(&s, "deployments", &d).await;
     for _ in 0..3 {
         h3s_controllers::gc_once(gc.clone()).await.unwrap();
@@ -904,4 +904,147 @@ async fn cronjob_schedules_replaces_forbids_prunes_and_gcs() {
         Some(1),
         "gc deletes cronjob job"
     );
+}
+
+fn sts_manifest(replicas: i64) -> Value {
+    let pod_spec = job_pod_template().get("spec").cloned().unwrap_or_default();
+    json!({
+        "apiVersion": "apps/v1",
+        "kind": "StatefulSet",
+        "metadata": {"name": "db", "namespace": "default"},
+        "spec": {
+            "serviceName": "db-hs",
+            "replicas": replicas,
+            "selector": {"matchLabels": {"app": "db"}},
+            "volumeClaimTemplates": [{
+                "metadata": {"name": "data"},
+                "spec": {"accessModes": ["ReadWriteOnce"], "resources": {"requests": {"storage": "1Gi"}}}
+            }],
+            "template": {"metadata": {"labels": {"app": "db"}}, "spec": pod_spec}
+        }
+    })
+}
+
+/// Runs `statefulset_once` for `db`.
+///
+/// # Panics
+/// Panics if `statefulset_once` returns an error.
+async fn tick_sts(sts_c: &kube::Client) {
+    let res = h3s_controllers::statefulset_once(sts_c, "default", "db").await;
+    assert!(res.is_ok(), "statefulset_once failed: {res:?}");
+}
+
+/// Marks a Pod Ready through its status subresource.
+///
+/// # Panics
+/// Panics if the status PUT fails.
+async fn mark_pod_ready(s: &Server, name: &str) {
+    let pod = request(
+        s,
+        "GET",
+        &format!("/api/v1/namespaces/default/pods/{name}"),
+        json!({}),
+    )
+    .await;
+    let mut updated = pod;
+    if let Some(m) = updated.as_object_mut() {
+        m.insert(
+            "status".into(),
+            json!({"phase": "Running", "conditions": [{"type": "Ready", "status": "True"}]}),
+        );
+    }
+    let path = format!("/api/v1/namespaces/default/pods/{name}/status");
+    assert_eq!(
+        s.json(s.admin(), "PUT", &path, updated).await.0,
+        200,
+        "mark {name} ready"
+    );
+}
+
+/// Creates the headless Service and StatefulSet fixtures.
+///
+/// # Panics
+/// Panics if either creation fails.
+async fn seed_sts_and_headless(s: &Server) {
+    let svc = json!({"apiVersion":"v1","kind":"Service","metadata":{"name":"db-hs","namespace":"default"},"spec":{"clusterIP":"None","selector":{"app":"db"},"ports":[{"port":5432}]}});
+    let r1 = s
+        .json(
+            s.admin(),
+            "POST",
+            "/api/v1/namespaces/default/services",
+            svc,
+        )
+        .await;
+    assert_eq!(r1.0, 201, "headless svc");
+    let r2 = s
+        .json(
+            s.admin(),
+            "POST",
+            "/apis/apps/v1/namespaces/default/statefulsets",
+            sts_manifest(2),
+        )
+        .await;
+    assert_eq!(r2.0, 201, "create sts");
+}
+
+/// Scales the StatefulSet down to 1, deletes it, and verifies GC removes `db-0`.
+///
+/// # Panics
+/// Panics if scale-down, delete, or garbage collection fails.
+async fn assert_sts_scale_and_gc(s: &Server, sts_c: &kube::Client, gc_c: kube::Client) {
+    let scale = json!({"apiVersion":"autoscaling/v1","kind":"Scale","metadata":{"name":"db","namespace":"default"},"spec":{"replicas":1}});
+    let put = s
+        .json(
+            s.admin(),
+            "PUT",
+            "/apis/apps/v1/namespaces/default/statefulsets/db/scale",
+            scale,
+        )
+        .await;
+    assert_eq!(put.0, 200, "scale to 1");
+    tick_sts(sts_c).await;
+    assert_eq!(objects(s, "pods").await.len(), 1, "scales down db-1");
+    let del = s
+        .json(
+            s.admin(),
+            "DELETE",
+            "/apis/apps/v1/namespaces/default/statefulsets/db",
+            json!({}),
+        )
+        .await;
+    assert_eq!(del.0, 200, "delete sts");
+    assert_eq!(
+        h3s_controllers::gc_once(gc_c).await.ok(),
+        Some(1),
+        "gc deletes db-0"
+    );
+}
+
+/// Verifies StatefulSet `OrderedReady`, headless Service, PVCs, `/scale`, and GC.
+///
+/// # Panics
+/// Panics if StatefulSet lifecycle, PVC creation, scaling, or GC diverges.
+#[tokio::test]
+async fn statefulset_headless_pvcs_scale_and_gc() {
+    let Ok(dir) = tempfile::tempdir() else {
+        return;
+    };
+    let s = Server::start(dir.path()).await;
+    let sts_c = client(&s, h3s_controllers::STATEFULSET_CONTROLLER_ID).await;
+    let gc_c = client(&s, h3s_controllers::WORKLOAD_GC_ID).await;
+    seed_sts_and_headless(&s).await;
+    tick_sts(&sts_c).await;
+    assert_eq!(
+        objects(&s, "pods").await.len(),
+        1,
+        "ordered creates db-0 only"
+    );
+    mark_pod_ready(&s, "db-0").await;
+    tick_sts(&sts_c).await;
+    assert_eq!(
+        objects(&s, "pods").await.len(),
+        2,
+        "creates db-1 after db-0 Ready"
+    );
+    assert_sts_scale_and_gc(&s, &sts_c, gc_c).await;
 }

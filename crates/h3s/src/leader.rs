@@ -74,6 +74,7 @@ struct Work {
     daemonsets: Client,
     jobs: Client,
     cronjobs: Client,
+    statefulsets: Client,
     replicasets: Client,
     workload_gc: Client,
     scheduler: Client,
@@ -448,6 +449,7 @@ struct WorkClients {
     daemonsets: Client,
     jobs: Client,
     cronjobs: Client,
+    statefulsets: Client,
     replicasets: Client,
     workload_gc: Client,
     scheduler: Client,
@@ -521,18 +523,33 @@ async fn app_clients(
     Ok((deployments, daemonsets, jobs, cronjobs))
 }
 
-/// Build the workload and scheduler leader clients.
+/// Build the StatefulSet and ReplicaSet leader clients.
 ///
 /// # Errors
 /// Returns client construction or kubeconfig errors.
-async fn work_clients(config: &LeaderConfig) -> Result<WorkClients, SetupError> {
-    let (deployments, daemonsets, jobs, cronjobs) = app_clients(config).await?;
+async fn set_clients(config: &LeaderConfig) -> Result<(Client, Client), SetupError> {
+    let statefulsets = crate::kubeconfig::client_for(
+        &config.pki,
+        &config.endpoint,
+        h3s_controllers::STATEFULSET_CONTROLLER_ID,
+    )
+    .await?;
     let replicasets = crate::kubeconfig::client_for(
         &config.pki,
         &config.endpoint,
         h3s_controllers::REPLICASET_CONTROLLER_ID,
     )
     .await?;
+    Ok((statefulsets, replicasets))
+}
+
+/// Build the workload and scheduler leader clients.
+///
+/// # Errors
+/// Returns client construction or kubeconfig errors.
+async fn work_clients(config: &LeaderConfig) -> Result<WorkClients, SetupError> {
+    let (deployments, daemonsets, jobs, cronjobs) = app_clients(config).await?;
+    let (statefulsets, replicasets) = set_clients(config).await?;
     let workload_gc = crate::kubeconfig::client_for(
         &config.pki,
         &config.endpoint,
@@ -547,6 +564,7 @@ async fn work_clients(config: &LeaderConfig) -> Result<WorkClients, SetupError> 
         daemonsets,
         jobs,
         cronjobs,
+        statefulsets,
         replicasets,
         workload_gc,
         scheduler,
@@ -602,6 +620,7 @@ async fn prepare(config: &LeaderConfig) -> Result<Work, SetupError> {
         daemonsets: work.daemonsets,
         jobs: work.jobs,
         cronjobs: work.cronjobs,
+        statefulsets: work.statefulsets,
         replicasets: work.replicasets,
         workload_gc: work.workload_gc,
         scheduler: work.scheduler,
@@ -706,6 +725,11 @@ fn spawn_app_children(children: &mut JoinSet<()>, work: &Work, cancel: &Cancella
     let token = cancel.clone();
     children.spawn(supervise("cronjob controller", token, move || {
         h3s_controllers::run_cronjob_controller(client.clone())
+    }));
+    let client = work.statefulsets.clone();
+    let token = cancel.clone();
+    children.spawn(supervise("statefulset controller", token, move || {
+        h3s_controllers::run_statefulset_controller(client.clone())
     }));
     let client = work.replicasets.clone();
     let token = cancel.clone();
@@ -2017,9 +2041,9 @@ mod tests {
     }
 
     /// # Panics
-    /// Panics if `spawn_app_children` does not spawn all five app controllers.
+    /// Panics if `spawn_app_children` does not spawn all six app controllers.
     #[tokio::test]
-    async fn spawn_app_children_starts_all_five_workload_controllers() {
+    async fn spawn_app_children_starts_all_six_workload_controllers() {
         let Ok(uri) = "http://127.0.0.1:1".parse() else {
             return;
         };
@@ -2038,6 +2062,7 @@ mod tests {
             daemonsets: client.clone(),
             jobs: client.clone(),
             cronjobs: client.clone(),
+            statefulsets: client.clone(),
             replicasets: client.clone(),
             workload_gc: client.clone(),
             scheduler: client,
@@ -2052,8 +2077,8 @@ mod tests {
         spawn_app_children(&mut children, &work, &cancel);
         assert_eq!(
             children.len(),
-            5,
-            "deployments, daemonsets, jobs, cronjobs, replicasets"
+            6,
+            "deployments, daemonsets, jobs, cronjobs, statefulsets, replicasets"
         );
         cancel.cancel();
         children.abort_all();
