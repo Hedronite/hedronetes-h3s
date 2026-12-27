@@ -3,6 +3,54 @@
 All notable changes to h3s are recorded here. The version is the git tag,
 the Cargo workspace version, and `h3s --version`.
 
+## [0.17.0] - 2026-12-27
+
+Workloads (`DaemonSet`, `StatefulSet`, `Job`, `CronJob`), IPv4 `NetworkPolicy`
+(`ip h3s_netpol`), and leader-gated CoreDNS add-on (`--disable=coredns`). Not
+Kubernetes conformance. Not `v1.0.0`.
+
+### Added
+
+- **API, strategy, `/scale`, and `Table` UX:** registered `DaemonSet` (`ds`),
+  `StatefulSet` (`sts`), `Job`, `CronJob` (`cj`), and `NetworkPolicy` (`netpol`)
+  in `h3s-apiserver`, reserved `10.43.0.10` for `kube-system/kube-dns`, and
+  added `autoscaling/v1` `/scale` for `Deployment`, `ReplicaSet`, and
+  `StatefulSet`.
+- **Controllers & kubelet DNS:** added `DaemonSet`, `Job`, `CronJob` (zero-dep
+  5-field UTC cron evaluator), and `StatefulSet` controllers under
+  `LeaderElector` plus `workload_gc` / namespace cleanup, `h3s-kubelet`
+  `spec.subdomain` DNS search and `setHostnameAsFQDN`, and headless
+  `EndpointSlice` `hostname` publishing.
+- **IPv4 `NetworkPolicy` (`ip h3s_netpol`):** added sanitized node-bound
+  `GET /v1-h3s/netpol` (`?watch=true`) keeping `NodeRestriction` `v1/pods`
+  isolation intact, pure deterministic planner/renderer using `return`
+  subchains (preventing same-node Ingress+Egress bypass), and parameterized
+  `nft::Backend` + watch runtime wired into native `h3s-kubelet` mode only
+  (`--kubeconfig` mode unaffected). Requires `br_netfilter` +
+  `net.bridge.bridge-nf-call-iptables=1` for same-node bridged enforcement.
+- **CoreDNS add-on (`--disable=coredns`):** leader-gated `get`-then-`create`
+  (`409`-safe) bootstrapper in `h3s-controllers::coredns` using seeded
+  `system:h3s:coredns-controller` RBAC, binding non-privileged `:1053` under
+  `restricted-v1` behind `Service kube-system/kube-dns` (`10.43.0.10`).
+
+### Changed
+
+- Workspace and internal `h3s-*` Cargo pins bumped from `0.16.0` to `0.17.0`
+  (external dependency versions unchanged).
+
+### Known Boundaries & Follow-Ups (Observed on Live Linux Proof)
+
+- Auto-bootstrapped `kube-system/coredns` needs follow-up wiring for
+  `KUBERNETES_SERVICE_HOST`/`KUBERNETES_SERVICE_PORT` (under
+  `enableServiceLinks: false`), an auto-seeded `default/kubernetes` Service
+  (`10.43.0.1:443`), and investigation of `coredns` exit `255` inside the
+  `h3s-kubelet` sandbox on `systemd-resolved` hosts.
+- Same-node L2 bridge `NetworkPolicy` enforcement requires host `br_netfilter`
+  and `net.bridge.bridge-nf-call-iptables=1`.
+- Automatic root CA rotation, IPv6 `NetworkPolicy`, 50-node soak, official
+  conformance (`KP-41` Sonobuoy), Firecracker, `libkrun`, macOS `h3s agent`,
+  and `v1.0.0` remain not shipped.
+
 ## [0.16.0] - 2026-12-26
 
 Live certificate hot-reload (`#40`), stock `kubectl` UX, and zero handwritten

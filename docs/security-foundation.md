@@ -62,3 +62,21 @@ running servers or agents:
   covers serving, node, and admin **leaf** certificates only. It does **NOT**
   rotate the root CA key (10-year ECDSA validity). Root CA rotation remains a
   planned manual maintenance procedure.
+
+## IPv4 `NetworkPolicy` isolation (`ip h3s_netpol`, `0.17.0`)
+
+- **Least-privilege projection (`GET /v1-h3s/netpol`):** strictly node-bound via
+  `user.node_name()` (`403` for non-node callers, `405` for non-`GET`),
+  returning only sanitized `NetpolSnapshot` data (pod IPs, labels, ports,
+  namespace labels, and `NetworkPolicy` specs — zero env, args, volumes, secret
+  refs, or annotations). `NodeRestriction` isolation on `GET /api/v1/pods` is
+  unchanged.
+- **Dedicated owned nftables table (`ip h3s_netpol`):** owned with comment
+  `hedronetes.io/netpol/v1:<digest>` (refuses foreign tables), separate from
+  `ip h3s_proxy`. Per-pod subchains (`in_*` / `eg_*`) emit `return` on allow
+  rules and end with `drop` so same-node Ingress+Egress policies cannot bypass
+  one another. Enabled only in native `h3s agent` mode (`--kubeconfig` mode
+  keeps `NetworkPolicy` disabled).
+- **Scope & host prerequisite:** IPv4 only (IPv6 `NetworkPolicy` is not
+  shipped). On Linux hosts using a CNI bridge, same-node pod-to-pod enforcement
+  requires `br_netfilter` and `net.bridge.bridge-nf-call-iptables=1`.
