@@ -78,7 +78,7 @@ impl Endpoints {
     ///
     /// # Errors
     /// Returns the last retryable error or the first non-retryable error.
-    async fn failover<T, F, Fut>(&self, mut attempt: F) -> Result<T>
+    pub(crate) async fn failover<T, F, Fut>(&self, mut attempt: F) -> Result<T>
     where
         F: FnMut(Url) -> Fut,
         Fut: std::future::Future<Output = Result<T>>,
@@ -98,6 +98,17 @@ impl Endpoints {
             Some(error) => Err(error),
             None => Err(Error::Invalid("no API endpoints configured")),
         }
+    }
+    /// Fetch the sanitized `/v1-h3s/netpol` snapshot using sticky failover.
+    ///
+    /// # Errors
+    /// Returns the last retryable error or the first non-retryable API error.
+    pub(crate) async fn netpol_snapshot(
+        &self,
+        client: &Client,
+    ) -> Result<crate::netpol::NetpolSnapshot> {
+        self.failover(|url| async move { crate::netpol_api::fetch_netpol(client, &url).await })
+            .await
     }
     /// Fetch a consistent snapshot through the active endpoint with failover.
     ///

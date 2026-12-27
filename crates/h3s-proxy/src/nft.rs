@@ -12,6 +12,7 @@ use tokio::{
 
 pub(crate) struct Backend {
     binary: PathBuf,
+    table: &'static str,
     owner: String,
     applied: Option<String>,
     observed: Option<Value>,
@@ -22,6 +23,18 @@ fn valid_binary(binary: &Path) -> bool {
 fn valid_owner(owner: &str) -> bool {
     owner.len() == 64 && owner.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
+fn valid_table_name(table: &str) -> bool {
+    !table.is_empty()
+        && table
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+}
+fn valid_owner_prefix(prefix: &str) -> bool {
+    !prefix.is_empty()
+        && prefix
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'/' | b'-' | b'_'))
+}
 /// # Errors
 /// Returns a proxy error.
 fn table_objects<'a>(value: &'a Value, message: &'static str) -> Result<&'a [Value]> {
@@ -31,10 +44,10 @@ fn table_objects<'a>(value: &'a Value, message: &'static str) -> Result<&'a [Val
         .map(Vec::as_slice)
         .ok_or(Error::Invalid(message))
 }
-fn find_table(objects: &[Value], owner: Option<&str>) -> bool {
+fn find_table(objects: &[Value], table: &str, owner: Option<&str>) -> bool {
     objects.iter().any(|object| {
         object.pointer("/table/family").and_then(Value::as_str) == Some("ip")
-            && object.pointer("/table/name").and_then(Value::as_str) == Some(TABLE)
+            && object.pointer("/table/name").and_then(Value::as_str) == Some(table)
             && owner.is_none_or(|owner| {
                 object.pointer("/table/comment").and_then(Value::as_str) == Some(owner)
             })
@@ -85,14 +98,29 @@ impl Backend {
     /// # Errors
     /// Returns a proxy error.
     pub fn new(binary: &Path, owner: &str) -> Result<Self> {
-        if !valid_binary(binary) || !valid_owner(owner) {
+        Self::new_for_table(binary, TABLE, "hedronetes.io/service-proxy/v1", owner)
+    }
+    /// # Errors
+    /// Returns a proxy error when the binary, table, owner prefix, or digest is invalid.
+    pub fn new_for_table(
+        binary: &Path,
+        table: &'static str,
+        owner_prefix: &'static str,
+        owner: &str,
+    ) -> Result<Self> {
+        if !valid_binary(binary)
+            || !valid_owner(owner)
+            || !valid_table_name(table)
+            || !valid_owner_prefix(owner_prefix)
+        {
             return Err(Error::Invalid(
-                "require an absolute nft executable and ownership digest",
+                "require an absolute nft executable, table, prefix, and ownership digest",
             ));
         }
         Ok(Self {
             binary: binary.into(),
-            owner: format!("hedronetes.io/service-proxy/v1:{owner}"),
+            table,
+            owner: format!("{owner_prefix}:{owner}"),
             applied: None,
             observed: None,
         })
@@ -141,14 +169,14 @@ impl Backend {
     async fn inspect(&self) -> Result<Option<Value>> {
         let inventory = self.json(&["--json", "list", "tables"]).await?;
         let objects = table_objects(&inventory, "invalid nft table inventory")?;
-        if !find_table(objects, None) {
+        if !find_table(objects, self.table, None) {
             return Ok(None);
         }
         let table = self
-            .json(&["--json", "--stateless", "list", "table", "ip", TABLE])
+            .json(&["--json", "--stateless", "list", "table", "ip", self.table])
             .await?;
         let objects = table_objects(&table, "invalid nft table state")?;
-        if !find_table(objects, Some(&self.owner)) {
+        if !find_table(objects, self.table, Some(&self.owner)) {
             return Err(Error::Invalid(
                 "refusing to modify a foreign nftables table",
             ));
@@ -164,7 +192,7 @@ impl Backend {
         self.command(&["--file", "-"], Some(rules)).await?;
         self.observed = self.inspect().await?;
         if self.observed.is_none() {
-            return Err(Error::Invalid("applied proxy table is missing"));
+            return Err(Error::Invalid("applied nftables table is missing"));
         }
         self.applied = Some(rules.to_owned());
         Ok(())
@@ -422,5 +450,56 @@ mod tests {
             .reconcile(&"x".repeat(MAX_RULESET + 1), false)
             .await
             .is_err());
+    }
+
+    fn write_foreign_netpol_nft(dir: &Path) -> Option<PathBuf> {
+        let script = dir.join("nft");
+        let inv = r#"{"nftables":[{"table":{"family":"ip","name":"h3s_netpol"}}]}"#;
+        let tbl =
+            r#"{"nftables":[{"table":{"family":"ip","name":"h3s_netpol","comment":"foreign"}}]}"#;
+        let body = format!("#!/bin/sh\ncase \"$*\" in\n'--json list tables') printf '%s' '{inv}' ;;\n'--json --stateless list table ip h3s_netpol') printf '%s' '{tbl}' ;;\n*) exit 1 ;;\nesac\n");
+        std::fs::write(&script, body).ok()?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = std::fs::metadata(&script).ok()?.permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&script, perms).ok()?;
+        }
+        Some(script)
+    }
+
+    /// # Panics
+    /// Panics if `new_for_table` accepts bad table/prefix values or modifies a foreign table.
+    #[tokio::test]
+    async fn new_for_table_validates_inputs_and_refuses_foreign_netpol_table() {
+        let Ok(dir) = tempfile::tempdir() else { return };
+        let owner = "c".repeat(64);
+        assert!(
+            Backend::new_for_table(Path::new("/bin/sh"), "", "p/v1", &owner).is_err(),
+            "empty table"
+        );
+        assert!(
+            Backend::new_for_table(Path::new("/bin/sh"), "h3s-bad", "p/v1", &owner).is_err(),
+            "hyphen table"
+        );
+        assert!(
+            Backend::new_for_table(Path::new("/bin/sh"), "h3s_netpol", "", &owner).is_err(),
+            "empty prefix"
+        );
+        let script = write_foreign_netpol_nft(dir.path());
+        assert!(script.is_some(), "write script");
+        let Some(script) = script else { return };
+        let backend_res =
+            Backend::new_for_table(&script, "h3s_netpol", "hedronetes.io/netpol/v1", &owner);
+        assert!(backend_res.is_ok(), "backend created");
+        let Ok(mut backend) = backend_res else { return };
+        assert!(
+            backend
+                .reconcile("table ip h3s_netpol {}", false)
+                .await
+                .is_err(),
+            "foreign table refused"
+        );
     }
 }

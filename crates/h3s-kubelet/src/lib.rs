@@ -1290,7 +1290,43 @@ impl Agent {
             }
         }
     }
-    /// Run the optional native Service proxy until it fails or the agent stops.
+    fn netpol_enabled(&self) -> bool {
+        self.join_mode != JoinMode::Kubeconfig
+    }
+    fn proxy_config(&self, nft_binary: &Path, owner: String) -> h3s_proxy::Config {
+        h3s_proxy::Config {
+            nft_binary: nft_binary.to_path_buf(),
+            state_dir: self.agent_dir.join("service-proxy"),
+            node_name: self.name.clone(),
+            owner,
+        }
+    }
+    /// # Errors
+    /// Returns proxy or netpol loop execution errors.
+    async fn run_proxy_tasks(
+        &self,
+        nft_binary: &Path,
+        owner: &str,
+        endpoints: &h3s_proxy::Endpoints,
+    ) -> Result<()> {
+        let proxy_cfg = self.proxy_config(nft_binary, owner.to_owned());
+        let proxy = h3s_proxy::run(
+            proxy_cfg,
+            self.client.clone(),
+            endpoints,
+            self.proxy_ready.clone(),
+        );
+        if !self.netpol_enabled() {
+            return Ok(proxy.await?);
+        }
+        let netpol_cfg = self.proxy_config(nft_binary, owner.to_owned());
+        tokio::try_join!(
+            proxy,
+            h3s_proxy::run_netpol(netpol_cfg, self.client.clone(), endpoints)
+        )?;
+        Ok(())
+    }
+    /// Run the optional native Service proxy (and `NetworkPolicy` loop in native join mode).
     ///
     /// # Errors
     /// Returns proxy endpoint validation or nft rule-programming failures.
@@ -1304,19 +1340,7 @@ impl Agent {
             Sha256::digest(format!("{}\n{}", self.ca_pem, self.name).as_bytes())
         );
         let endpoints = h3s_proxy::Endpoints::new(self.endpoints.clone())?;
-        h3s_proxy::run(
-            h3s_proxy::Config {
-                nft_binary: nft_binary.clone(),
-                state_dir: self.agent_dir.join("service-proxy"),
-                node_name: self.name.clone(),
-                owner,
-            },
-            self.client.clone(),
-            &endpoints,
-            self.proxy_ready.clone(),
-        )
-        .await?;
-        Ok(())
+        self.run_proxy_tasks(nft_binary, &owner, &endpoints).await
     }
 }
 fn handle_watch_message(message: watch::Message, queue: &mut watch::WorkQueue) -> bool {
@@ -1607,6 +1631,68 @@ mod tests {
         assert!(
             proxy_agent.proxy_loop().await.is_err(),
             "empty endpoints fail"
+        );
+        assert!(proxy_agent.netpol_enabled(), "native join enables netpol");
+        proxy_agent.join_mode = JoinMode::Kubeconfig;
+        assert!(!proxy_agent.netpol_enabled(), "kubeconfig disables netpol");
+        let cfg = proxy_agent.proxy_config(Path::new("/bin/true"), "a".repeat(64));
+        assert_eq!(cfg.node_name, proxy_agent.name, "proxy_config node_name");
+    }
+
+    /// # Panics
+    /// Panics if `run_proxy_tasks` starts netpol in kubeconfig mode or skips it in native mode.
+    fn write_noop_nft(dir: &Path) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let nft = dir.join("fake-nft");
+        std::fs::write(
+            &nft,
+            "#!/bin/sh
+printf '{\"nftables\":[]}'
+",
+        )
+        .expect("write nft");
+        let mut perms = std::fs::metadata(&nft).expect("meta").permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&nft, perms).expect("chmod");
+        nft
+    }
+
+    /// # Panics
+    /// Panics if `run_proxy_tasks` starts netpol in kubeconfig mode or skips it in native mode.
+    #[tokio::test]
+    async fn run_proxy_tasks_gates_netpol_by_join_mode() {
+        let client = client().expect("client");
+        let url = Url::parse("https://127.0.0.1:1/").expect("url");
+        let endpoints = h3s_proxy::Endpoints::new(vec![url]).expect("endpoints");
+        let owner = "a".repeat(64);
+        let dir = tempfile::tempdir().expect("tempdir");
+        let nft = write_noop_nft(dir.path());
+        let mut kc = test_agent(dir.path(), None, client.clone()).expect("agent");
+        kc.agent_dir = dir.path().join("kc-agent");
+        kc.join_mode = JoinMode::Kubeconfig;
+        h3s_certs::private::directory(&kc.agent_dir).expect("kc dir");
+        drop(
+            tokio::time::timeout(
+                Duration::from_millis(80),
+                kc.run_proxy_tasks(&nft, &owner, &endpoints),
+            )
+            .await,
+        );
+        assert!(
+            !kc.agent_dir.join("service-proxy/.netpol.lock").exists(),
+            "kubeconfig skips netpol"
+        );
+        let mut native = test_agent(dir.path(), None, client).expect("agent");
+        native.agent_dir = dir.path().join("native-agent");
+        h3s_certs::private::directory(&native.agent_dir).expect("native dir");
+        let res = tokio::time::timeout(
+            Duration::from_millis(80),
+            native.run_proxy_tasks(&nft, &owner, &endpoints),
+        )
+        .await;
+        assert!(
+            native.agent_dir.join("service-proxy/.netpol.lock").exists(),
+            "native starts netpol; res={res:?}"
         );
     }
 
