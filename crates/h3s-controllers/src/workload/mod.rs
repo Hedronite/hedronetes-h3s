@@ -1,16 +1,18 @@
 //! API-only workload ownership, rollout and background collection.
+mod daemonset;
 mod deployment;
 mod endpoints;
 mod replicaset;
 use crate::{Error, ResourceCount};
 use chrono::{DateTime, Utc};
+pub use daemonset::{daemonset_once, run_daemonset_controller, DAEMONSET_CONTROLLER_ID};
 pub use deployment::{deployment_once, run_deployment_controller};
 pub use endpoints::{
     endpoint_gc_once, endpoints_once, run_endpoint_controller, ENDPOINT_CONTROLLER_ID,
 };
 use futures_util::StreamExt;
 use k8s_openapi::api::{
-    apps::v1::{Deployment, ReplicaSet},
+    apps::v1::{DaemonSet, Deployment, ReplicaSet},
     core::v1::Pod,
 };
 use kube::{
@@ -283,6 +285,24 @@ fn failure(error: &Error) -> String {
 }
 
 /// # Errors
+async fn fetch_owner_uid<K>(
+    client: &Client,
+    namespace: &str,
+    name: &str,
+) -> Result<Option<String>, Error>
+where
+    K: Clone
+        + Debug
+        + DeserializeOwned
+        + Resource<DynamicType = (), Scope = k8s_openapi::NamespaceResourceScope>,
+{
+    Ok(Api::<K>::namespaced(client.clone(), namespace)
+        .get_opt(name)
+        .await?
+        .and_then(|object| object.uid()))
+}
+
+/// # Errors
 async fn owner_exists(
     client: &Client,
     kind: &str,
@@ -290,17 +310,11 @@ async fn owner_exists(
     name: &str,
     uid: &str,
 ) -> Result<bool, Error> {
-    let found = if kind == "Deployment" {
-        Api::<Deployment>::namespaced(client.clone(), namespace)
-            .get_opt(name)
-            .await?
-            .and_then(|object| object.uid())
-    } else {
-        Api::<ReplicaSet>::namespaced(client.clone(), namespace)
-            .get_opt(name)
-            .await?
-            .and_then(|object| object.uid())
-    };
+    let found = match kind {
+        "Deployment" => fetch_owner_uid::<Deployment>(client, namespace, name).await,
+        "DaemonSet" => fetch_owner_uid::<DaemonSet>(client, namespace, name).await,
+        _ => fetch_owner_uid::<ReplicaSet>(client, namespace, name).await,
+    }?;
     Ok(found.as_deref() == Some(uid))
 }
 /// # Errors
@@ -349,25 +363,42 @@ async fn collect_orphan(client: &Client, object: &Value, kind: &str) -> Result<b
     }
     delete_orphan(client, object, kind, namespace).await
 }
-/// Only Pod -> ReplicaSet and ReplicaSet -> Deployment single-controller ownership.
+/// # Errors
+async fn collect_orphans(
+    client: &Client,
+    objects: &[Value],
+    kind: &str,
+) -> Result<ResourceCount, Error> {
+    let mut deleted = 0;
+    for object in objects {
+        deleted += usize::from(collect_orphan(client, object, kind).await?);
+    }
+    Ok(deleted)
+}
+
+/// Only Pod -> ReplicaSet/DaemonSet and ReplicaSet -> Deployment single-controller ownership.
 /// Re-read the actual owner; errors never authorize collection.
 /// # Errors
 pub async fn gc_once(client: Client) -> Result<ResourceCount, Error> {
     let sets = list(&Api::<ReplicaSet>::all(client.clone())).await?;
     let pods = list(&Api::<Pod>::all(client.clone())).await?;
-    let mut deleted = 0;
-    for (objects, kind) in [(&sets, "Deployment"), (&pods, "ReplicaSet")] {
-        for object in objects {
-            deleted += usize::from(collect_orphan(&client, object, kind).await?);
-        }
-    }
-    Ok(deleted)
+    let ds = collect_orphans(&client, &sets, "Deployment").await?;
+    let rs = collect_orphans(&client, &pods, "ReplicaSet").await?;
+    let dsets = collect_orphans(&client, &pods, "DaemonSet").await?;
+    Ok(ds + rs + dsets)
 }
 /// # Errors
 pub async fn run_workload_gc(client: Client) -> Result<(), Error> {
     let mut sets = Box::pin(
         watcher(
             Api::<ReplicaSet>::all(client.clone()),
+            watcher::Config::default(),
+        )
+        .default_backoff(),
+    );
+    let mut daemonsets = Box::pin(
+        watcher(
+            Api::<DaemonSet>::all(client.clone()),
             watcher::Config::default(),
         )
         .default_backoff(),
@@ -380,6 +411,7 @@ pub async fn run_workload_gc(client: Client) -> Result<(), Error> {
     loop {
         tokio::select! {
             _ = sets.next() => {}
+            _ = daemonsets.next() => {}
             _ = pods.next() => {}
             _ = tick.tick() => {}
         }
@@ -545,6 +577,64 @@ mod mutation_tests {
         assert!(eligible_owner(&wrong_api, "Deployment").is_none());
         let wrong_kind = json!({"apiVersion":"apps/v1","kind":"Deployment","metadata":{"name":"d","namespace":"default","uid":"d1","ownerReferences":[{"apiVersion":"apps/v1","kind":"ReplicaSet","name":"top","uid":"u","controller":true}]}});
         assert!(eligible_owner(&wrong_kind, "Deployment").is_none());
+    }
+
+    /// # Panics
+    /// Panics if DaemonSet orphan ownership verification fails.
+    #[tokio::test]
+    async fn owner_exists_checks_daemonset_uid() {
+        let api = MockApi::start().await;
+        api.route(
+            "GET",
+            "/apis/apps/v1/namespaces/default/daemonsets/agent",
+            200,
+            json!({"apiVersion":"apps/v1","kind":"DaemonSet","metadata":{"name":"agent","namespace":"default","uid":"ds-1"}}),
+        );
+        assert!(
+            owner_exists(&api.client, "DaemonSet", "default", "agent", "ds-1")
+                .await
+                .unwrap()
+        );
+        assert!(
+            !owner_exists(&api.client, "DaemonSet", "default", "agent", "ds-2")
+                .await
+                .unwrap()
+        );
+    }
+
+    /// # Panics
+    /// Panics if `gc_once` fails to sum Deployment, ReplicaSet, and DaemonSet orphan counts.
+    #[tokio::test]
+    async fn gc_once_sums_all_orphan_kinds() {
+        let api = MockApi::start().await;
+        let orphan_rs = json!({"apiVersion":"apps/v1","kind":"ReplicaSet","metadata":{"name":"ors","namespace":"default","uid":"u-ors","resourceVersion":"1","ownerReferences":[{"apiVersion":"apps/v1","kind":"Deployment","name":"gone-d","uid":"u-gd","controller":true}]}});
+        let orphan_rs_pod = json!({"apiVersion":"v1","kind":"Pod","metadata":{"name":"op-rs","namespace":"default","uid":"u-oprs","resourceVersion":"1","ownerReferences":[{"apiVersion":"apps/v1","kind":"ReplicaSet","name":"gone-rs","uid":"u-grs","controller":true}]}});
+        let orphan_ds_pod = json!({"apiVersion":"v1","kind":"Pod","metadata":{"name":"op-ds","namespace":"default","uid":"u-opds","resourceVersion":"1","ownerReferences":[{"apiVersion":"apps/v1","kind":"DaemonSet","name":"gone-ds","uid":"u-gds","controller":true}]}});
+        api.route("GET", "/apis/apps/v1/replicasets", 200, json!({"apiVersion":"apps/v1","kind":"ReplicaSetList","metadata":{"resourceVersion":"1"},"items":[orphan_rs]}));
+        api.route("GET", "/api/v1/pods", 200, json!({"apiVersion":"v1","kind":"PodList","metadata":{"resourceVersion":"1"},"items":[orphan_rs_pod, orphan_ds_pod]}));
+        api.route(
+            "DELETE",
+            "/apis/apps/v1/namespaces/default/replicasets/ors",
+            200,
+            json!({"kind":"Status","status":"Success","code":200}),
+        );
+        api.route(
+            "DELETE",
+            "/api/v1/namespaces/default/pods/op-rs",
+            200,
+            json!({"kind":"Status","status":"Success","code":200}),
+        );
+        api.route(
+            "DELETE",
+            "/api/v1/namespaces/default/pods/op-ds",
+            200,
+            json!({"kind":"Status","status":"Success","code":200}),
+        );
+        let removed = gc_once(api.client.clone()).await.unwrap();
+        assert_eq!(
+            removed, 3,
+            "expected 1 RS + 1 RS pod + 1 DS pod deleted, got {removed}"
+        );
     }
 
     #[tokio::test]

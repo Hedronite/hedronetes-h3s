@@ -485,3 +485,160 @@ async fn deployment_runtimeclass_pod_gets_merged_scheduling() {
     .await;
     assert!(at(&stored, &["spec", "template", "spec", "nodeSelector"]).is_null());
 }
+
+fn ds_manifest(image: &str, strategy: &str, role: &str) -> Value {
+    json!({
+        "apiVersion": "apps/v1",
+        "kind": "DaemonSet",
+        "metadata": {"name": "ds-agent", "namespace": "default"},
+        "spec": {
+            "selector": {"matchLabels": {"app": "ds-agent"}},
+            "updateStrategy": {"type": strategy},
+            "template": {
+                "metadata": {"labels": {"app": "ds-agent"}},
+                "spec": {
+                    "automountServiceAccountToken": false,
+                    "nodeSelector": {"role": role},
+                    "securityContext": {"runAsNonRoot": true, "runAsUser": 65532, "runAsGroup": 65532, "seccompProfile": {"type": "RuntimeDefault"}},
+                    "containers": [{
+                        "name": "agent",
+                        "image": image,
+                        "securityContext": {"allowPrivilegeEscalation": false, "readOnlyRootFilesystem": true, "capabilities": {"drop": ["ALL"]}}
+                    }]
+                }
+            }
+        }
+    })
+}
+
+/// Seeds a Node with the supplied role label.
+///
+/// # Panics
+/// Panics if the Node POST fails.
+async fn seed_ds_node(s: &Server, name: &str, role: &str) {
+    let body =
+        json!({"apiVersion":"v1","kind":"Node","metadata":{"name":name,"labels":{"role":role}}});
+    let (code, resp) = s.json(s.admin(), "POST", "/api/v1/nodes", body).await;
+    assert_eq!(code, 201, "node {name}: {resp}");
+}
+
+/// Updates the DaemonSet manifest using the current resourceVersion.
+///
+/// # Panics
+/// Panics if the DaemonSet GET or PUT fails.
+async fn put_ds(s: &Server, image: &str, strategy: &str, role: &str) {
+    let path = "/apis/apps/v1/namespaces/default/daemonsets/ds-agent";
+    let cur = request(s, "GET", path, json!({})).await;
+    let mut updated = ds_manifest(image, strategy, role);
+    if let (Some(rv), Some(meta)) = (
+        cur.pointer("/metadata/resourceVersion").cloned(),
+        updated.get_mut("metadata").and_then(Value::as_object_mut),
+    ) {
+        meta.insert("resourceVersion".into(), rv);
+    }
+    let (code, body) = s.json(s.admin(), "PUT", path, updated).await;
+    assert_eq!(code, 200, "put ds: {body}");
+}
+
+/// Verifies narrow-selector pruning, recreation, and `gc_once` cleanup for a DaemonSet.
+///
+/// # Panics
+/// Panics if pruning, recreation, or GC deletion count diverges.
+/// Runs one DaemonSet reconciliation pass for `ds-agent`.
+///
+/// # Panics
+/// Panics if `daemonset_once` returns an error.
+async fn tick_ds(ds_c: &kube::Client, step: &str) {
+    assert!(
+        h3s_controllers::daemonset_once(ds_c, "default", "ds-agent")
+            .await
+            .is_ok(),
+        "daemonset_once failed at {step}"
+    );
+}
+
+/// Verifies `RollingUpdate` replaces pods one step at a time until all run `img:v2`.
+///
+/// # Panics
+/// Panics if intermediate or final pod counts or images diverge.
+async fn verify_ds_rolling_update(s: &Server, ds_c: &kube::Client) {
+    put_ds(s, "img:v2", "RollingUpdate", "worker").await;
+    tick_ds(ds_c, "rolling-1").await;
+    assert_eq!(
+        objects(s, "pods").await.len(),
+        1,
+        "rolling deletes 1 stale pod"
+    );
+    tick_ds(ds_c, "rolling-2").await;
+    assert_eq!(
+        objects(s, "pods").await.len(),
+        1,
+        "creates v2 and deletes 2nd stale"
+    );
+    tick_ds(ds_c, "rolling-3").await;
+    let rolled = objects(s, "pods").await;
+    assert_eq!(rolled.len(), 2, "recreates both pods on v2");
+    assert!(
+        rolled.iter().all(|p| p
+            .pointer("/spec/containers/0/image")
+            .and_then(Value::as_str)
+            == Some("img:v2")),
+        "expected all rolled pods on img:v2, got {rolled:?}"
+    );
+}
+
+/// Verifies narrow-selector pruning, recreation, and `gc_once` cleanup for a DaemonSet.
+///
+/// # Panics
+/// Panics if pruning, recreation, or GC deletion count diverges.
+async fn verify_ds_prune_and_gc(s: &Server, ds_c: &kube::Client, gc_c: kube::Client) {
+    put_ds(s, "img:v2", "OnDelete", "edge").await;
+    tick_ds(ds_c, "prune").await;
+    assert_eq!(objects(s, "pods").await.len(), 0, "pruned ineligible pods");
+    put_ds(s, "img:v2", "OnDelete", "worker").await;
+    tick_ds(ds_c, "recreate").await;
+    assert_eq!(objects(s, "pods").await.len(), 2, "recreated on worker");
+    let _ = s
+        .json(
+            s.admin(),
+            "DELETE",
+            "/apis/apps/v1/namespaces/default/daemonsets/ds-agent",
+            json!({}),
+        )
+        .await;
+    assert_eq!(
+        h3s_controllers::gc_once(gc_c).await.ok(),
+        Some(2),
+        "gc_once deletes ds pods"
+    );
+}
+
+/// Verifies DaemonSet creates one Pod per eligible Node, prunes ineligible Nodes,
+/// rolls updates under `RollingUpdate`, and `gc_once` cleans up owned Pods on delete.
+///
+/// # Panics
+/// Panics if DaemonSet reconciliation, rolling update, or GC behavior diverges.
+#[tokio::test]
+async fn daemonset_reconciles_nodes_rolls_updates_and_gcs_pods() {
+    let Ok(dir) = tempfile::tempdir() else {
+        return;
+    };
+    let s = Server::start(dir.path()).await;
+    seed_ds_node(&s, "n-a", "worker").await;
+    seed_ds_node(&s, "n-b", "worker").await;
+    let ds_c = client(&s, h3s_controllers::DAEMONSET_CONTROLLER_ID).await;
+    let gc_c = client(&s, h3s_controllers::WORKLOAD_GC_ID).await;
+    let (code, created) = s
+        .json(
+            s.admin(),
+            "POST",
+            "/apis/apps/v1/namespaces/default/daemonsets",
+            ds_manifest("img:v1", "RollingUpdate", "worker"),
+        )
+        .await;
+    assert_eq!(code, 201, "create ds: {created}");
+    tick_ds(&ds_c, "initial").await;
+    assert_eq!(objects(&s, "pods").await.len(), 2, "2 pods across 2 nodes");
+    verify_ds_rolling_update(&s, &ds_c).await;
+    verify_ds_prune_and_gc(&s, &ds_c, gc_c).await;
+}

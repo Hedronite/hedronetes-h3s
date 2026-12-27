@@ -71,6 +71,7 @@ struct Work {
     node_cidrs: Client,
     endpoints: Client,
     deployments: Client,
+    daemonsets: Client,
     replicasets: Client,
     workload_gc: Client,
     scheduler: Client,
@@ -442,6 +443,7 @@ struct CoreClients {
 
 struct WorkClients {
     deployments: Client,
+    daemonsets: Client,
     replicasets: Client,
     workload_gc: Client,
     scheduler: Client,
@@ -481,36 +483,53 @@ async fn core_clients(config: &LeaderConfig) -> Result<CoreClients, SetupError> 
     })
 }
 
+/// Build Deployment and DaemonSet leader clients.
+///
+/// # Errors
+/// Returns client construction or kubeconfig errors.
+async fn app_clients(config: &LeaderConfig) -> Result<(Client, Client), SetupError> {
+    let deployments = crate::kubeconfig::client_for(
+        &config.pki,
+        &config.endpoint,
+        h3s_controllers::DEPLOYMENT_CONTROLLER_ID,
+    )
+    .await?;
+    let daemonsets = crate::kubeconfig::client_for(
+        &config.pki,
+        &config.endpoint,
+        h3s_controllers::DAEMONSET_CONTROLLER_ID,
+    )
+    .await?;
+    Ok((deployments, daemonsets))
+}
+
 /// Build the workload and scheduler leader clients.
 ///
 /// # Errors
 /// Returns client construction or kubeconfig errors.
 async fn work_clients(config: &LeaderConfig) -> Result<WorkClients, SetupError> {
+    let (deployments, daemonsets) = app_clients(config).await?;
+    let replicasets = crate::kubeconfig::client_for(
+        &config.pki,
+        &config.endpoint,
+        h3s_controllers::REPLICASET_CONTROLLER_ID,
+    )
+    .await?;
+    let workload_gc = crate::kubeconfig::client_for(
+        &config.pki,
+        &config.endpoint,
+        h3s_controllers::WORKLOAD_GC_ID,
+    )
+    .await?;
+    let scheduler =
+        crate::kubeconfig::client_for(&config.pki, &config.endpoint, h3s_scheduler::SCHEDULER_ID)
+            .await?;
     Ok(WorkClients {
-        deployments: crate::kubeconfig::client_for(
-            &config.pki,
-            &config.endpoint,
-            h3s_controllers::DEPLOYMENT_CONTROLLER_ID,
-        )
-        .await?,
-        replicasets: crate::kubeconfig::client_for(
-            &config.pki,
-            &config.endpoint,
-            h3s_controllers::REPLICASET_CONTROLLER_ID,
-        )
-        .await?,
-        workload_gc: crate::kubeconfig::client_for(
-            &config.pki,
-            &config.endpoint,
-            h3s_controllers::WORKLOAD_GC_ID,
-        )
-        .await?,
-        scheduler: crate::kubeconfig::client_for(
-            &config.pki,
-            &config.endpoint,
-            h3s_scheduler::SCHEDULER_ID,
-        )
-        .await?,
+        deployments,
+        daemonsets,
+        replicasets,
+        workload_gc,
+        scheduler,
     })
 }
 
@@ -560,6 +579,7 @@ async fn prepare(config: &LeaderConfig) -> Result<Work, SetupError> {
         node_cidrs: core.node_cidrs,
         endpoints: core.endpoints,
         deployments: work.deployments,
+        daemonsets: work.daemonsets,
         replicasets: work.replicasets,
         workload_gc: work.workload_gc,
         scheduler: work.scheduler,
@@ -665,6 +685,11 @@ fn spawn_core_children(children: &mut JoinSet<()>, work: &Work, cancel: &Cancell
     let token = cancel.clone();
     children.spawn(supervise("deployment controller", token, move || {
         h3s_controllers::run_deployment_controller(client.clone())
+    }));
+    let client = work.daemonsets.clone();
+    let token = cancel.clone();
+    children.spawn(supervise("daemonset controller", token, move || {
+        h3s_controllers::run_daemonset_controller(client.clone())
     }));
     let client = work.replicasets.clone();
     let token = cancel.clone();
