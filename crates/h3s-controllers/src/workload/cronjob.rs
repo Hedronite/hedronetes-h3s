@@ -187,9 +187,7 @@ fn latest_success_time(cj: &Value, succeeded: &[&Value]) -> Option<String> {
     let mut best = parse_ts(cj.at("status").at("lastSuccessfulTime"));
     for job in succeeded {
         if let Some(done) = parse_ts(job.at("status").at("completionTime")) {
-            if best.is_none_or(|b| done > b) {
-                best = Some(done);
-            }
+            best = best.max(Some(done));
         }
     }
     best.map(fmt_ts)
@@ -783,5 +781,98 @@ mod tests {
             .is_err());
         task.abort();
         drop(task.await);
+    }
+
+    fn numbered_job(prefix: &str, idx: u8, cond: &str) -> Value {
+        sample_job(
+            &format!("{prefix}{idx}"),
+            &format!("2026-01-01T00:0{idx}:00Z"),
+            Some(cond),
+            None,
+        )
+    }
+
+    /// # Panics
+    /// Panics if `select_pruned`, `active_refs`, or `build_cronjob_status` contracts drift.
+    #[test]
+    fn pruning_active_refs_and_status_contracts_hold() {
+        let cj = sample_cj("Allow", false);
+        let jobs: Vec<Value> = (1..=5).map(|i| numbered_job("j", i, "Complete")).collect();
+        let refs_in: Vec<&Value> = jobs.iter().collect();
+        assert_eq!(select_pruned(&refs_in, 2).len(), 3, "5 - 2 = 3 pruned");
+        assert!(active_refs(&[]).is_empty(), "empty refs");
+        let one = active_refs(refs_in.get(..1).unwrap_or(&[]));
+        let r = one.first();
+        assert_eq!(
+            r.and_then(|v| v.get("name")),
+            Some(&json!("j1")),
+            "ref name"
+        );
+        assert_eq!(
+            r.and_then(|v| v.get("namespace")),
+            Some(&json!("default")),
+            "ref ns"
+        );
+        assert_eq!(
+            r.and_then(|v| v.get("uid")),
+            Some(&json!("u-j1")),
+            "ref uid"
+        );
+        assert!(
+            build_cronjob_status(&cj, &[], None, &[])
+                .get("active")
+                .is_none(),
+            "omits empty"
+        );
+        assert!(
+            build_cronjob_status(&cj, refs_in.get(..1).unwrap_or(&[]), None, &[])
+                .get("active")
+                .is_some(),
+            "sets active"
+        );
+    }
+
+    /// # Panics
+    /// Panics if `prune_history` fails to delete excess succeeded and failed Jobs.
+    #[tokio::test]
+    async fn prune_history_deletes_excess_succeeded_and_failed_jobs() {
+        let cj = sample_cj("Allow", false);
+        let oks: Vec<Value> = (1..=3).map(|i| numbered_job("ok", i, "Complete")).collect();
+        let fails: Vec<Value> = (1..=2).map(|i| numbered_job("f", i, "Failed")).collect();
+        let buckets = JobBuckets {
+            active: vec![],
+            succeeded: oks.iter().collect(),
+            failed: fails.iter().collect(),
+        };
+        let api = MockApi::start().await;
+        let ok_resp = json!({"kind": "Status", "status": "Success"});
+        api.route(
+            "DELETE",
+            "/apis/batch/v1/namespaces/default/jobs/ok1",
+            200,
+            ok_resp.clone(),
+        );
+        api.route(
+            "DELETE",
+            "/apis/batch/v1/namespaces/default/jobs/f1",
+            200,
+            ok_resp,
+        );
+        let jobs = Api::<Job>::namespaced(api.client.clone(), "default");
+        assert!(
+            prune_history(&jobs, &cj, &buckets).await.is_ok(),
+            "prune ok"
+        );
+        let reqs = api.requests();
+        assert!(
+            reqs.iter()
+                .any(|(m, p, _)| m == "DELETE" && p.ends_with("/jobs/ok1")),
+            "del ok1"
+        );
+        assert!(
+            reqs.iter()
+                .any(|(m, p, _)| m == "DELETE" && p.ends_with("/jobs/f1")),
+            "del f1"
+        );
     }
 }
