@@ -54,9 +54,13 @@ impl PodRuntimeProfile {
     /// generated overlay is the contract; the execution paths it predates — a
     /// node-local claim mount and an explicit bound-token request — are
     /// validated here and removed from the copy the overlay reads.
+    /// # Errors
+    /// Returns `Unsupported` when `spec` violates the restricted-v1 runtime profile.
     pub fn check(&self, spec: &Value) -> Result<()> {
-        match extension(spec)? {
-            None => crate::pod_profile_gen::check(self, spec),
+        let cleaned = strip_subdomain(spec)?;
+        let target = cleaned.as_ref().unwrap_or(spec);
+        match extension(target)? {
+            None => crate::pod_profile_gen::check(self, target),
             Some(probe) => crate::pod_profile_gen::check(self, &probe),
         }
     }
@@ -352,6 +356,30 @@ fn strip_probe(probe: &mut Value, stripped: &[String]) {
 /// a validated runtimeClassName is stripped before the overlay sees it.
 fn has_extension(claims: &[String], projected: &[String], automount: bool, rc: bool) -> bool {
     !claims.is_empty() || !projected.is_empty() || automount || rc
+}
+
+/// Validates and removes `spec.subdomain` before the generated overlay runs.
+///
+/// # Errors
+/// Returns `Unsupported` when `spec.subdomain` is not a valid DNS label.
+fn strip_subdomain(spec: &Value) -> Result<Option<Value>> {
+    let Some(val) = spec.get("subdomain") else {
+        return Ok(None);
+    };
+    if val.is_null() {
+        return Ok(None);
+    }
+    let valid = val
+        .as_str()
+        .is_some_and(|s| safe_component(s) && s.len() <= 63);
+    if !valid {
+        return Err(Unsupported("invalid Pod subdomain"));
+    }
+    let mut copy = spec.clone();
+    if let Some(map) = copy.as_object_mut() {
+        map.remove("subdomain");
+    }
+    Ok(Some(copy))
 }
 
 fn extension(spec: &Value) -> Result<Option<Value>> {
@@ -941,5 +969,34 @@ mod tests {
         ] {
             assert!(projection(&projected_with(ptr, val)).is_err(), "{ptr}");
         }
+    }
+    /// # Panics
+    /// Panics if `strip_subdomain` accepts invalid labels or drops valid ones.
+    #[test]
+    fn strip_subdomain_validates_dns_label() {
+        assert!(strip_subdomain(&json!({})).unwrap().is_none(), "absent");
+        assert!(
+            strip_subdomain(&json!({"subdomain": null}))
+                .unwrap()
+                .is_none(),
+            "null"
+        );
+        let ok = strip_subdomain(&json!({"subdomain": "db-hs"})).unwrap();
+        assert!(
+            ok.is_some() && ok.as_ref().and_then(|v| v.get("subdomain")).is_none(),
+            "stripped"
+        );
+        assert!(
+            strip_subdomain(&json!({"subdomain": "Bad_Label"})).is_err(),
+            "invalid chars"
+        );
+        assert!(
+            strip_subdomain(&json!({"subdomain": "a".repeat(64)})).is_err(),
+            "too long"
+        );
+        assert!(
+            strip_subdomain(&json!({"subdomain": 123})).is_err(),
+            "non-string"
+        );
     }
 }

@@ -6,6 +6,7 @@ mod deployment;
 mod endpoints;
 mod job;
 mod replicaset;
+mod statefulset;
 use crate::{Error, ResourceCount};
 use chrono::{DateTime, Utc};
 pub use cron::CronSchedule;
@@ -20,7 +21,7 @@ pub use endpoints::{
 use futures_util::StreamExt;
 pub use job::{job_once, run_job_controller, JOB_CONTROLLER_ID};
 use k8s_openapi::api::{
-    apps::v1::{DaemonSet, Deployment, ReplicaSet},
+    apps::v1::{DaemonSet, Deployment, ReplicaSet, StatefulSet},
     batch::v1::{CronJob, Job},
     core::v1::Pod,
 };
@@ -32,6 +33,7 @@ use kube::{
 pub use replicaset::{replicaset_once, run_replicaset_controller};
 use serde::{de::DeserializeOwned, Serialize};
 use serde_json::{json, Value};
+pub use statefulset::{run_statefulset_controller, statefulset_once, STATEFULSET_CONTROLLER_ID};
 use std::{fmt::Debug, time::Duration};
 pub const DEPLOYMENT_CONTROLLER_ID: &str = "system:h3s:deployment-controller";
 pub const REPLICASET_CONTROLLER_ID: &str = "system:h3s:replicaset-controller";
@@ -326,6 +328,20 @@ async fn fetch_rs_or_job_uid(
 }
 
 /// # Errors
+async fn fetch_apps_uid(
+    client: &Client,
+    kind: &str,
+    namespace: &str,
+    name: &str,
+) -> Result<Option<String>, Error> {
+    match kind {
+        "Deployment" => fetch_owner_uid::<Deployment>(client, namespace, name).await,
+        "DaemonSet" => fetch_owner_uid::<DaemonSet>(client, namespace, name).await,
+        _ => fetch_owner_uid::<StatefulSet>(client, namespace, name).await,
+    }
+}
+
+/// # Errors
 async fn owner_exists(
     client: &Client,
     kind: &str,
@@ -333,11 +349,11 @@ async fn owner_exists(
     name: &str,
     uid: &str,
 ) -> Result<bool, Error> {
-    let found = match kind {
-        "Deployment" => fetch_owner_uid::<Deployment>(client, namespace, name).await,
-        "DaemonSet" => fetch_owner_uid::<DaemonSet>(client, namespace, name).await,
-        _ => fetch_rs_or_job_uid(client, kind, namespace, name).await,
-    }?;
+    let found = if matches!(kind, "Deployment" | "DaemonSet" | "StatefulSet") {
+        fetch_apps_uid(client, kind, namespace, name).await?
+    } else {
+        fetch_rs_or_job_uid(client, kind, namespace, name).await?
+    };
     Ok(found.as_deref() == Some(uid))
 }
 /// # Errors
@@ -410,8 +426,9 @@ async fn collect_orphans(
 async fn collect_pod_orphans(client: &Client, pods: &[Value]) -> Result<ResourceCount, Error> {
     let rs = collect_orphans(client, pods, "ReplicaSet").await?;
     let dsets = collect_orphans(client, pods, "DaemonSet").await?;
+    let sts = collect_orphans(client, pods, "StatefulSet").await?;
     let jobs = collect_orphans(client, pods, "Job").await?;
-    Ok(rs + dsets + jobs)
+    Ok(rs + dsets + sts + jobs)
 }
 /// # Errors
 async fn collect_job_orphans(client: &Client) -> Result<ResourceCount, Error> {
@@ -450,6 +467,8 @@ pub async fn run_workload_gc(client: Client) -> Result<(), Error> {
         Box::pin(watcher(Api::<ReplicaSet>::all(client.clone()), cfg()).default_backoff());
     let mut daemonsets =
         Box::pin(watcher(Api::<DaemonSet>::all(client.clone()), cfg()).default_backoff());
+    let mut statefulsets =
+        Box::pin(watcher(Api::<StatefulSet>::all(client.clone()), cfg()).default_backoff());
     let mut jobs = Box::pin(watcher(Api::<Job>::all(client.clone()), cfg()).default_backoff());
     let mut cronjobs =
         Box::pin(watcher(Api::<CronJob>::all(client.clone()), cfg()).default_backoff());
@@ -460,6 +479,7 @@ pub async fn run_workload_gc(client: Client) -> Result<(), Error> {
         tokio::select! {
             _ = sets.next() => {}
             _ = daemonsets.next() => {}
+            _ = statefulsets.next() => {}
             _ = jobs.next() => {}
             _ = cronjobs.next() => {}
             _ = pods.next() => {}
@@ -731,21 +751,23 @@ mod mutation_tests {
     async fn collect_pod_orphans_and_run_gc_cycle_cover_job_orphans() {
         let op_rs = json!({"apiVersion":"v1","kind":"Pod","metadata":{"name":"op-rs","namespace":"default","uid":"u-1","resourceVersion":"1","ownerReferences":[{"apiVersion":"apps/v1","kind":"ReplicaSet","name":"gone-rs","uid":"u-grs","controller":true}]}});
         let op_ds = json!({"apiVersion":"v1","kind":"Pod","metadata":{"name":"op-ds","namespace":"default","uid":"u-2","resourceVersion":"1","ownerReferences":[{"apiVersion":"apps/v1","kind":"DaemonSet","name":"gone-ds","uid":"u-gds","controller":true}]}});
+        let op_sts = json!({"apiVersion":"v1","kind":"Pod","metadata":{"name":"op-sts","namespace":"default","uid":"u-4","resourceVersion":"1","ownerReferences":[{"apiVersion":"apps/v1","kind":"StatefulSet","name":"gone-sts","uid":"u-gsts","controller":true}]}});
         let op_jb = json!({"apiVersion":"v1","kind":"Pod","metadata":{"name":"op-jb","namespace":"default","uid":"u-3","resourceVersion":"1","ownerReferences":[{"apiVersion":"batch/v1","kind":"Job","name":"gone-jb","uid":"u-gjb","controller":true}]}});
         let ok = json!({"kind":"Status","status":"Success","code":200});
         let gc = MockApi::start().await;
         for path in [
             "/api/v1/namespaces/default/pods/op-rs",
             "/api/v1/namespaces/default/pods/op-ds",
+            "/api/v1/namespaces/default/pods/op-sts",
             "/api/v1/namespaces/default/pods/op-jb",
         ] {
             gc.route("DELETE", path, 200, ok.clone());
         }
         assert_eq!(
-            collect_pod_orphans(&gc.client, &[op_rs, op_ds, op_jb.clone()])
+            collect_pod_orphans(&gc.client, &[op_rs, op_ds, op_sts, op_jb.clone()])
                 .await
                 .unwrap(),
-            3
+            4
         );
         let cycle = MockApi::start().await;
         cycle.route("GET", "/apis/apps/v1/replicasets", 200, json!({"apiVersion":"apps/v1","kind":"ReplicaSetList","metadata":{"resourceVersion":"1"},"items":[]}));
