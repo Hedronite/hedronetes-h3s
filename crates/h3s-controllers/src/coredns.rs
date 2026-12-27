@@ -127,6 +127,8 @@ fn build_pod_template() -> serde_json::Value {
         "metadata": {"labels": {"k8s-app": SERVICE_NAME}},
         "spec": {
             "serviceAccountName": NAME,
+            "automountServiceAccountToken": true,
+            "dnsPolicy": "Default",
             "securityContext": {
                 "runAsNonRoot": true,
                 "runAsUser": 65532,
@@ -393,6 +395,24 @@ mod tests {
         );
     }
 
+    /// # Panics
+    /// Panics if the CoreDNS Deployment pod template diverges.
+    fn assert_deployment_post(reqs: &[(String, String, Value)]) {
+        let dep = find_post(reqs, "/apis/apps/v1/namespaces/kube-system/deployments");
+        let spec = dep.as_ref().and_then(|v| v.pointer("/spec/template/spec"));
+        assert_eq!(
+            spec.and_then(|v| v.get("automountServiceAccountToken")),
+            Some(&json!(true))
+        );
+        assert_eq!(
+            spec.and_then(|v| v.get("dnsPolicy")),
+            Some(&json!("Default"))
+        );
+        let cap_drop =
+            spec.and_then(|v| v.pointer("/containers/0/securityContext/capabilities/drop"));
+        assert_eq!(cap_drop, Some(&json!(["ALL"])));
+    }
+
     #[tokio::test]
     /// # Panics
     /// Panics if any manifest field or service port diverges.
@@ -428,11 +448,7 @@ mod tests {
             Some(3)
         );
         assert_rbac_posts(&reqs);
-        let dep = find_post(&reqs, "/apis/apps/v1/namespaces/kube-system/deployments");
-        let cap_drop = dep.as_ref().and_then(|v| {
-            v.pointer("/spec/template/spec/containers/0/securityContext/capabilities/drop")
-        });
-        assert_eq!(cap_drop, Some(&json!(["ALL"])));
+        assert_deployment_post(&reqs);
     }
 
     #[tokio::test]

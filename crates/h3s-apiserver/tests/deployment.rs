@@ -1103,6 +1103,37 @@ async fn assert_coredns_idempotent(s: &Server, cdns: &Client) {
 }
 
 /// # Panics
+/// Panics if the CoreDNS pod spec fails restricted-v1 admission or drops token/DNS flags.
+async fn assert_coredns_pod_admitted(s: &Server, dep: &Value) {
+    let Some(mut pod_spec) = dep.pointer("/spec/template/spec").cloned() else {
+        return;
+    };
+    if let Some(obj) = pod_spec.as_object_mut() {
+        obj.insert("nodeName".into(), json!("worker"));
+    }
+    let pod = json!({"apiVersion": "v1", "kind": "Pod", "metadata": {"name": "coredns-check", "namespace": "kube-system"}, "spec": pod_spec});
+    let (pcode, body) = s
+        .json(
+            s.admin(),
+            "POST",
+            "/api/v1/namespaces/kube-system/pods",
+            pod,
+        )
+        .await;
+    assert_eq!(pcode, 201, "coredns pod passes restricted-v1: {body}");
+    assert_eq!(
+        body.pointer("/spec/automountServiceAccountToken"),
+        Some(&json!(true)),
+        "token mounted"
+    );
+    assert_eq!(
+        body.pointer("/spec/dnsPolicy"),
+        Some(&json!("Default")),
+        "dnsPolicy Default"
+    );
+}
+
+/// # Panics
 /// Panics if CoreDNS manifests fail real admission, miss `10.43.0.10`, or overwrite edits.
 #[tokio::test]
 async fn coredns_addon_passes_real_admission_and_is_idempotent() {
@@ -1122,21 +1153,6 @@ async fn coredns_addon_passes_real_admission_and_is_idempotent() {
     let dep_path = "/apis/apps/v1/namespaces/kube-system/deployments/coredns";
     let (dcode, dep) = s.json(s.admin(), "GET", dep_path, json!({})).await;
     assert_eq!(dcode, 200, "coredns deployment: {dep}");
-    let Some(mut pod_spec) = dep.pointer("/spec/template/spec").cloned() else {
-        return;
-    };
-    if let Some(obj) = pod_spec.as_object_mut() {
-        obj.insert("nodeName".into(), json!("worker"));
-    }
-    let pod = json!({"apiVersion": "v1", "kind": "Pod", "metadata": {"name": "coredns-check", "namespace": "kube-system"}, "spec": pod_spec});
-    let (pcode, body) = s
-        .json(
-            s.admin(),
-            "POST",
-            "/api/v1/namespaces/kube-system/pods",
-            pod,
-        )
-        .await;
-    assert_eq!(pcode, 201, "coredns pod passes restricted-v1: {body}");
+    assert_coredns_pod_admitted(&s, &dep).await;
     assert_coredns_idempotent(&s, &cdns).await;
 }
