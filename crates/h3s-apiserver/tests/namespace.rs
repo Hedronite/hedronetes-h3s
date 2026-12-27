@@ -840,3 +840,207 @@ async fn scale_subresource_supports_get_put_patch_and_rejects_invalid_requests()
     assert_eq!(resp.status().as_u16(), 200, "patch scale");
     assert_scale_rejections(&s, scale_path).await;
 }
+
+/// Builds a node mTLS config for `/v1-h3s/netpol` integration tests.
+fn netpol_node_tls(s: &Server, name: &str) -> Option<rustls::ClientConfig> {
+    let id = s
+        .pki
+        .issue_client(&format!("system:node:{name}"), Some("system:nodes"))
+        .ok()?;
+    s.pki.client_config(Some(&id)).ok()
+}
+
+fn netpol_fixture_pod(name: &str, node: &str) -> Value {
+    json!({
+        "apiVersion": "v1",
+        "kind": "Pod",
+        "metadata": {
+            "name": name,
+            "namespace": "default",
+            "labels": {"app": name},
+            "annotations": {"secret.example/note": "DO_NOT_LEAK"}
+        },
+        "spec": {
+            "nodeName": node,
+            "containers": [{
+                "name": "c",
+                "image": "img:v1",
+                "env": [{"name": "API_TOKEN", "value": "SUPER_SECRET_VALUE"}],
+                "ports": [{"name": "http", "containerPort": 8080, "protocol": "TCP"}],
+                "securityContext": {
+                    "runAsNonRoot": true,
+                    "runAsUser": 1000,
+                    "allowPrivilegeEscalation": false,
+                    "readOnlyRootFilesystem": true,
+                    "seccompProfile": {"type": "RuntimeDefault"},
+                    "capabilities": {"drop": ["ALL"]}
+                }
+            }]
+        }
+    })
+}
+
+/// Seeds worker pods (local and peer) for `/v1-h3s/netpol` tests.
+///
+/// # Panics
+/// Panics if seeding Pods or setting their status fails.
+async fn seed_netpol_fixtures(s: &Server) {
+    for (name, node, ip) in [
+        ("local-a", "worker-1", "10.42.0.5"),
+        ("peer-b", "worker-2", "10.42.1.9"),
+    ] {
+        let pod = netpol_fixture_pod(name, node);
+        let r1 = s
+            .json(s.admin(), "POST", "/api/v1/namespaces/default/pods", pod)
+            .await;
+        assert_eq!(r1.0, 201, "create {name}");
+        let mut upd = s
+            .json(
+                s.admin(),
+                "GET",
+                &format!("/api/v1/namespaces/default/pods/{name}"),
+                json!({}),
+            )
+            .await
+            .1;
+        if let Some(m) = upd.as_object_mut() {
+            m.insert(
+                "status".into(),
+                json!({"phase": "Running", "podIP": ip, "podIPs": [{"ip": ip}]}),
+            );
+        }
+        let r2 = s
+            .json(
+                s.admin(),
+                "PUT",
+                &format!("/api/v1/namespaces/default/pods/{name}/status"),
+                upd,
+            )
+            .await;
+        assert_eq!(r2.0, 200, "status {name}");
+    }
+}
+
+/// Checks auth, method, query guards and intact `NodeRestriction`.
+///
+/// # Panics
+/// Panics if any access-control or query-validation status differs from expected.
+async fn assert_netpol_guards(s: &Server, w1: &rustls::ClientConfig) {
+    assert_eq!(
+        s.json(s.admin(), "GET", "/v1-h3s/netpol", json!({}))
+            .await
+            .0,
+        403,
+        "admin denied"
+    );
+    assert_eq!(
+        s.json(w1.clone(), "POST", "/v1-h3s/netpol", json!({}))
+            .await
+            .0,
+        405,
+        "POST denied"
+    );
+    assert_eq!(
+        s.json(w1.clone(), "GET", "/v1-h3s/netpol?bogus=1", json!({}))
+            .await
+            .0,
+        400,
+        "bad query"
+    );
+    assert_eq!(
+        s.json(w1.clone(), "GET", "/api/v1/pods", json!({})).await.0,
+        403,
+        "NodeRestriction intact"
+    );
+}
+
+/// Verifies auth, method, query guards, sanitized projection, and intact `NodeRestriction`.
+///
+/// # Panics
+/// Panics if `/v1-h3s/netpol` leaks sensitive fields or weakens `NodeRestriction`.
+#[tokio::test]
+async fn netpol_projection_auth_guards_and_sanitization() {
+    let Ok(dir) = tempfile::tempdir() else { return };
+    let s = Server::start(dir.path()).await;
+    seed_netpol_fixtures(&s).await;
+    let w1_opt = netpol_node_tls(&s, "worker-1");
+    assert!(w1_opt.is_some(), "issue worker-1 cert");
+    let Some(w1) = w1_opt else { return };
+    assert_netpol_guards(&s, &w1).await;
+    let (code, body) = s.json(w1, "GET", "/v1-h3s/netpol", json!({})).await;
+    assert_eq!(code, 200, "node projection 200");
+    let raw = body.to_string();
+    assert!(
+        !raw.contains("SUPER_SECRET_VALUE")
+            && !raw.contains("DO_NOT_LEAK")
+            && !raw.contains("API_TOKEN"),
+        "sanitized"
+    );
+    assert_eq!(
+        body.get("localPods")
+            .and_then(Value::as_array)
+            .map(Vec::len),
+        Some(1),
+        "one local pod"
+    );
+    assert_eq!(
+        body.pointer("/localPods/0/name"),
+        Some(&json!("local-a")),
+        "local pod name"
+    );
+    assert_eq!(
+        body.get("peerPods").and_then(Value::as_array).map(Vec::len),
+        Some(1),
+        "one peer pod"
+    );
+    assert!(
+        body.pointer("/peerPods/0/name").is_none(),
+        "peer omits name"
+    );
+}
+
+/// Verifies `GET /v1-h3s/netpol?watch=true` emits initial snapshot and live updates.
+///
+/// # Panics
+/// Panics if the watch stream fails to emit the created `NetworkPolicy`.
+#[tokio::test]
+async fn netpol_watch_streams_initial_and_updated_snapshots() {
+    let Ok(dir) = tempfile::tempdir() else { return };
+    let s = Server::start(dir.path()).await;
+    let w1_opt = netpol_node_tls(&s, "worker-1");
+    assert!(w1_opt.is_some(), "issue worker-1 cert");
+    let Some(w1) = w1_opt else { return };
+    let resp = s
+        .raw(
+            w1,
+            "GET",
+            "/v1-h3s/netpol?watch=true&timeoutSeconds=2",
+            json!({}),
+            &[],
+        )
+        .await;
+    assert_eq!(resp.status().as_u16(), 200, "watch 200");
+    let np = json!({"apiVersion":"networking.k8s.io/v1","kind":"NetworkPolicy","metadata":{"name":"deny-default","namespace":"default"},"spec":{"podSelector":{},"policyTypes":["Ingress"]}});
+    let created = s
+        .json(
+            s.admin(),
+            "POST",
+            "/apis/networking.k8s.io/v1/namespaces/default/networkpolicies",
+            np,
+        )
+        .await;
+    assert_eq!(created.0, 201, "create netpol");
+    let collected = http_body_util::BodyExt::collect(resp.into_body()).await;
+    assert!(collected.is_ok(), "collect watch body");
+    let Ok(body) = collected else { return };
+    let bytes = body.to_bytes();
+    let text = String::from_utf8_lossy(&bytes);
+    assert!(
+        text.lines().count() >= 2,
+        "expected initial + updated snapshots, got: {text}"
+    );
+    assert!(
+        text.contains("deny-default"),
+        "updated snapshot contains new policy: {text}"
+    );
+}

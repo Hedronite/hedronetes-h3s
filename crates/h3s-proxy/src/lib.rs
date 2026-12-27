@@ -1,6 +1,7 @@
 //! Native Service reconciliation with node-scoped API credentials and owned nftables.
 mod api;
 mod endpoint;
+pub mod netpol;
 mod nft;
 mod plan;
 use api::Snapshot;
