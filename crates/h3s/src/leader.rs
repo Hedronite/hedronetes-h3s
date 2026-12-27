@@ -1998,4 +1998,47 @@ mod tests {
         );
         release_on_shutdown(&fixture.elector, "holder").await;
     }
+
+    /// # Panics
+    /// Panics if `spawn_app_children` does not spawn all four app controllers.
+    #[tokio::test]
+    async fn spawn_app_children_starts_all_four_workload_controllers() {
+        let Ok(uri) = "http://127.0.0.1:1".parse() else {
+            return;
+        };
+        let Ok(client) = Client::try_from(kube::Config::new(uri)) else {
+            return;
+        };
+        let Ok(store) = h3s_storage::SqliteStore::open_backend("memory", "").await else {
+            return;
+        };
+        let work = Work {
+            elector: client.clone(),
+            namespace: client.clone(),
+            node_cidrs: client.clone(),
+            endpoints: client.clone(),
+            deployments: client.clone(),
+            daemonsets: client.clone(),
+            jobs: client.clone(),
+            replicasets: client.clone(),
+            workload_gc: client.clone(),
+            scheduler: client,
+            servicelb: None,
+            traefik: None,
+            ca_pem: String::new(),
+            node_name: None,
+            store: Arc::new(store),
+        };
+        let cancel = CancellationToken::new();
+        let mut children = JoinSet::new();
+        spawn_app_children(&mut children, &work, &cancel);
+        assert_eq!(
+            children.len(),
+            4,
+            "deployments, daemonsets, jobs, replicasets"
+        );
+        cancel.cancel();
+        children.abort_all();
+        while children.join_next().await.is_some() {}
+    }
 }

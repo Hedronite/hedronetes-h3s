@@ -1001,6 +1001,46 @@ mod api_tests {
     }
 
     /// # Panics
+    /// Panics if a non-terminal Job with a past `completionTime` and `ttlSecondsAfterFinished: 0` is deleted.
+    #[tokio::test]
+    async fn non_terminal_job_with_stale_completion_time_is_not_ttl_deleted() {
+        let api = MockApi::start().await;
+        let spec = json!({"completions": 1, "ttlSecondsAfterFinished": 0, "template": {"spec": {"containers": []}}});
+        let status =
+            json!({"startTime": "2026-01-01T00:00:00Z", "completionTime": "2026-01-01T00:00:01Z"});
+        let job = job_fixture(&spec, &status);
+        let jobs = Api::<Job>::namespaced(api.client.clone(), "default");
+        let pods = Api::<Pod>::namespaced(api.client.clone(), "default");
+        api.route("POST", "/api/v1/namespaces/default/pods", 201, json!({"apiVersion":"v1","kind":"Pod","metadata":{"name":"pi-1","namespace":"default"}}));
+        api.route(
+            "PUT",
+            "/apis/batch/v1/namespaces/default/jobs/pi/status",
+            200,
+            job.clone(),
+        );
+        let act = reconcile_job_state(&jobs, &pods, &job, &[], Utc::now())
+            .await
+            .unwrap();
+        assert_eq!(
+            act,
+            Action::await_change(),
+            "non-terminal job awaits change"
+        );
+        let reqs = api.requests();
+        assert!(
+            !reqs
+                .iter()
+                .any(|(m, p, _)| m == "DELETE" && p.ends_with("/jobs/pi")),
+            "must not TTL-delete non-terminal job"
+        );
+        assert!(
+            reqs.iter()
+                .any(|(m, p, _)| m == "POST" && p.ends_with("/pods")),
+            "still creates missing pod"
+        );
+    }
+
+    /// # Panics
     /// Panics if `delete_expired_job` mishandles 404, 409, or 500 API responses.
     #[tokio::test]
     async fn delete_expired_job_ignores_404_409_and_surfaces_500() {
