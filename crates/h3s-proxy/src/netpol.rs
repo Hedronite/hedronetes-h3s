@@ -4,7 +4,6 @@ use ipnet::Ipv4Net;
 use serde_json::Value;
 use std::{
     collections::{BTreeMap, BTreeSet},
-    fmt::Write as _,
     net::Ipv4Addr,
 };
 
@@ -429,7 +428,7 @@ fn ip_block_clause(block: &Value, dir: Direction) -> Option<String> {
         .flatten()
     {
         if let Some(ex_net) = ex.as_str().and_then(|s| s.parse::<Ipv4Net>().ok()) {
-            drop(write!(clause, " ip {key} != {ex_net}"));
+            clause.push_str(&format!(" ip {key} != {ex_net}"));
         }
     }
     Some(clause)
@@ -462,6 +461,13 @@ fn append_pod_peer_rules(
     }
 }
 
+fn non_pod_target_ports<'a>(ctx: &RuleCtx<'a>) -> &'a [PodPort] {
+    match ctx.dir {
+        Direction::Ingress => ctx.local_ports,
+        Direction::Egress => &[],
+    }
+}
+
 fn append_peer_rules(
     peer: &Value,
     ports_val: Option<&Value>,
@@ -470,11 +476,11 @@ fn append_peer_rules(
 ) {
     if let Some(block) = peer.get("ipBlock") {
         if let Some(clause) = ip_block_clause(block, ctx.dir) {
-            let target_ports = match ctx.dir {
-                Direction::Ingress => ctx.local_ports,
-                Direction::Egress => &[],
-            };
-            push_with_ports(out, &clause, &port_clauses(ports_val, target_ports));
+            push_with_ports(
+                out,
+                &clause,
+                &port_clauses(ports_val, non_pod_target_ports(ctx)),
+            );
         }
         return;
     }
@@ -489,11 +495,7 @@ fn append_rule_entries(rule: &Value, ctx: &RuleCtx<'_>, out: &mut Vec<String>) {
     let ports_val = rule.get("ports");
     let peers = rule.get(peer_field).and_then(Value::as_array);
     if peers.is_none_or(Vec::is_empty) {
-        let target_ports = match ctx.dir {
-            Direction::Ingress => ctx.local_ports,
-            Direction::Egress => &[],
-        };
-        push_with_ports(out, "", &port_clauses(ports_val, target_ports));
+        push_with_ports(out, "", &port_clauses(ports_val, non_pod_target_ports(ctx)));
         return;
     }
     for peer in peers.into_iter().flatten() {
@@ -587,13 +589,18 @@ fn valid_owner_comment(owner: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b':' | b'/' | b'.' | b'_' | b'-'))
 }
 
+fn push_line(out: &mut String, line: &str) {
+    out.push_str(line);
+    out.push('\n');
+}
+
 fn write_pod_chain(out: &mut String, prefix: &str, idx: usize, chain: &PodChain) {
-    drop(writeln!(out, "    chain {prefix}_{idx} {{"));
+    push_line(out, &format!("    chain {prefix}_{idx} {{"));
     for rule in &chain.rules {
-        drop(writeln!(out, "        {rule}"));
+        push_line(out, &format!("        {rule}"));
     }
-    drop(writeln!(out, "        drop"));
-    drop(writeln!(out, "    }}"));
+    push_line(out, "        drop");
+    push_line(out, "    }");
 }
 
 fn write_base_chain(
@@ -602,19 +609,19 @@ fn write_base_chain(
     extra_lo: Option<&str>,
     jumps: &[(String, String)],
 ) {
-    drop(writeln!(out, "    chain {name} {{"));
-    drop(writeln!(
+    push_line(out, &format!("    chain {name} {{"));
+    push_line(
         out,
-        "        type filter hook {name} priority 0; policy accept;"
-    ));
+        &format!("        type filter hook {name} priority 0; policy accept;"),
+    );
     if let Some(lo) = extra_lo {
-        drop(writeln!(out, "        {lo} \"lo\" accept"));
+        push_line(out, &format!("        {lo} \"lo\" accept"));
     }
-    drop(writeln!(out, "        ct state established,related accept"));
+    push_line(out, "        ct state established,related accept");
     for (matcher, target) in jumps {
-        drop(writeln!(out, "        {matcher} jump {target}"));
+        push_line(out, &format!("        {matcher} jump {target}"));
     }
-    drop(writeln!(out, "    }}"));
+    push_line(out, "    }");
 }
 
 fn jumps_for(chains: &[PodChain], key: &str, prefix: &str) -> Vec<(String, String)> {
@@ -635,13 +642,13 @@ pub fn render_netpol(plan: &NetpolPlan, owner_comment: &str) -> Result<String> {
         return Err(Error::Invalid("invalid netpol owner comment"));
     }
     let mut out = String::with_capacity(512);
-    drop(writeln!(out, "table ip {NETPOL_TABLE}"));
-    drop(writeln!(out, "delete table ip {NETPOL_TABLE}"));
-    drop(writeln!(out, "table ip {NETPOL_TABLE} {{"));
-    drop(writeln!(
-        out,
-        "    comment \"{NETPOL_OWNER_PREFIX}{owner_comment}\""
-    ));
+    push_line(&mut out, &format!("table ip {NETPOL_TABLE}"));
+    push_line(&mut out, &format!("delete table ip {NETPOL_TABLE}"));
+    push_line(&mut out, &format!("table ip {NETPOL_TABLE} {{"));
+    push_line(
+        &mut out,
+        &format!("    comment \"{NETPOL_OWNER_PREFIX}{owner_comment}\""),
+    );
     for (idx, chain) in plan.ingress.iter().enumerate() {
         write_pod_chain(&mut out, "in", idx, chain);
     }
@@ -655,7 +662,7 @@ pub fn render_netpol(plan: &NetpolPlan, owner_comment: &str) -> Result<String> {
     write_base_chain(&mut out, "forward", None, &fwd_jumps);
     write_base_chain(&mut out, "input", Some("iifname"), &in_jumps);
     write_base_chain(&mut out, "output", Some("oifname"), &out_jumps);
-    drop(writeln!(out, "}}"));
+    push_line(&mut out, "}");
     if out.len() > MAX_RULESET {
         return Err(Error::Invalid("netpol ruleset exceeds MAX_RULESET"));
     }
@@ -1028,31 +1035,18 @@ mod tests {
         );
     }
 
+    fn same_node_return_policies() -> Vec<Value> {
+        vec![
+            json!({"metadata":{"name":"deny-eg","namespace":"app"},"spec":{"podSelector":{"matchLabels":{"app":"web"}},"policyTypes":["Egress"],"egress":[{"to":[{"ipBlock":{"cidr":"1.1.1.1/32"}}],"ports":[{"port":"http","protocol":"TCP"}]},{"ports":[{"port":"http","protocol":"TCP"}]}]}}),
+            json!({"metadata":{"name":"allow-in","namespace":"app"},"spec":{"podSelector":{"matchLabels":{"app":"web"}},"policyTypes":["Ingress"],"ingress":[{"from":[{"podSelector":{}}]}]}}),
+        ]
+    }
+
     /// # Panics
     /// Panics if subchains emit `accept` or egress `ipBlock`/empty-`to` resolve local named ports.
     #[test]
     fn subchains_use_return_and_egress_ipblock_skips_local_named_ports() {
-        let mut snap = sample_snapshot(vec![
-            json!({
-                "metadata": {"name": "deny-eg", "namespace": "app"},
-                "spec": {
-                    "podSelector": {"matchLabels": {"app": "web"}},
-                    "policyTypes": ["Egress"],
-                    "egress": [
-                        {"to": [{"ipBlock": {"cidr": "1.1.1.1/32"}}], "ports": [{"port": "http", "protocol": "TCP"}]},
-                        {"ports": [{"port": "http", "protocol": "TCP"}]}
-                    ]
-                }
-            }),
-            json!({
-                "metadata": {"name": "allow-in", "namespace": "app"},
-                "spec": {
-                    "podSelector": {"matchLabels": {"app": "web"}},
-                    "policyTypes": ["Ingress"],
-                    "ingress": [{"from": [{"podSelector": {}}]}]
-                }
-            }),
-        ]);
+        let mut snap = sample_snapshot(same_node_return_policies());
         snap.local_pods.push(LocalPod {
             namespace: "app".into(),
             name: "cli-0".into(),
@@ -1063,23 +1057,23 @@ mod tests {
         let plan = plan_netpol(&snap);
         assert!(
             plan.egress.first().is_some_and(|c| c.rules.is_empty()),
-            "egress ipBlock/empty-to skips local named port"
+            "egress skips local named port"
         );
         assert!(
             plan.ingress.iter().all(|c| c
                 .rules
                 .iter()
                 .all(|r| r.ends_with("return") && !r.contains("accept"))),
-            "subchains use return"
+            "return only"
         );
         let rendered = render_netpol(&plan, "abc").unwrap_or_default();
         assert!(
             rendered.contains("ip saddr 10.42.0.9 return"),
-            "ingress allows via return"
+            "ingress return"
         );
         assert!(
             rendered.contains("ct state established,related accept"),
-            "base chain keeps accept"
+            "base accept"
         );
     }
 }
