@@ -60,6 +60,7 @@ pub(crate) struct LeaderConfig {
     pub(crate) endpoint: String,
     pub(crate) node_name: Option<String>,
     pub(crate) servicelb: bool,
+    pub(crate) coredns: bool,
     pub(crate) traefik: Option<(IpAddr, u16)>,
     pub(crate) store: Arc<dyn Storage>,
     pub(crate) timing: Timing,
@@ -79,6 +80,7 @@ struct Work {
     workload_gc: Client,
     scheduler: Client,
     servicelb: Option<Client>,
+    coredns: Option<Client>,
     traefik: Option<(Client, (IpAddr, u16))>,
     ca_pem: String,
     node_name: Option<String>,
@@ -457,6 +459,7 @@ struct WorkClients {
 
 struct OptionalClients {
     servicelb: Option<Client>,
+    coredns: Option<Client>,
     traefik: Option<(Client, (IpAddr, u16))>,
 }
 
@@ -575,32 +578,55 @@ async fn work_clients(config: &LeaderConfig) -> Result<WorkClients, SetupError> 
 ///
 /// # Errors
 /// Returns client construction or kubeconfig errors.
+/// # Errors
+/// Returns client construction or kubeconfig errors.
+async fn optional_client(
+    config: &LeaderConfig,
+    enabled: bool,
+    identity: &str,
+) -> Result<Option<Client>, SetupError> {
+    if !enabled {
+        return Ok(None);
+    }
+    Ok(Some(
+        crate::kubeconfig::client_for(&config.pki, &config.endpoint, identity).await?,
+    ))
+}
+
+/// # Errors
+/// Returns client construction or kubeconfig errors.
+async fn traefik_client(
+    config: &LeaderConfig,
+) -> Result<Option<(Client, (IpAddr, u16))>, SetupError> {
+    let Some(bind) = config.traefik else {
+        return Ok(None);
+    };
+    let client = crate::kubeconfig::client_for(
+        &config.pki,
+        &config.endpoint,
+        h3s_controllers::TRAEFIK_CONTROLLER_ID,
+    )
+    .await?;
+    Ok(Some((client, bind)))
+}
+
+/// # Errors
+/// Returns client construction or kubeconfig errors.
 async fn optional_clients(config: &LeaderConfig) -> Result<OptionalClients, SetupError> {
-    let servicelb = if config.servicelb {
-        Some(
-            crate::kubeconfig::client_for(
-                &config.pki,
-                &config.endpoint,
-                h3s_controllers::SERVICELB_CONTROLLER_ID,
-            )
-            .await?,
-        )
-    } else {
-        None
-    };
-    let traefik = match config.traefik {
-        Some(bind) => Some((
-            crate::kubeconfig::client_for(
-                &config.pki,
-                &config.endpoint,
-                h3s_controllers::TRAEFIK_CONTROLLER_ID,
-            )
-            .await?,
-            bind,
-        )),
-        None => None,
-    };
-    Ok(OptionalClients { servicelb, traefik })
+    let servicelb = optional_client(
+        config,
+        config.servicelb,
+        h3s_controllers::SERVICELB_CONTROLLER_ID,
+    )
+    .await?;
+    let coredns =
+        optional_client(config, config.coredns, h3s_controllers::COREDNS_ADDON_ID).await?;
+    let traefik = traefik_client(config).await?;
+    Ok(OptionalClients {
+        servicelb,
+        coredns,
+        traefik,
+    })
 }
 
 /// Build the controller clients and shared state owned by the leader task.
@@ -625,6 +651,7 @@ async fn prepare(config: &LeaderConfig) -> Result<Work, SetupError> {
         workload_gc: work.workload_gc,
         scheduler: work.scheduler,
         servicelb: optional.servicelb,
+        coredns: optional.coredns,
         traefik: optional.traefik,
         ca_pem: config.pki.ca_pem().to_owned(),
         node_name: config.node_name.clone(),
@@ -771,6 +798,12 @@ fn spawn_addon_children(children: &mut JoinSet<()>, work: &Work, cancel: &Cancel
         let token = cancel.clone();
         children.spawn(supervise("servicelb", token, move || {
             h3s_controllers::run_servicelb(client.clone(), node_name.clone())
+        }));
+    }
+    if let Some(client) = work.coredns.clone() {
+        let token = cancel.clone();
+        children.spawn(supervise("coredns", token, move || {
+            h3s_controllers::run_coredns_addon(client.clone())
         }));
     }
     if let Some((client, bind)) = work.traefik.clone() {
@@ -1498,6 +1531,7 @@ mod tests {
             endpoint: "not-a-url".into(),
             node_name: None,
             servicelb: false,
+            coredns: false,
             traefik: None,
             store: Arc::new(store),
             timing: timing(120, 20),
@@ -2042,6 +2076,22 @@ mod tests {
 
     /// # Panics
     /// Panics if `spawn_app_children` does not spawn all six app controllers.
+    async fn assert_coredns_and_cleanup(
+        mut children: JoinSet<()>,
+        mut work: Work,
+        cancel: CancellationToken,
+    ) {
+        let before = children.len();
+        spawn_addon_children(&mut children, &work, &cancel);
+        assert_eq!(children.len(), before, "disabled addons spawn nothing");
+        work.coredns = Some(work.elector.clone());
+        spawn_addon_children(&mut children, &work, &cancel);
+        assert_eq!(children.len(), before + 1, "enabled coredns spawns one");
+        cancel.cancel();
+        children.abort_all();
+        while children.join_next().await.is_some() {}
+    }
+
     #[tokio::test]
     async fn spawn_app_children_starts_all_six_workload_controllers() {
         let Ok(uri) = "http://127.0.0.1:1".parse() else {
@@ -2067,6 +2117,7 @@ mod tests {
             workload_gc: client.clone(),
             scheduler: client,
             servicelb: None,
+            coredns: None,
             traefik: None,
             ca_pem: String::new(),
             node_name: None,
@@ -2080,8 +2131,50 @@ mod tests {
             6,
             "deployments, daemonsets, jobs, cronjobs, statefulsets, replicasets"
         );
-        cancel.cancel();
-        children.abort_all();
-        while children.join_next().await.is_some() {}
+        assert_coredns_and_cleanup(children, work, cancel).await;
+    }
+
+    /// # Panics
+    /// Panics if `optional_client` or `traefik_client` ignore enabled flags.
+    #[tokio::test]
+    async fn optional_and_traefik_clients_follow_flags() {
+        let dir_res = tempfile::tempdir();
+        assert!(dir_res.is_ok(), "tempdir: {:?}", dir_res.as_ref().err());
+        let Ok(dir) = dir_res else { return };
+        let pki_dir = dir.path().join("pki");
+        assert!(
+            h3s_certs::private::directory(&pki_dir).is_ok(),
+            "pki dir 0700"
+        );
+        let pki_res = h3s_certs::ClusterPki::open_or_create(&pki_dir, &["127.0.0.1".into()]);
+        assert!(pki_res.is_ok(), "pki: {:?}", pki_res.as_ref().err());
+        let Ok(pki) = pki_res else { return };
+        let store_res = h3s_storage::SqliteStore::open_backend("memory", "").await;
+        assert!(store_res.is_ok(), "store");
+        let Ok(store) = store_res else { return };
+        let bind = (std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), 8080);
+        let cfg = LeaderConfig {
+            pki: Arc::new(pki),
+            endpoint: "https://127.0.0.1:6443".into(),
+            node_name: None,
+            servicelb: false,
+            coredns: true,
+            traefik: Some(bind),
+            store: Arc::new(store),
+            timing: timing(120, 20),
+        };
+        let id = h3s_controllers::COREDNS_ADDON_ID;
+        assert!(
+            matches!(optional_client(&cfg, false, id).await, Ok(None)),
+            "disabled none"
+        );
+        assert!(
+            matches!(optional_client(&cfg, true, id).await, Ok(Some(_))),
+            "enabled some"
+        );
+        assert!(
+            matches!(traefik_client(&cfg).await, Ok(Some(_))),
+            "traefik some"
+        );
     }
 }

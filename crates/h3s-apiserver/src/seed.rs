@@ -173,6 +173,8 @@ pub(crate) async fn cluster(api: &Api) -> Result {
             "system:h3s:coredns-controller",
             json!([
                 {"apiGroups":[""],"resources":["serviceaccounts","configmaps","services"],"verbs":["get","list","watch","create","update"]},
+                {"apiGroups":[""],"resources":["endpoints","pods","namespaces"],"verbs":["get","list","watch"]},
+                {"apiGroups":["discovery.k8s.io"],"resources":["endpointslices"],"verbs":["get","list","watch"]},
                 {"apiGroups":["apps"],"resources":["deployments"],"verbs":["get","list","watch","create","update"]},
                 {"apiGroups":["rbac.authorization.k8s.io"],"resources":["clusterroles","clusterrolebindings"],"verbs":["get","list","watch","create","update"]}
             ]),

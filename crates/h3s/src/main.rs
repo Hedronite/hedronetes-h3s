@@ -181,7 +181,7 @@ pub(crate) struct ServerArgs {
     /// Run the control plane without registering or running a local agent.
     #[arg(long)]
     disable_agent: bool,
-    /// Turn off shipped add-ons: --disable=traefik,servicelb. Both are on
+    /// Turn off shipped add-ons: --disable=traefik,servicelb,coredns. All are on
     /// unless named here.
     #[arg(long, value_delimiter = ',')]
     disable: Vec<String>,
@@ -469,25 +469,43 @@ impl rustls::client::danger::ServerCertVerifier for BootstrapVerifier {
     }
 }
 
+/// Enabled state for shipped control-plane add-ons.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct AddonFlags {
+    pub(crate) traefik: bool,
+    pub(crate) servicelb: bool,
+    pub(crate) coredns: bool,
+}
+
+impl Default for AddonFlags {
+    fn default() -> Self {
+        Self {
+            traefik: true,
+            servicelb: true,
+            coredns: true,
+        }
+    }
+}
+
 /// Validate the `--disable` list. Only shipped add-ons may be turned off.
 ///
 /// # Errors
 /// Returns an error when an unknown add-on name is passed.
-pub(crate) fn parse_addons(disabled: &[String]) -> std::result::Result<(bool, bool), String> {
-    let mut traefik = true;
-    let mut servicelb = true;
+pub(crate) fn parse_addons(disabled: &[String]) -> std::result::Result<AddonFlags, String> {
+    let mut flags = AddonFlags::default();
     for name in disabled {
         match name.as_str() {
-            "traefik" => traefik = false,
-            "servicelb" => servicelb = false,
+            "traefik" => flags.traefik = false,
+            "servicelb" => flags.servicelb = false,
+            "coredns" => flags.coredns = false,
             other => {
                 return Err(format!(
-                    "unknown add-on {other:?} in --disable; supported: traefik, servicelb"
+                    "unknown add-on {other:?} in --disable; supported: traefik, servicelb, coredns"
                 ))
             }
         }
     }
-    Ok((traefik, servicelb))
+    Ok(flags)
 }
 
 /// Run `maintain` every `period`. A failed pass is logged and the next one
@@ -1216,13 +1234,30 @@ mod tests {
 
     #[test]
     fn addons_default_on_and_disable_list_is_strict() {
-        assert_eq!(parse_addons(&[]).unwrap(), (true, true));
+        assert_eq!(parse_addons(&[]).unwrap(), AddonFlags::default());
         assert_eq!(
-            parse_addons(&["traefik".to_owned(), "servicelb".to_owned()]).unwrap(),
-            (false, false)
+            parse_addons(&["coredns".to_owned()]).unwrap(),
+            AddonFlags {
+                traefik: true,
+                servicelb: true,
+                coredns: false,
+            }
+        );
+        assert_eq!(
+            parse_addons(&[
+                "traefik".to_owned(),
+                "servicelb".to_owned(),
+                "coredns".to_owned(),
+            ])
+            .unwrap(),
+            AddonFlags {
+                traefik: false,
+                servicelb: false,
+                coredns: false,
+            }
         );
         let error = parse_addons(&["typo".to_owned()]).unwrap_err();
-        assert!(error.contains("traefik, servicelb"), "{error}");
+        assert!(error.contains("traefik, servicelb, coredns"), "{error}");
     }
 
     #[test]

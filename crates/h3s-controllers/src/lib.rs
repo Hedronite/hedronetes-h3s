@@ -1,8 +1,10 @@
 //! In-tree kube-rs reconciliation. This crate has no registry storage dependency.
+pub mod coredns;
 mod node_cidrs;
 mod servicelb;
 mod traefik;
 mod workload;
+pub use coredns::{ensure_coredns, run_coredns_addon, COREDNS_ADDON_ID, COREDNS_CLUSTER_IP};
 use futures_util::StreamExt;
 pub use h3s_api::network::NODE_CIDR_CONTROLLER_ID;
 use k8s_openapi::api::{
