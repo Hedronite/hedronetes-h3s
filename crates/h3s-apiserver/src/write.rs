@@ -64,9 +64,164 @@ async fn binding_write(write: &Write<'_>, content_type: &str, bytes: &[u8]) -> R
 }
 
 /// # Errors
+/// Returns 422 when `spec.replicas` is missing, non-integer, or negative.
+fn extract_scale_replicas(scale: &Value) -> Result<i64> {
+    scale
+        .get("spec")
+        .and_then(|s| s.get("replicas"))
+        .and_then(Value::as_i64)
+        .filter(|r| *r >= 0)
+        .ok_or_else(|| {
+            Failure::new(
+                422,
+                "Invalid",
+                "scale spec.replicas must be a nonnegative integer",
+            )
+        })
+}
+
+/// # Errors
+/// Returns 409 when a supplied `metadata.resourceVersion` disagrees with storage.
+fn check_scale_rv(scale: &Value, current_rv: &str) -> Result<()> {
+    let provided = scale
+        .get("metadata")
+        .and_then(|m| m.get("resourceVersion"))
+        .and_then(Value::as_str);
+    if provided.is_some_and(|rv| !rv.is_empty() && rv != current_rv) {
+        return Err(Failure::new(409, "Conflict", "resourceVersion mismatch"));
+    }
+    Ok(())
+}
+
+/// # Errors
+/// Returns 422 when decoding or applying a merge patch fails.
+fn apply_scale_merge_patch(bytes: &[u8], current_scale: &Value) -> Result<Value> {
+    let patch_val = wire::decode(bytes, "application/json")?;
+    let mut merged = current_scale.clone();
+    json_patch::merge(&mut merged, &patch_val);
+    Ok(merged)
+}
+
+/// # Errors
+/// Returns 422 when decoding or applying a JSON patch fails.
+fn apply_scale_json_patch(bytes: &[u8], current_scale: &Value) -> Result<Value> {
+    let ops: json_patch::Patch = serde_json::from_slice(bytes).map_err(|err| {
+        Failure::new(400, "BadRequest", format!("invalid JSON patch body: {err}"))
+    })?;
+    let mut patched = current_scale.clone();
+    json_patch::patch(&mut patched, &ops).map_err(|err| {
+        Failure::new(400, "BadRequest", format!("scale JSON patch failed: {err}"))
+    })?;
+    Ok(patched)
+}
+
+/// # Errors
+/// Returns 415/422 when decoding or applying a scale patch fails.
+fn apply_scale_patch(content_type: &str, bytes: &[u8], current_scale: &Value) -> Result<Value> {
+    let media = content_type.split(';').next().unwrap_or("").trim();
+    match media {
+        "application/merge-patch+json" | "application/strategic-merge-patch+json" => {
+            apply_scale_merge_patch(bytes, current_scale)
+        }
+        "application/json-patch+json" => apply_scale_json_patch(bytes, current_scale),
+        _ => Err(Failure::new(
+            415,
+            "UnsupportedMediaType",
+            "unsupported scale patch media type",
+        )),
+    }
+}
+
+/// # Errors
+/// Returns 415/422 when decoding or applying a scale patch fails.
+fn decode_scale_payload(
+    verb: &str,
+    content_type: &str,
+    bytes: &[u8],
+    current_scale: &Value,
+) -> Result<Value> {
+    if verb == "patch" {
+        return apply_scale_patch(content_type, bytes, current_scale);
+    }
+    wire::decode(bytes, content_type)
+}
+
+fn update_scaled_parent(parent: &mut Value, replicas: i64) {
+    let old_replicas = crate::json_at(parent, &["spec", "replicas"]).as_i64();
+    crate::json_set(parent, &["spec", "replicas"], json!(replicas));
+    if old_replicas != Some(replicas) {
+        let gen = crate::json_at(parent, &["metadata", "generation"])
+            .as_i64()
+            .unwrap_or(1);
+        crate::json_set(parent, &["metadata", "generation"], json!(gen + 1));
+    }
+}
+
+/// # Errors
+/// Returns 409/415/422 when the scale update payload fails validation.
+fn apply_scale_update(
+    verb: &str,
+    content_type: &str,
+    bytes: &[u8],
+    current_rv: &str,
+    parent: &mut Value,
+) -> Result<()> {
+    let current_scale = crate::read::scale_view(parent);
+    let payload = decode_scale_payload(verb, content_type, bytes, &current_scale)?;
+    check_scale_rv(&payload, current_rv)?;
+    update_scaled_parent(parent, extract_scale_replicas(&payload)?);
+    Ok(())
+}
+
+/// # Errors
+/// Returns storage or serialization errors while committing the scaled parent object.
+async fn persist_scale(
+    api: &Api,
+    k: StoreKey,
+    revision: h3s_storage::ResourceVersion,
+    parent: &Value,
+) -> Result<Response> {
+    let saved = api
+        .store
+        .update(stored(k.clone(), parent)?, revision)
+        .await?;
+    let updated = object(saved)?;
+    api.cache_write(&k, Some(&updated));
+    Ok(Json(crate::read::scale_view(&updated)).into_response())
+}
+
+/// Handles `PUT` and `PATCH` on `/scale` atomically via optimistic concurrency.
+///
+/// # Errors
+/// Returns 404, 409, 415, 422, or storage errors when scaling cannot proceed.
+async fn scale_write(write: &Write<'_>, content_type: &str, bytes: &[u8]) -> Result<Response> {
+    let k = named(write.target)?;
+    let current = fetch(write.api, &k, "object not found").await?;
+    let mut parent = object(current.clone())?;
+    let current_rv = current.revision.to_string();
+    apply_scale_update(write.verb, content_type, bytes, &current_rv, &mut parent)?;
+    persist_scale(write.api, k, current.revision, &parent).await
+}
+
+/// # Errors
 /// Returns an error when the operation or validation fails.
 async fn delete_write(write: &Write<'_>, content_type: &str, bytes: &[u8]) -> Result<Response> {
     write.delete(wire::decode(bytes, content_type)?).await
+}
+
+/// # Errors
+/// Propagates errors from `/binding` or `/scale` subresource write handlers.
+async fn dispatch_subresource_write(
+    write: &Write<'_>,
+    content_type: &str,
+    bytes: &[u8],
+) -> Result<Option<Response>> {
+    match write.target.subresource {
+        Some("binding") => binding_write(write, content_type, bytes).await.map(Some),
+        Some("scale") => scale_write(write, content_type, bytes).await.map(Some),
+        _ if write.verb == "delete" => delete_write(write, content_type, bytes).await.map(Some),
+        _ => Ok(None),
+    }
 }
 
 /// # Errors
@@ -77,11 +232,8 @@ async fn dispatch_write(
     bytes: &[u8],
     query: &Query,
 ) -> Result<Response> {
-    if write.target.subresource == Some("binding") {
-        return binding_write(write, content_type, bytes).await;
-    }
-    if write.verb == "delete" {
-        return delete_write(write, content_type, bytes).await;
+    if let Some(resp) = dispatch_subresource_write(write, content_type, bytes).await? {
+        return Ok(resp);
     }
     // An apply is its own verb: it merges field by field and records ownership,
     // so it never runs the patch codecs or the resourceVersion precondition.
@@ -1434,5 +1586,95 @@ mod tests {
             finalize_patched(&mut json!({}), "9".into()).is_err(),
             "finalize rejects"
         );
+    }
+
+    /// # Panics
+    /// Panics when scale replica bounds, RV checks, or generation bumping drift.
+    #[test]
+    fn scale_helpers_validate_replicas_rv_and_generation() {
+        assert_eq!(
+            extract_scale_replicas(&json!({"spec": {"replicas": 0}})).ok(),
+            Some(0)
+        );
+        assert_eq!(
+            extract_scale_replicas(&json!({"spec": {"replicas": 4}})).ok(),
+            Some(4)
+        );
+        assert!(extract_scale_replicas(&json!({"spec": {"replicas": -1}})).is_err());
+        assert!(extract_scale_replicas(&json!({"spec": {}})).is_err());
+        assert!(check_scale_rv(&json!({"metadata": {}}), "7").is_ok());
+        assert!(check_scale_rv(&json!({"metadata": {"resourceVersion": ""}}), "7").is_ok());
+        assert!(check_scale_rv(&json!({"metadata": {"resourceVersion": "7"}}), "7").is_ok());
+        assert!(check_scale_rv(&json!({"metadata": {"resourceVersion": "6"}}), "7").is_err());
+        let mut parent = json!({"metadata": {"generation": 2}, "spec": {"replicas": 1}});
+        update_scaled_parent(&mut parent, 1);
+        assert_eq!(parent.pointer("/metadata/generation"), Some(&json!(2)));
+        update_scaled_parent(&mut parent, 3);
+        assert_eq!(parent.pointer("/metadata/generation"), Some(&json!(3)));
+        assert_eq!(parent.pointer("/spec/replicas"), Some(&json!(3)));
+    }
+
+    /// # Panics
+    /// Panics when scale PUT or PATCH payload decoding drifts.
+    #[test]
+    fn decode_scale_payload_supports_put_and_patch_codecs() {
+        let cur = json!({"spec": {"replicas": 1}});
+        let put = decode_scale_payload(
+            "update",
+            "application/json",
+            br#"{"spec":{"replicas":2}}"#,
+            &cur,
+        );
+        assert_eq!(
+            put.ok()
+                .and_then(|v| v.pointer("/spec/replicas").and_then(Value::as_i64)),
+            Some(2)
+        );
+        let merge = decode_scale_payload(
+            "patch",
+            "application/merge-patch+json",
+            br#"{"spec":{"replicas":3}}"#,
+            &cur,
+        );
+        assert_eq!(
+            merge
+                .ok()
+                .and_then(|v| v.pointer("/spec/replicas").and_then(Value::as_i64)),
+            Some(3)
+        );
+        let smerge = decode_scale_payload(
+            "patch",
+            "application/strategic-merge-patch+json",
+            br#"{"spec":{"replicas":5}}"#,
+            &cur,
+        );
+        assert_eq!(
+            smerge
+                .ok()
+                .and_then(|v| v.pointer("/spec/replicas").and_then(Value::as_i64)),
+            Some(5)
+        );
+    }
+
+    /// # Panics
+    /// Panics when JSON patch or unsupported media handling on scale payloads drifts.
+    #[test]
+    fn decode_scale_payload_handles_json_patch_and_rejections() {
+        let cur = json!({"spec": {"replicas": 1}});
+        let jp_body = br#"[{"op":"replace","path":"/spec/replicas","value":6}]"#;
+        let jp = decode_scale_payload("patch", "application/json-patch+json", jp_body, &cur);
+        assert_eq!(
+            jp.ok()
+                .and_then(|v| v.pointer("/spec/replicas").and_then(Value::as_i64)),
+            Some(6)
+        );
+        assert!(
+            decode_scale_payload("patch", "application/json-patch+json", b"bad", &cur).is_err()
+        );
+        let fail_jp = br#"[{"op":"test","path":"/spec/replicas","value":99}]"#;
+        assert!(
+            decode_scale_payload("patch", "application/json-patch+json", fail_jp, &cur).is_err()
+        );
+        assert!(decode_scale_payload("patch", "text/plain", b"{}", &cur).is_err());
     }
 }

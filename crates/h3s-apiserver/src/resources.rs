@@ -271,6 +271,9 @@ impl Resource {
             "Pod" | "Deployment" | "ReplicaSet" | "DaemonSet" | "StatefulSet" | "Job" | "CronJob"
         )
     }
+    pub(crate) fn has_scale(&self) -> bool {
+        matches!(self.kind, "Deployment" | "ReplicaSet" | "StatefulSet")
+    }
     pub fn api_version(&self) -> String {
         if self.group.is_empty() {
             self.version.into()
@@ -299,6 +302,7 @@ impl Target {
             .or_else(|| Self::parse_resource(path.strip_suffix("/log")?, Some("log")))
             .or_else(|| Self::parse_resource(path.strip_suffix("/exec")?, Some("exec")))
             .or_else(|| Self::parse_resource(path.strip_suffix("/token")?, Some("token")))
+            .or_else(|| Self::parse_resource(path.strip_suffix("/scale")?, Some("scale")))
     }
     fn parse_resource(path: &str, subresource: Option<&'static str>) -> Option<Self> {
         let (resource, namespace, name) = parse_target_parts(path)?;
@@ -375,13 +379,24 @@ fn valid_target_names(resource: &Resource, namespace: Option<&str>, name: Option
         && !namespace.is_some_and(|n| !valid_label_name(n))
 }
 
-fn subresource_matches_kind(resource: &Resource, sub: &str) -> bool {
+fn is_pod_subresource(sub: &str) -> bool {
+    matches!(sub, "binding" | "log" | "exec")
+}
+
+fn lifecycle_subresource_allowed(resource: &Resource, sub: &str) -> Option<bool> {
     match sub {
-        "status" => resource.has_status(),
-        "binding" | "log" | "exec" => resource.kind == "Pod",
-        "token" => resource.kind == "ServiceAccount",
-        _ => false,
+        "status" => Some(resource.has_status()),
+        "scale" => Some(resource.has_scale()),
+        _ => None,
     }
+}
+
+fn subresource_matches_kind(resource: &Resource, sub: &str) -> bool {
+    if is_pod_subresource(sub) {
+        return resource.kind == "Pod";
+    }
+    lifecycle_subresource_allowed(resource, sub)
+        .unwrap_or(sub == "token" && resource.kind == "ServiceAccount")
 }
 
 fn valid_subresource(
@@ -509,5 +524,33 @@ mod tests {
             .unwrap();
         assert!(!netpol.has_status(), "NetworkPolicy has no status");
         assert!(!netpol.has_generation(), "NetworkPolicy has no generation");
+    }
+
+    /// # Panics
+    /// Panics when `has_scale` or `/scale` target parsing disagrees with supported kinds.
+    #[test]
+    fn scale_subresource_matches_only_scalable_kinds() {
+        for kind in ["Deployment", "ReplicaSet", "StatefulSet"] {
+            let r = RESOURCES.iter().find(|r| r.kind == kind).unwrap();
+            assert!(r.has_scale(), "{kind} supports scale");
+        }
+        for kind in ["DaemonSet", "Job", "CronJob", "NetworkPolicy"] {
+            let r = RESOURCES.iter().find(|r| r.kind == kind).unwrap();
+            assert!(!r.has_scale(), "{kind} does not support scale");
+        }
+        assert_eq!(
+            Target::parse("/apis/apps/v1/namespaces/default/deployments/web/scale")
+                .and_then(|t| t.subresource),
+            Some("scale")
+        );
+        assert!(Target::parse("/apis/apps/v1/namespaces/default/daemonsets/ds/scale").is_none());
+        let sa = RESOURCES
+            .iter()
+            .find(|r| r.kind == "ServiceAccount")
+            .unwrap();
+        let pod = RESOURCES.iter().find(|r| r.kind == "Pod").unwrap();
+        assert!(subresource_matches_kind(sa, "token"));
+        assert!(!subresource_matches_kind(sa, "other"));
+        assert!(!subresource_matches_kind(pod, "token"));
     }
 }

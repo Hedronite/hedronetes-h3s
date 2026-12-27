@@ -704,3 +704,139 @@ async fn seeded_controller_clusterroles_cover_new_workloads_and_netpol() {
         assert_eq!(code, 200, "binding {role}: {binding}");
     }
 }
+
+/// Verifies auto-allocated ClusterIPs skip `10.43.0.10` while explicit reservation succeeds.
+///
+/// # Panics
+/// Panics if auto-allocation assigns `10.43.0.10` or explicit reservation fails.
+#[tokio::test]
+async fn cluster_ip_allocator_skips_dns_ip_and_allows_explicit_kube_dns() {
+    let Ok(dir) = tempfile::tempdir() else {
+        return;
+    };
+    let s = Server::start(dir.path()).await;
+    s.namespace("dns-ns").await;
+    for i in 0..11 {
+        let manifest = json!({"apiVersion":"v1","kind":"Service","metadata":{"name":format!("svc-{i}")},"spec":{"ports":[{"port":80}]}});
+        let (code, body) = s
+            .json(
+                s.admin(),
+                "POST",
+                "/api/v1/namespaces/dns-ns/services",
+                manifest,
+            )
+            .await;
+        assert_eq!(code, 201, "svc-{i}: {body}");
+        assert_ne!(
+            body.pointer("/spec/clusterIP").and_then(Value::as_str),
+            Some("10.43.0.10"),
+            "svc-{i} stole reserved DNS IP"
+        );
+    }
+    let dns = json!({"apiVersion":"v1","kind":"Service","metadata":{"name":"kube-dns"},"spec":{"clusterIP":"10.43.0.10","ports":[{"port":53,"protocol":"UDP"}]}});
+    let (code, body) = s
+        .json(
+            s.admin(),
+            "POST",
+            "/api/v1/namespaces/kube-system/services",
+            dns.clone(),
+        )
+        .await;
+    assert_eq!(code, 201, "kube-dns: {body}");
+    assert_eq!(
+        body.pointer("/spec/clusterIP").and_then(Value::as_str),
+        Some("10.43.0.10")
+    );
+    let (code, dup) = s
+        .json(s.admin(), "POST", "/api/v1/namespaces/dns-ns/services", dns)
+        .await;
+    assert_eq!(code, 422, "duplicate 10.43.0.10 must fail: {dup}");
+}
+
+/// Checks that apps/v1 discovery advertises `/scale` and seeds a StatefulSet.
+///
+/// # Panics
+/// Panics if discovery omits scale entries or StatefulSet creation fails.
+async fn assert_scale_discovery_and_seed_sts(s: &Server) {
+    let (_, apps) = s.json(s.admin(), "GET", "/apis/apps/v1", json!({})).await;
+    let names: Vec<&str> = apps
+        .get("resources")
+        .and_then(Value::as_array)
+        .map_or(&[][..], Vec::as_slice)
+        .iter()
+        .filter_map(|r| r.get("name").and_then(Value::as_str))
+        .collect();
+    for expected in [
+        "deployments/scale",
+        "replicasets/scale",
+        "statefulsets/scale",
+    ] {
+        assert!(names.contains(&expected), "missing {expected} in {names:?}");
+    }
+    let sts = json!({"apiVersion":"apps/v1","kind":"StatefulSet","metadata":{"name":"db"},"spec":{"serviceName":"db","replicas":1,"selector":{"matchLabels":{"app":"db"}},"template":{"metadata":{"labels":{"app":"db"}},"spec":{"containers":[{"name":"p","image":"pg:18"}]}}}});
+    let (code, _) = s
+        .json(
+            s.admin(),
+            "POST",
+            "/apis/apps/v1/namespaces/sc-ns/statefulsets",
+            sts,
+        )
+        .await;
+    assert_eq!(code, 201, "create sts");
+}
+
+/// Checks negative/missing/unsupported `/scale` rejections.
+///
+/// # Panics
+/// Panics if any rejection status differs from expectation.
+async fn assert_scale_rejections(s: &Server, scale_path: &str) {
+    let neg = json!({"spec":{"replicas":-1}});
+    let (code, body) = s.json(s.admin(), "PUT", scale_path, neg).await;
+    assert_eq!(code, 422, "negative replicas: {body}");
+    let miss_path = "/apis/apps/v1/namespaces/sc-ns/statefulsets/nope/scale";
+    let (code, miss) = s.json(s.admin(), "GET", miss_path, json!({})).await;
+    assert_eq!(code, 404, "missing scale: {miss}");
+    let ds_path = "/apis/apps/v1/namespaces/sc-ns/daemonsets/ds/scale";
+    let (code, bad_kind) = s.json(s.admin(), "GET", ds_path, json!({})).await;
+    assert_eq!(code, 404, "daemonset scale: {bad_kind}");
+}
+
+/// Verifies `GET`/`PUT`/`PATCH` on `/scale` for Deployment, ReplicaSet, and StatefulSet.
+///
+/// # Panics
+/// Panics if `/scale` discovery, roundtrip, validation, or unsupported-kind rejection drifts.
+#[tokio::test]
+async fn scale_subresource_supports_get_put_patch_and_rejects_invalid_requests() {
+    let Ok(dir) = tempfile::tempdir() else {
+        return;
+    };
+    let s = Server::start(dir.path()).await;
+    s.namespace("sc-ns").await;
+    assert_scale_discovery_and_seed_sts(&s).await;
+    let scale_path = "/apis/apps/v1/namespaces/sc-ns/statefulsets/db/scale";
+    let (code, sc) = s.json(s.admin(), "GET", scale_path, json!({})).await;
+    assert_eq!(code, 200, "get scale: {sc}");
+    assert_eq!(
+        sc.pointer("/spec/replicas").and_then(Value::as_i64),
+        Some(1)
+    );
+    let put_body = json!({"apiVersion":"autoscaling/v1","kind":"Scale","spec":{"replicas":3}});
+    let (code, put) = s.json(s.admin(), "PUT", scale_path, put_body).await;
+    assert_eq!(code, 200, "put scale: {put}");
+    assert_eq!(
+        put.pointer("/spec/replicas").and_then(Value::as_i64),
+        Some(3)
+    );
+    let patch_ct = [("content-type", "application/merge-patch+json")];
+    let resp = s
+        .raw(
+            s.admin(),
+            "PATCH",
+            scale_path,
+            json!({"spec":{"replicas":2}}),
+            &patch_ct,
+        )
+        .await;
+    assert_eq!(resp.status().as_u16(), 200, "patch scale");
+    assert_scale_rejections(&s, scale_path).await;
+}

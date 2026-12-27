@@ -140,10 +140,16 @@ fn prepare_status(value: &mut Value, old: Option<&Value>, kind: &str) -> Result<
 /// # Errors
 /// Returns an error when the operation or validation fails.
 fn prepare_kind(resource: Resource, value: &mut Value, old: Option<&Value>) -> Result<()> {
-    if matches!(resource.kind, "Pod" | "Deployment" | "ReplicaSet") {
+    if matches!(
+        resource.kind,
+        "Pod" | "Deployment" | "ReplicaSet" | "DaemonSet" | "StatefulSet" | "Job" | "CronJob"
+    ) {
         return prepare_workload(resource.kind, value);
     }
-    if matches!(resource.kind, "Service" | "Ingress" | "EndpointSlice") {
+    if matches!(
+        resource.kind,
+        "Service" | "Ingress" | "EndpointSlice" | "NetworkPolicy"
+    ) {
         return prepare_network(resource.kind, value);
     }
     prepare_storage(resource.kind, value, old)
@@ -191,17 +197,154 @@ fn prepare_template(spec: &mut Value) -> Result<()> {
 }
 
 /// # Errors
-/// Returns an error when the operation or validation fails.
-fn prepare_workload(kind: &str, value: &mut Value) -> Result<()> {
-    if kind == "Pod" {
-        return pod(&mut value["spec"]);
+/// Returns 422 when `field` is present and not a nonnegative integer.
+fn require_nonneg_opt(spec: &Value, field: &str) -> Result<()> {
+    if let Some(val) = spec.get(field).filter(|v| !v.is_null()) {
+        if val.as_i64().is_none_or(|n| n < 0) {
+            return Err(invalid(&format!("{field} must be nonnegative")));
+        }
     }
+    Ok(())
+}
+
+/// # Errors
+/// Returns 422 when the container list at `path` is missing or empty.
+fn require_containers_at(value: &Value, path: &[&str]) -> Result<()> {
+    if crate::json_at(value, path)
+        .as_array()
+        .is_none_or(Vec::is_empty)
+    {
+        return Err(invalid("at least one container is required"));
+    }
+    Ok(())
+}
+
+/// # Errors
+/// Returns 422 when containers are missing or selector disagrees with template labels.
+fn require_selector_and_containers(spec: &Value) -> Result<()> {
+    require_containers_at(spec, &["template", "spec", "containers"])?;
+    let labels = crate::json_at(spec, &["template", "metadata", "labels"]);
+    selector_matches(crate::json_at(spec, &["selector"]), labels)
+}
+
+/// # Errors
+/// Returns 422 when the DaemonSet spec, containers, or selector are invalid.
+fn prepare_daemonset(value: &mut Value) -> Result<()> {
+    let spec = value
+        .get_mut("spec")
+        .filter(|s| s.is_object())
+        .ok_or_else(|| invalid("DaemonSet spec is required"))?;
+    require_selector_and_containers(spec)?;
+    default(spec, "updateStrategy", json!({}));
+    if let Some(strat) = spec.get_mut("updateStrategy") {
+        default(strat, "type", json!("RollingUpdate"));
+    }
+    Ok(())
+}
+
+/// # Errors
+/// Returns 422 when the StatefulSet spec, serviceName, replicas, or selector are invalid.
+fn prepare_statefulset(value: &mut Value) -> Result<()> {
+    let spec = workload_spec(value)?;
+    if crate::json_at(spec, &["serviceName"])
+        .as_str()
+        .is_none_or(str::is_empty)
+    {
+        return Err(invalid("StatefulSet serviceName is required"));
+    }
+    require_selector_and_containers(spec)?;
+    default(spec, "podManagementPolicy", json!("OrderedReady"));
+    default(spec, "updateStrategy", json!({}));
+    if let Some(strat) = spec.get_mut("updateStrategy") {
+        default(strat, "type", json!("RollingUpdate"));
+    }
+    Ok(())
+}
+
+/// # Errors
+/// Returns 422 when the Job spec, counters, containers, or restartPolicy are invalid.
+fn prepare_job(value: &mut Value) -> Result<()> {
+    let spec = value
+        .get_mut("spec")
+        .filter(|s| s.is_object())
+        .ok_or_else(|| invalid("Job spec is required"))?;
+    require_containers_at(spec, &["template", "spec", "containers"])?;
+    for field in ["completions", "parallelism", "backoffLimit"] {
+        require_nonneg_opt(spec, field)?;
+    }
+    let pod_spec = crate::json_at_mut(spec, &["template", "spec"]);
+    default(pod_spec, "restartPolicy", json!("Never"));
+    one_of(
+        crate::json_at(pod_spec, &["restartPolicy"]),
+        &["Never", "OnFailure"],
+        "Job restartPolicy must be Never or OnFailure",
+    )
+}
+
+/// # Errors
+/// Returns 422 when history limits are negative or the jobTemplate lacks containers.
+fn validate_cronjob_limits_and_template(spec: &Value) -> Result<()> {
+    for field in ["successfulJobsHistoryLimit", "failedJobsHistoryLimit"] {
+        require_nonneg_opt(spec, field)?;
+    }
+    require_containers_at(
+        spec,
+        &["jobTemplate", "spec", "template", "spec", "containers"],
+    )
+}
+
+/// # Errors
+/// Returns 422 when the CronJob schedule, concurrencyPolicy, history limits, or template are invalid.
+fn prepare_cronjob(value: &mut Value) -> Result<()> {
+    let spec = value
+        .get_mut("spec")
+        .filter(|s| s.is_object())
+        .ok_or_else(|| invalid("CronJob spec is required"))?;
+    if crate::json_at(spec, &["schedule"])
+        .as_str()
+        .is_none_or(str::is_empty)
+    {
+        return Err(invalid("CronJob schedule is required"));
+    }
+    default(spec, "concurrencyPolicy", json!("Allow"));
+    one_of(
+        crate::json_at(spec, &["concurrencyPolicy"]),
+        &["Allow", "Forbid", "Replace"],
+        "invalid CronJob concurrencyPolicy",
+    )?;
+    validate_cronjob_limits_and_template(spec)
+}
+
+/// # Errors
+/// Returns 422 when a Deployment or ReplicaSet spec or template is invalid.
+fn prepare_replica_workload(kind: &str, value: &mut Value) -> Result<()> {
     let spec = workload_spec(value)?;
     prepare_template(spec)?;
     if kind == "Deployment" {
         prepare_deployment(spec)?;
     }
     Ok(())
+}
+
+/// # Errors
+/// Returns 422 when a batch or daemon/stateful workload spec is invalid.
+fn prepare_extended_workload(kind: &str, value: &mut Value) -> Result<()> {
+    match kind {
+        "DaemonSet" => prepare_daemonset(value),
+        "StatefulSet" => prepare_statefulset(value),
+        "Job" => prepare_job(value),
+        "CronJob" => prepare_cronjob(value),
+        _ => prepare_replica_workload(kind, value),
+    }
+}
+
+/// # Errors
+/// Returns 422 when the workload spec, template, or policy is invalid.
+fn prepare_workload(kind: &str, value: &mut Value) -> Result<()> {
+    if kind == "Pod" {
+        return pod(&mut value["spec"]);
+    }
+    prepare_extended_workload(kind, value)
 }
 
 /// # Errors
@@ -240,11 +383,104 @@ fn prepare_deployment(spec: &mut Value) -> Result<()> {
 }
 
 /// # Errors
-/// Returns an error when the operation or validation fails.
+/// Returns 422 when an `except` entry is not a valid CIDR inside `cidr`.
+fn validate_ip_except_entry(cidr: &ipnet::IpNet, entry: &Value) -> Result<()> {
+    let ex: ipnet::IpNet = entry
+        .as_str()
+        .and_then(|s| s.parse().ok())
+        .ok_or_else(|| invalid("ipBlock.except entry must be a valid CIDR"))?;
+    if !cidr.contains(&ex) {
+        return Err(invalid("ipBlock.except entry must be contained in cidr"));
+    }
+    Ok(())
+}
+
+/// # Errors
+/// Returns 422 when `cidr` or any `except` entry is invalid or outside `cidr`.
+fn validate_ip_block(block: &Value) -> Result<()> {
+    let raw = crate::json_at(block, &["cidr"])
+        .as_str()
+        .ok_or_else(|| invalid("ipBlock.cidr is required"))?;
+    let cidr: ipnet::IpNet = raw
+        .parse()
+        .map_err(|err| invalid(&format!("ipBlock.cidr must be a valid CIDR: {err}")))?;
+    for entry in crate::json_at(block, &["except"])
+        .as_array()
+        .into_iter()
+        .flatten()
+    {
+        validate_ip_except_entry(&cidr, entry)?;
+    }
+    Ok(())
+}
+
+/// # Errors
+/// Returns 422 when any peer `ipBlock` fails CIDR validation.
+fn validate_policy_peers(rules: &Value, peers_key: &str) -> Result<()> {
+    for rule in rules.as_array().into_iter().flatten() {
+        for peer in crate::json_at(rule, &[peers_key])
+            .as_array()
+            .into_iter()
+            .flatten()
+        {
+            if let Some(block) = peer.get("ipBlock").filter(|v| !v.is_null()) {
+                validate_ip_block(block)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn default_policy_types(spec: &mut Value) {
+    let missing = spec
+        .get("policyTypes")
+        .and_then(Value::as_array)
+        .is_none_or(Vec::is_empty);
+    if !missing {
+        return;
+    }
+    let has_egress = spec
+        .get("egress")
+        .and_then(Value::as_array)
+        .is_some_and(|list| !list.is_empty());
+    let types = if has_egress {
+        json!(["Ingress", "Egress"])
+    } else {
+        json!(["Ingress"])
+    };
+    crate::json_set(spec, &["policyTypes"], types);
+}
+
+/// # Errors
+/// Returns 422 when the NetworkPolicy spec, policyTypes, or peer ipBlocks are invalid.
+fn prepare_network_policy(value: &mut Value) -> Result<()> {
+    let spec = value
+        .get_mut("spec")
+        .filter(|s| s.is_object())
+        .ok_or_else(|| invalid("NetworkPolicy spec is required"))?;
+    default_policy_types(spec);
+    for policy_type in crate::json_at(spec, &["policyTypes"])
+        .as_array()
+        .into_iter()
+        .flatten()
+    {
+        one_of(
+            policy_type,
+            &["Ingress", "Egress"],
+            "invalid NetworkPolicy policyType",
+        )?;
+    }
+    validate_policy_peers(crate::json_at(spec, &["ingress"]), "from")?;
+    validate_policy_peers(crate::json_at(spec, &["egress"]), "to")
+}
+
+/// # Errors
+/// Returns 422 when the network resource spec is invalid.
 fn prepare_network(kind: &str, value: &mut Value) -> Result<()> {
     match kind {
         "Service" => service(&mut value["spec"]),
         "Ingress" => ingress(value),
+        "NetworkPolicy" => prepare_network_policy(value),
         _ => endpoints(value),
     }
 }
@@ -342,11 +578,25 @@ fn check_existing(value: &mut Value, old: Option<&Value>, kind: &str) -> Result<
 /// # Errors
 /// Returns an error when the operation or validation fails.
 fn check_selector_immutable(value: &Value, old: &Value, kind: &str) -> Result<()> {
-    if matches!(kind, "Deployment" | "ReplicaSet")
-        && crate::json_at(value, &["spec", "selector"])
-            != crate::json_at(old, &["spec", "selector"])
+    if matches!(
+        kind,
+        "Deployment" | "ReplicaSet" | "DaemonSet" | "StatefulSet"
+    ) && crate::json_at(value, &["spec", "selector"])
+        != crate::json_at(old, &["spec", "selector"])
     {
         return Err(invalid("workload selector is immutable"));
+    }
+    check_service_name_immutable(value, old, kind)
+}
+
+/// # Errors
+/// Returns 422 when a StatefulSet update changes `spec.serviceName`.
+fn check_service_name_immutable(value: &Value, old: &Value, kind: &str) -> Result<()> {
+    if kind == "StatefulSet"
+        && crate::json_at(value, &["spec", "serviceName"])
+            != crate::json_at(old, &["spec", "serviceName"])
+    {
+        return Err(invalid("StatefulSet serviceName is immutable"));
     }
     Ok(())
 }
@@ -1620,5 +1870,121 @@ mod tests {
                 .is_err(),
             "invalid slice err"
         );
+    }
+
+    /// # Panics
+    /// Panics when DaemonSet or StatefulSet validation, defaults, or immutability drift.
+    #[test]
+    fn daemonset_and_statefulset_validation_defaults_and_immutability() {
+        let mut ds = json!({"spec": {"selector": {"matchLabels": {"app": "a"}}, "template": {"metadata": {"labels": {"app": "a"}}, "spec": {"containers": [{"name": "c"}]}}}});
+        assert!(prepare_daemonset(&mut ds).is_ok());
+        assert_eq!(
+            ds.pointer("/spec/updateStrategy/type"),
+            Some(&json!("RollingUpdate"))
+        );
+        assert!(prepare_daemonset(&mut json!({})).is_err());
+        let old_ds = ds.clone();
+        crate::json_set(
+            &mut ds,
+            &["spec", "selector", "matchLabels", "app"],
+            json!("b"),
+        );
+        assert!(check_selector_immutable(&ds, &old_ds, "DaemonSet").is_err());
+
+        let mut sts = json!({"spec": {"serviceName": "db", "selector": {"matchLabels": {"app": "db"}}, "template": {"metadata": {"labels": {"app": "db"}}, "spec": {"containers": [{"name": "p"}]}}}});
+        assert!(prepare_statefulset(&mut sts).is_ok());
+        assert_eq!(sts.pointer("/spec/replicas"), Some(&json!(1)));
+        assert_eq!(
+            sts.pointer("/spec/podManagementPolicy"),
+            Some(&json!("OrderedReady"))
+        );
+        assert_eq!(
+            sts.pointer("/spec/updateStrategy/type"),
+            Some(&json!("RollingUpdate"))
+        );
+        assert!(prepare_statefulset(&mut json!({"spec": {"selector": {"matchLabels": {"a": "b"}}, "template": {"metadata": {"labels": {"a": "b"}}, "spec": {"containers": [{"name": "p"}]}}}})).is_err());
+        let mut bad_svc = sts.clone();
+        crate::json_set(&mut bad_svc, &["spec", "serviceName"], json!("other"));
+        assert!(check_service_name_immutable(&bad_svc, &sts, "StatefulSet").is_err());
+        assert!(check_service_name_immutable(&sts, &sts, "StatefulSet").is_ok());
+        assert!(check_service_name_immutable(&bad_svc, &sts, "Deployment").is_ok());
+    }
+
+    /// # Panics
+    /// Panics when Job or CronJob validation or defaults drift.
+    #[test]
+    fn job_and_cronjob_validation_and_defaults() {
+        let mut job = json!({"spec": {"completions": 2, "parallelism": 1, "backoffLimit": 3, "template": {"spec": {"containers": [{"name": "j"}]}}}});
+        assert!(prepare_job(&mut job).is_ok());
+        assert_eq!(
+            job.pointer("/spec/template/spec/restartPolicy"),
+            Some(&json!("Never"))
+        );
+        assert!(prepare_job(&mut json!({"spec": {"template": {"spec": {"restartPolicy": "OnFailure", "containers": [{"name": "j"}]}}}})).is_ok());
+        assert!(prepare_job(&mut json!({"spec": {"template": {"spec": {"restartPolicy": "Always", "containers": [{"name": "j"}]}}}})).is_err());
+        assert!(prepare_job(&mut json!({"spec": {"completions": -1, "template": {"spec": {"containers": [{"name": "j"}]}}}})).is_err());
+        assert!(prepare_job(&mut json!({})).is_err());
+
+        let mut cj = json!({"spec": {"schedule": "0 * * * *", "successfulJobsHistoryLimit": 3, "failedJobsHistoryLimit": 1, "jobTemplate": {"spec": {"template": {"spec": {"containers": [{"name": "c"}]}}}}}});
+        assert!(prepare_cronjob(&mut cj).is_ok());
+        assert_eq!(cj.pointer("/spec/concurrencyPolicy"), Some(&json!("Allow")));
+        assert!(prepare_cronjob(&mut json!({"spec": {"schedule": "", "jobTemplate": {"spec": {"template": {"spec": {"containers": [{"name": "c"}]}}}}}})).is_err());
+        assert!(prepare_cronjob(&mut json!({"spec": {"schedule": "* * * * *", "concurrencyPolicy": "Bad", "jobTemplate": {"spec": {"template": {"spec": {"containers": [{"name": "c"}]}}}}}})).is_err());
+        assert!(prepare_cronjob(&mut json!({"spec": {"schedule": "* * * * *", "failedJobsHistoryLimit": -1, "jobTemplate": {"spec": {"template": {"spec": {"containers": [{"name": "c"}]}}}}}})).is_err());
+        assert!(prepare_cronjob(&mut json!({})).is_err());
+    }
+
+    /// # Panics
+    /// Panics when NetworkPolicy policyTypes defaults or ipBlock validation drift.
+    #[test]
+    fn network_policy_defaults_and_ip_block_validation() {
+        let mut ingress_only = json!({"spec": {"podSelector": {}}});
+        assert!(prepare_network_policy(&mut ingress_only).is_ok());
+        assert_eq!(
+            ingress_only.pointer("/spec/policyTypes"),
+            Some(&json!(["Ingress"]))
+        );
+
+        let mut with_egress = json!({"spec": {"egress": [{"to": [{"ipBlock": {"cidr": "10.0.0.0/8", "except": ["10.1.0.0/16"]}}]}]}});
+        assert!(prepare_network_policy(&mut with_egress).is_ok());
+        assert_eq!(
+            with_egress.pointer("/spec/policyTypes"),
+            Some(&json!(["Ingress", "Egress"]))
+        );
+
+        let mut explicit = json!({"spec": {"policyTypes": ["Egress"], "egress": [{}]}});
+        assert!(prepare_network_policy(&mut explicit).is_ok());
+        assert_eq!(
+            explicit.pointer("/spec/policyTypes"),
+            Some(&json!(["Egress"]))
+        );
+
+        assert!(prepare_network_policy(&mut json!({"spec": {"policyTypes": ["Bad"]}})).is_err());
+        assert!(prepare_network_policy(&mut json!({})).is_err());
+        assert!(validate_ip_block(&json!({})).is_err());
+        assert!(validate_ip_block(&json!({"cidr": "not-a-cidr"})).is_err());
+        assert!(validate_ip_block(&json!({"cidr": "10.0.0.0/24", "except": ["bad"]})).is_err());
+        assert!(
+            validate_ip_block(&json!({"cidr": "10.0.0.0/24", "except": ["192.168.0.0/24"]}))
+                .is_err()
+        );
+        assert!(
+            validate_ip_block(&json!({"cidr": "fd00::/48", "except": ["fd00:0:0:1::/64"]})).is_ok()
+        );
+    }
+
+    /// # Panics
+    /// Panics when workload or network policy helper validation guards drift.
+    #[test]
+    fn workload_and_netpol_helper_guards_reject_invalid_inputs() {
+        assert!(require_nonneg_opt(&json!({"n": 0}), "n").is_ok());
+        assert!(require_containers_at(&json!({}), &["containers"]).is_err());
+        let no_sel = json!({"template": {"spec": {"containers": [{"name": "c"}]}}});
+        assert!(require_selector_and_containers(&no_sel).is_err());
+        let bad_peer = json!([{"from": [{"ipBlock": {"cidr": "bad"}}]}]);
+        assert!(validate_policy_peers(&bad_peer, "from").is_err());
+        let null_peer = json!([{"from": [{"ipBlock": null}]}]);
+        assert!(validate_policy_peers(&null_peer, "from").is_ok());
+        assert!(prepare_network("NetworkPolicy", &mut json!({})).is_err());
     }
 }

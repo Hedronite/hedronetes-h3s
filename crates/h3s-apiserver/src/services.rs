@@ -19,6 +19,7 @@ use std::{
 /// The published node port range, as in Kubernetes.
 const NODE_PORTS: RangeInclusive<u16> = 30000..=32767;
 const SERVICE_IPV4_BASE: u32 = 0x0a2b_0000;
+const RESERVED_CLUSTER_DNS_IP: Ipv4Addr = Ipv4Addr::new(10, 43, 0, 10);
 const LEDGER_KEY: &str = "/registry/h3s-service-allocations/ledger";
 const ALLOCATION_RETRIES: usize = 32;
 
@@ -386,7 +387,7 @@ fn validate_family(spec: &Value) -> Result<()> {
 fn next_cluster_ip(used: &BTreeSet<Ipv4Addr>) -> Result<String> {
     (2..65535)
         .map(|offset| Ipv4Addr::from(SERVICE_IPV4_BASE + offset))
-        .find(|ip| !used.contains(ip))
+        .find(|ip| *ip != RESERVED_CLUSTER_DNS_IP && !used.contains(ip))
         .map(|ip| ip.to_string())
         .ok_or_else(|| Failure::new(503, "ServiceUnavailable", "Service CIDR exhausted"))
 }
@@ -911,5 +912,22 @@ mod tests {
             select_node_port(&port, Some(30021), &BTreeSet::new()).is_err(),
             "changed rejected"
         );
+    }
+
+    /// # Panics
+    /// Panics if automatic allocation picks `10.43.0.10` or rejects explicit DNS ClusterIP.
+    #[test]
+    fn next_cluster_ip_skips_reserved_dns_ip_while_explicit_succeeds() {
+        let mut used = BTreeSet::new();
+        for offset in 2..=9 {
+            used.insert(Ipv4Addr::from(SERVICE_IPV4_BASE + offset));
+        }
+        assert_eq!(next_cluster_ip(&used).ok(), Some("10.43.0.11".to_owned()));
+        assert_eq!(
+            select_cluster_ip(&json!({"clusterIP": "10.43.0.10"}), &used).ok(),
+            Some("10.43.0.10".to_owned())
+        );
+        used.insert(RESERVED_CLUSTER_DNS_IP);
+        assert!(select_cluster_ip(&json!({"clusterIP": "10.43.0.10"}), &used).is_err());
     }
 }

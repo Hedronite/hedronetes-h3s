@@ -295,6 +295,15 @@ fn short_names(kind: &str) -> &'static [&'static str] {
         .map_or(&[], |(_, names)| *names)
 }
 
+fn push_optional_subresources(entries: &mut Vec<Value>, resource: &crate::resources::Resource) {
+    if resource.has_status() {
+        entries.push(json!({"name":format!("{}/status",resource.plural),"singularName":"","namespaced":resource.namespaced,"kind":resource.kind,"verbs":["get","update","patch"]}));
+    }
+    if resource.has_scale() {
+        entries.push(json!({"name":format!("{}/scale",resource.plural),"singularName":"","namespaced":true,"group":"autoscaling","version":"v1","kind":"Scale","verbs":["get","patch","update"]}));
+    }
+}
+
 fn resource_entries(resources: &[&crate::resources::Resource]) -> Vec<Value> {
     let mut entries = Vec::new();
     for resource in resources {
@@ -316,9 +325,7 @@ fn resource_entries(resources: &[&crate::resources::Resource]) -> Vec<Value> {
             entries.push(json!({"name":"pods/log","singularName":"","namespaced":true,"kind":"Pod","verbs":["get"]}));
             entries.push(json!({"name":"pods/exec","singularName":"","namespaced":true,"kind":"Pod","verbs":["create"]}));
         }
-        if resource.has_status() {
-            entries.push(json!({"name":format!("{}/status",resource.plural),"singularName":"","namespaced":resource.namespaced,"kind":resource.kind,"verbs":["get","update","patch"]}));
-        }
+        push_optional_subresources(&mut entries, resource);
     }
     entries
 }
