@@ -402,13 +402,13 @@ fn port_clauses(ports_val: Option<&Value>, target_ports: &[PodPort]) -> Vec<Stri
 
 fn format_allow_rule(addr_clause: &str, port: &str) -> String {
     if addr_clause.is_empty() && port.is_empty() {
-        "accept".to_owned()
+        "return".to_owned()
     } else if addr_clause.is_empty() {
-        format!("{port} accept")
+        format!("{port} return")
     } else if port.is_empty() {
-        format!("{addr_clause} accept")
+        format!("{addr_clause} return")
     } else {
-        format!("{addr_clause} {port} accept")
+        format!("{addr_clause} {port} return")
     }
 }
 
@@ -470,7 +470,11 @@ fn append_peer_rules(
 ) {
     if let Some(block) = peer.get("ipBlock") {
         if let Some(clause) = ip_block_clause(block, ctx.dir) {
-            push_with_ports(out, &clause, &port_clauses(ports_val, ctx.local_ports));
+            let target_ports = match ctx.dir {
+                Direction::Ingress => ctx.local_ports,
+                Direction::Egress => &[],
+            };
+            push_with_ports(out, &clause, &port_clauses(ports_val, target_ports));
         }
         return;
     }
@@ -485,7 +489,11 @@ fn append_rule_entries(rule: &Value, ctx: &RuleCtx<'_>, out: &mut Vec<String>) {
     let ports_val = rule.get("ports");
     let peers = rule.get(peer_field).and_then(Value::as_array);
     if peers.is_none_or(Vec::is_empty) {
-        push_with_ports(out, "", &port_clauses(ports_val, ctx.local_ports));
+        let target_ports = match ctx.dir {
+            Direction::Ingress => ctx.local_ports,
+            Direction::Egress => &[],
+        };
+        push_with_ports(out, "", &port_clauses(ports_val, target_ports));
         return;
     }
     for peer in peers.into_iter().flatten() {
@@ -746,15 +754,15 @@ mod tests {
         let rendered = render_netpol(&plan, "abc123").unwrap_or_default();
         assert!(rendered.contains("table ip h3s_netpol"), "table present");
         assert!(
-            rendered.contains("ip saddr 10.0.0.0/8 ip saddr != 10.0.1.0/24 tcp dport 8080 accept"),
+            rendered.contains("ip saddr 10.0.0.0/8 ip saddr != 10.0.1.0/24 tcp dport 8080 return"),
             "ipBlock except + named port"
         );
         assert!(
-            rendered.contains("udp dport 9000-9002 accept"),
+            rendered.contains("udp dport 9000-9002 return"),
             "endPort range"
         );
         assert!(
-            rendered.contains("ip daddr 10.42.1.9 tcp dport 5432 accept"),
+            rendered.contains("ip daddr 10.42.1.9 tcp dport 5432 return"),
             "egress AND peer + named port"
         );
         assert!(
@@ -851,13 +859,13 @@ mod tests {
         assert!(
             plan.egress
                 .first()
-                .is_some_and(|c| c.rules.contains(&"sctp dport 3868 accept".to_owned())),
+                .is_some_and(|c| c.rules.contains(&"sctp dport 3868 return".to_owned())),
             "sctp port"
         );
         assert!(
             plan.egress
                 .first()
-                .is_some_and(|c| c.rules.contains(&"meta l4proto udp accept".to_owned())),
+                .is_some_and(|c| c.rules.contains(&"meta l4proto udp return".to_owned())),
             "proto only"
         );
         let wrong_ns = json!({
@@ -900,7 +908,7 @@ mod tests {
         assert!(
             p2.ingress
                 .first()
-                .is_some_and(|c| c.rules == ["ip saddr 10.42.0.5 accept"]),
+                .is_some_and(|c| c.rules == ["ip saddr 10.42.0.5 return"]),
             "same-ns pod allowed"
         );
         assert!(
@@ -1017,6 +1025,61 @@ mod tests {
         assert!(
             render_netpol(&mk("x".repeat(MAX_RULESET - probe + 1)), "abc").is_err(),
             "over"
+        );
+    }
+
+    /// # Panics
+    /// Panics if subchains emit `accept` or egress `ipBlock`/empty-`to` resolve local named ports.
+    #[test]
+    fn subchains_use_return_and_egress_ipblock_skips_local_named_ports() {
+        let mut snap = sample_snapshot(vec![
+            json!({
+                "metadata": {"name": "deny-eg", "namespace": "app"},
+                "spec": {
+                    "podSelector": {"matchLabels": {"app": "web"}},
+                    "policyTypes": ["Egress"],
+                    "egress": [
+                        {"to": [{"ipBlock": {"cidr": "1.1.1.1/32"}}], "ports": [{"port": "http", "protocol": "TCP"}]},
+                        {"ports": [{"port": "http", "protocol": "TCP"}]}
+                    ]
+                }
+            }),
+            json!({
+                "metadata": {"name": "allow-in", "namespace": "app"},
+                "spec": {
+                    "podSelector": {"matchLabels": {"app": "web"}},
+                    "policyTypes": ["Ingress"],
+                    "ingress": [{"from": [{"podSelector": {}}]}]
+                }
+            }),
+        ]);
+        snap.local_pods.push(LocalPod {
+            namespace: "app".into(),
+            name: "cli-0".into(),
+            ip: Ipv4Addr::new(10, 42, 0, 9),
+            labels: BTreeMap::from([("app".into(), "cli".into())]),
+            ports: vec![],
+        });
+        let plan = plan_netpol(&snap);
+        assert!(
+            plan.egress.first().is_some_and(|c| c.rules.is_empty()),
+            "egress ipBlock/empty-to skips local named port"
+        );
+        assert!(
+            plan.ingress.iter().all(|c| c
+                .rules
+                .iter()
+                .all(|r| r.ends_with("return") && !r.contains("accept"))),
+            "subchains use return"
+        );
+        let rendered = render_netpol(&plan, "abc").unwrap_or_default();
+        assert!(
+            rendered.contains("ip saddr 10.42.0.9 return"),
+            "ingress allows via return"
+        );
+        assert!(
+            rendered.contains("ct state established,related accept"),
+            "base chain keeps accept"
         );
     }
 }
