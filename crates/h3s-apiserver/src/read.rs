@@ -16,6 +16,17 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::{collections::BTreeMap, convert::Infallible, sync::Arc, time::Duration};
 
+fn format_read_response(
+    target: &Target,
+    table_req: Option<table::TableRequest>,
+    value: serde_json::Value,
+) -> serde_json::Value {
+    if target.subresource == Some("scale") {
+        return scale_view(&value);
+    }
+    format_get_body(table_req, target.resource.kind, value)
+}
+
 fn format_get_body(
     table_req: Option<table::TableRequest>,
     kind: &str,
@@ -25,6 +36,54 @@ fn format_get_body(
         Some(req) => table::render_single(req, kind, value),
         None => value,
     }
+}
+
+fn format_scale_selector(obj: &serde_json::Value) -> String {
+    let Some(map) = crate::json_at(obj, &["spec", "selector", "matchLabels"]).as_object() else {
+        return String::new();
+    };
+    let mut pairs: Vec<String> = map
+        .iter()
+        .filter_map(|(k, v)| v.as_str().map(|s| format!("{k}={s}")))
+        .collect();
+    pairs.sort_unstable();
+    pairs.join(",")
+}
+
+fn scale_metadata(obj: &serde_json::Value) -> serde_json::Value {
+    let mut meta = serde_json::Map::new();
+    for field in [
+        "name",
+        "namespace",
+        "uid",
+        "resourceVersion",
+        "creationTimestamp",
+    ] {
+        if let Some(val) = crate::json_at(obj, &["metadata", field]).as_str() {
+            meta.insert(field.to_owned(), json!(val));
+        }
+    }
+    serde_json::Value::Object(meta)
+}
+
+/// Builds an `autoscaling/v1` `Scale` representation of a scalable workload object.
+pub(crate) fn scale_view(obj: &serde_json::Value) -> serde_json::Value {
+    let spec_replicas = crate::json_at(obj, &["spec", "replicas"])
+        .as_i64()
+        .unwrap_or(1);
+    let status_replicas = crate::json_at(obj, &["status", "replicas"])
+        .as_i64()
+        .unwrap_or(0);
+    json!({
+        "apiVersion": "autoscaling/v1",
+        "kind": "Scale",
+        "metadata": scale_metadata(obj),
+        "spec": {"replicas": spec_replicas},
+        "status": {
+            "replicas": status_replicas,
+            "selector": format_scale_selector(obj)
+        }
+    })
 }
 
 /// # Errors
@@ -39,12 +98,7 @@ pub(crate) async fn get(
         .get(&named(target)?)
         .await?
         .ok_or_else(|| Failure::new(404, "NotFound", "object not found"))?;
-    Ok(Json(format_get_body(
-        table_req,
-        target.resource.kind,
-        object(obj)?,
-    ))
-    .into_response())
+    Ok(Json(format_read_response(target, table_req, object(obj)?)).into_response())
 }
 
 #[derive(Serialize, Deserialize)]
@@ -1472,5 +1526,36 @@ mod tests {
         run_table_page_case(true, false).await;
         run_table_page_case(false, true).await;
         run_table_page_case(false, false).await;
+    }
+
+    /// # Panics
+    /// Panics when `scale_view` drops metadata, replicas, or sorted selector.
+    #[test]
+    fn scale_view_formats_metadata_replicas_and_selector() {
+        let obj = serde_json::json!({
+            "metadata": {"name": "web", "namespace": "ns", "uid": "u1", "resourceVersion": "5"},
+            "spec": {"replicas": 3, "selector": {"matchLabels": {"z": "1", "a": "2"}}},
+            "status": {"replicas": 2}
+        });
+        let view = scale_view(&obj);
+        assert_eq!(
+            view.get("apiVersion"),
+            Some(&serde_json::json!("autoscaling/v1"))
+        );
+        assert_eq!(view.get("kind"), Some(&serde_json::json!("Scale")));
+        assert_eq!(
+            view.pointer("/metadata/name"),
+            Some(&serde_json::json!("web"))
+        );
+        assert_eq!(view.pointer("/spec/replicas"), Some(&serde_json::json!(3)));
+        assert_eq!(
+            view.pointer("/status/replicas"),
+            Some(&serde_json::json!(2))
+        );
+        assert_eq!(
+            view.pointer("/status/selector"),
+            Some(&serde_json::json!("a=2,z=1"))
+        );
+        assert_eq!(format_scale_selector(&serde_json::json!({})), "");
     }
 }
