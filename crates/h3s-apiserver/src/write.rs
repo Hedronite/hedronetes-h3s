@@ -1589,9 +1589,6 @@ mod tests {
     }
 
     /// # Panics
-    /// Panics when scale validation, RV checks, patching, or generation bumping drift.
-    #[test]
-    /// # Panics
     /// Panics when scale replica bounds, RV checks, or generation bumping drift.
     #[test]
     fn scale_helpers_validate_replicas_rv_and_generation() {
