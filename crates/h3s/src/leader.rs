@@ -483,10 +483,6 @@ async fn core_clients(config: &LeaderConfig) -> Result<CoreClients, SetupError> 
     })
 }
 
-/// Build the workload and scheduler leader clients.
-///
-/// # Errors
-/// Returns client construction or kubeconfig errors.
 /// Build Deployment and DaemonSet leader clients.
 ///
 /// # Errors
@@ -507,6 +503,10 @@ async fn app_clients(config: &LeaderConfig) -> Result<(Client, Client), SetupErr
     Ok((deployments, daemonsets))
 }
 
+/// Build the workload and scheduler leader clients.
+///
+/// # Errors
+/// Returns client construction or kubeconfig errors.
 async fn work_clients(config: &LeaderConfig) -> Result<WorkClients, SetupError> {
     let (deployments, daemonsets) = app_clients(config).await?;
     let replicasets = crate::kubeconfig::client_for(
