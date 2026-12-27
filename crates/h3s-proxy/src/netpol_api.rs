@@ -552,6 +552,7 @@ connection: close
     async fn spawn_two_chunk_tls_mock(
         line1: String,
         line2: String,
+        gate: Arc<tokio::sync::Notify>,
     ) -> std::result::Result<(tempfile::TempDir, Client, Url, tokio::task::JoinHandle<()>), String>
     {
         let (pki_dir, acceptor, client) = build_mock_tls()?;
@@ -563,6 +564,7 @@ connection: close
         let hdr = format!("HTTP/1.1 200 OK\r\ncontent-type: application/x-ndjson\r\ncontent-length: {len}\r\nconnection: close\r\n\r\n");
         let handle = tokio::spawn(async move {
             if let Ok((tcp, _)) = listener.accept().await {
+                drop(tcp.set_nodelay(true));
                 if let Ok(mut tls) = acceptor.accept(tcp).await {
                     use tokio::io::{AsyncReadExt, AsyncWriteExt};
                     let mut buf = [0u8; 2048];
@@ -570,7 +572,7 @@ connection: close
                     drop(tls.write_all(hdr.as_bytes()).await);
                     drop(tls.write_all(line1.as_bytes()).await);
                     drop(tls.flush().await);
-                    tokio::time::sleep(Duration::from_millis(25)).await;
+                    gate.notified().await;
                     drop(tls.write_all(line2.as_bytes()).await);
                     drop(tls.shutdown().await);
                 }
@@ -593,18 +595,58 @@ connection: close
         };
         assert!(fetch_netpol(&client, &url).await.is_ok(), "fetch 200");
         h.abort();
-        let stream_mock = spawn_two_chunk_tls_mock(l1, l2).await;
+        let gate = Arc::new(tokio::sync::Notify::new());
+        let stream_mock = spawn_two_chunk_tls_mock(l1, l2, Arc::clone(&gate)).await;
         assert!(stream_mock.is_ok(), "stream mock");
         let Ok((_pki2, sc, su, sh)) = stream_mock else {
             return;
         };
         let (tx, mut rx) = mpsc::channel(4);
-        assert!(watch_netpol(&sc, &su, tx).await.is_ok(), "watch 200");
-        assert!(
-            rx.try_recv().is_ok() && rx.try_recv().is_ok(),
-            "both chunks delivered"
-        );
+        let wt = tokio::spawn(async move { watch_netpol(&sc, &su, tx).await });
+        assert!(rx.recv().await.is_some(), "chunk 1 delivered");
+        gate.notify_one();
+        assert!(rx.recv().await.is_some(), "chunk 2 delivered");
+        assert!(matches!(wt.await, Ok(Ok(()))), "watch finished ok");
         sh.abort();
+    }
+
+    /// # Panics
+    /// Panics if `run_netpol_cycle` diverges on 200 success or nft apply errors.
+    #[tokio::test]
+    async fn run_netpol_cycle_covers_success_and_apply_error() {
+        let body = format!("{}\n", sample_json("1", "p1"));
+        let mock = spawn_tls_mock("200 OK", &body).await;
+        let dir_res = tempfile::tempdir();
+        assert!(mock.is_ok() && dir_res.is_ok(), "fixtures");
+        let (Ok((_pki, client, url, h)), Ok(dir)) = (mock, dir_res) else {
+            return;
+        };
+        let ep_res = Endpoints::new(vec![url]);
+        let init = init_netpol_runtime(test_config(dir.path(), 'e'));
+        assert!(ep_res.is_ok() && init.is_ok(), "init");
+        let (Ok(ep), Ok((mut rt, _lock))) = (ep_res, init) else {
+            return;
+        };
+        let mut warned = true;
+        let d = run_netpol_cycle(&mut rt, &client, &ep, &mut warned).await;
+        assert_eq!(d, Duration::from_millis(100), "200 cycle returns 100ms");
+        assert!(!warned, "200 clears warned");
+        assert_eq!(write_count(dir.path()), 1, "200 applied once");
+        let bad_dir = tempfile::tempdir();
+        assert!(bad_dir.is_ok(), "bad_dir");
+        let Ok(bad_dir) = bad_dir else { return };
+        let bad_init = init_netpol_runtime(test_config(bad_dir.path(), 'f'));
+        assert!(bad_init.is_ok(), "bad_init");
+        let Ok((mut bad_rt, _bad_lock)) = bad_init else {
+            return;
+        };
+        drop(std::fs::write(
+            bad_dir.path().join("tables.json"),
+            "not-json",
+        ));
+        let d2 = run_netpol_cycle(&mut bad_rt, &client, &ep, &mut warned).await;
+        assert_eq!(d2, RETRY_BACKOFF, "apply error returns retry backoff");
+        h.abort();
     }
 
     /// # Panics
@@ -683,5 +725,34 @@ connection: close
             "stays pending"
         );
         h.abort();
+    }
+
+    /// # Panics
+    /// Panics if `drift` or `monitor_netpol` fail to handle empty rules, apply errors, or ticks.
+    #[tokio::test]
+    async fn drift_and_monitor_cover_empty_error_and_timer() {
+        let dir_res = tempfile::tempdir();
+        assert!(dir_res.is_ok(), "tempdir");
+        let Ok(dir) = dir_res else { return };
+        let init = init_netpol_runtime(test_config(dir.path(), '9'));
+        assert!(init.is_ok(), "init runtime");
+        let Ok((mut rt, _lock)) = init else { return };
+        rt.drift().await;
+        assert_eq!(write_count(dir.path()), 0, "empty drift noop");
+        let snap = netpol::NetpolSnapshot::from_json(&sample_json("1", "p1"));
+        assert!(snap.is_ok(), "sample snapshot");
+        let Ok(s1) = snap else { return };
+        assert!(matches!(rt.apply_snapshot(&s1).await, Ok(true)), "applied");
+        drop(std::fs::write(dir.path().join("tables.json"), "bad-json"));
+        rt.drift().await;
+        let (tx, mut rx) = mpsc::channel(2);
+        assert!(tx.send(s1).await.is_ok(), "send snap");
+        let timed = tokio::time::timeout(
+            Duration::from_millis(35),
+            monitor_netpol(&mut rt, &mut rx, Duration::from_millis(10)),
+        )
+        .await;
+        assert!(timed.is_err(), "monitor stayed open across drift tick");
+        drop(tx);
     }
 }
