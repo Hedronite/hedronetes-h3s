@@ -2,10 +2,12 @@
 mod api;
 mod endpoint;
 pub mod netpol;
+mod netpol_api;
 mod nft;
 mod plan;
 use api::Snapshot;
 pub use endpoint::Endpoints;
+pub use netpol_api::{netpol_applies, run_netpol};
 pub use plan::{plan, Plan};
 use reqwest::Client;
 use std::{
