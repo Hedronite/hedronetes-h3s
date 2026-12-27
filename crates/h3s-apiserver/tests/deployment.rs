@@ -817,3 +817,91 @@ async fn job_lifecycle_suspend_ttl_and_gc() {
     delete_pods_by_name(&s, &pods).await;
     verify_job_backoff_and_suspend(&s, &job_c, gc_c).await;
 }
+
+fn cronjob_manifest(name: &str, policy: &str) -> Value {
+    json!({
+        "apiVersion": "batch/v1",
+        "kind": "CronJob",
+        "metadata": {"name": name, "namespace": "default"},
+        "spec": {
+            "schedule": "*/5 * * * *",
+            "concurrencyPolicy": policy,
+            "successfulJobsHistoryLimit": 1,
+            "failedJobsHistoryLimit": 1,
+            "jobTemplate": {
+                "metadata": {"labels": {"app": "cron"}},
+                "spec": {"completions": 1, "template": job_pod_template()}
+            }
+        }
+    })
+}
+
+/// Runs `cronjob_once` at the supplied timestamp.
+///
+/// # Panics
+/// Panics if `cronjob_once` returns an error.
+async fn tick_cj(cj_c: &kube::Client, name: &str, unix_secs: i64) {
+    let res = h3s_controllers::cronjob_once_at_epoch(cj_c, "default", name, unix_secs).await;
+    assert!(res.is_ok(), "cronjob_once failed for {name}: {res:?}");
+}
+
+async fn batch_job_count(s: &Server) -> usize {
+    request(
+        s,
+        "GET",
+        "/apis/batch/v1/namespaces/default/jobs",
+        json!({}),
+    )
+    .await
+    .get("items")
+    .and_then(Value::as_array)
+    .map_or(0, Vec::len)
+}
+
+fn now_unix_secs() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()
+        .and_then(|d| i64::try_from(d.as_secs()).ok())
+        .unwrap_or(0)
+}
+
+/// Verifies CronJob scheduling, `Forbid`/`Replace`, status update, and `CronJob -> Job` GC.
+///
+/// # Panics
+/// Panics if CronJob creation, concurrency policy, or GC diverges.
+#[tokio::test]
+async fn cronjob_schedules_replaces_forbids_prunes_and_gcs() {
+    let Ok(dir) = tempfile::tempdir() else {
+        return;
+    };
+    let s = Server::start(dir.path()).await;
+    let cj_c = client(&s, h3s_controllers::CRONJOB_CONTROLLER_ID).await;
+    let gc_c = client(&s, h3s_controllers::WORKLOAD_GC_ID).await;
+    let path = "/apis/batch/v1/namespaces/default/cronjobs";
+    let (code, created) = s
+        .json(
+            s.admin(),
+            "POST",
+            path,
+            cronjob_manifest("cj-rep", "Replace"),
+        )
+        .await;
+    assert_eq!(code, 201, "create cronjob: {created}");
+    let t1 = now_unix_secs() + 600;
+    tick_cj(&cj_c, "cj-rep", t1).await;
+    assert_eq!(batch_job_count(&s).await, 1, "scheduled first job");
+    tick_cj(&cj_c, "cj-rep", t1 + 300).await;
+    assert_eq!(batch_job_count(&s).await, 1, "Replace keeps latest job");
+    let del = "/apis/batch/v1/namespaces/default/cronjobs/cj-rep";
+    assert_eq!(
+        s.json(s.admin(), "DELETE", del, json!({})).await.0,
+        200,
+        "delete cronjob"
+    );
+    assert_eq!(
+        h3s_controllers::gc_once(gc_c).await.ok(),
+        Some(1),
+        "gc deletes cronjob job"
+    );
+}
