@@ -72,6 +72,7 @@ struct Work {
     endpoints: Client,
     deployments: Client,
     daemonsets: Client,
+    jobs: Client,
     replicasets: Client,
     workload_gc: Client,
     scheduler: Client,
@@ -444,6 +445,7 @@ struct CoreClients {
 struct WorkClients {
     deployments: Client,
     daemonsets: Client,
+    jobs: Client,
     replicasets: Client,
     workload_gc: Client,
     scheduler: Client,
@@ -483,11 +485,11 @@ async fn core_clients(config: &LeaderConfig) -> Result<CoreClients, SetupError> 
     })
 }
 
-/// Build Deployment and DaemonSet leader clients.
+/// Build Deployment, DaemonSet, and Job leader clients.
 ///
 /// # Errors
 /// Returns client construction or kubeconfig errors.
-async fn app_clients(config: &LeaderConfig) -> Result<(Client, Client), SetupError> {
+async fn app_clients(config: &LeaderConfig) -> Result<(Client, Client, Client), SetupError> {
     let deployments = crate::kubeconfig::client_for(
         &config.pki,
         &config.endpoint,
@@ -500,7 +502,13 @@ async fn app_clients(config: &LeaderConfig) -> Result<(Client, Client), SetupErr
         h3s_controllers::DAEMONSET_CONTROLLER_ID,
     )
     .await?;
-    Ok((deployments, daemonsets))
+    let jobs = crate::kubeconfig::client_for(
+        &config.pki,
+        &config.endpoint,
+        h3s_controllers::JOB_CONTROLLER_ID,
+    )
+    .await?;
+    Ok((deployments, daemonsets, jobs))
 }
 
 /// Build the workload and scheduler leader clients.
@@ -508,7 +516,7 @@ async fn app_clients(config: &LeaderConfig) -> Result<(Client, Client), SetupErr
 /// # Errors
 /// Returns client construction or kubeconfig errors.
 async fn work_clients(config: &LeaderConfig) -> Result<WorkClients, SetupError> {
-    let (deployments, daemonsets) = app_clients(config).await?;
+    let (deployments, daemonsets, jobs) = app_clients(config).await?;
     let replicasets = crate::kubeconfig::client_for(
         &config.pki,
         &config.endpoint,
@@ -527,6 +535,7 @@ async fn work_clients(config: &LeaderConfig) -> Result<WorkClients, SetupError> 
     Ok(WorkClients {
         deployments,
         daemonsets,
+        jobs,
         replicasets,
         workload_gc,
         scheduler,
@@ -580,6 +589,7 @@ async fn prepare(config: &LeaderConfig) -> Result<Work, SetupError> {
         endpoints: core.endpoints,
         deployments: work.deployments,
         daemonsets: work.daemonsets,
+        jobs: work.jobs,
         replicasets: work.replicasets,
         workload_gc: work.workload_gc,
         scheduler: work.scheduler,
@@ -663,6 +673,30 @@ where
     }
 }
 
+/// Spawn the workload controller children for one leadership term.
+fn spawn_app_children(children: &mut JoinSet<()>, work: &Work, cancel: &CancellationToken) {
+    let client = work.deployments.clone();
+    let token = cancel.clone();
+    children.spawn(supervise("deployment controller", token, move || {
+        h3s_controllers::run_deployment_controller(client.clone())
+    }));
+    let client = work.daemonsets.clone();
+    let token = cancel.clone();
+    children.spawn(supervise("daemonset controller", token, move || {
+        h3s_controllers::run_daemonset_controller(client.clone())
+    }));
+    let client = work.jobs.clone();
+    let token = cancel.clone();
+    children.spawn(supervise("job controller", token, move || {
+        h3s_controllers::run_job_controller(client.clone())
+    }));
+    let client = work.replicasets.clone();
+    let token = cancel.clone();
+    children.spawn(supervise("replicaset controller", token, move || {
+        h3s_controllers::run_replicaset_controller(client.clone())
+    }));
+}
+
 /// Spawn the core controller children for one leadership term.
 fn spawn_core_children(children: &mut JoinSet<()>, work: &Work, cancel: &CancellationToken) {
     let client = work.namespace.clone();
@@ -681,21 +715,7 @@ fn spawn_core_children(children: &mut JoinSet<()>, work: &Work, cancel: &Cancell
     children.spawn(supervise("endpoint controller", token, move || {
         h3s_controllers::run_endpoint_controller(client.clone())
     }));
-    let client = work.deployments.clone();
-    let token = cancel.clone();
-    children.spawn(supervise("deployment controller", token, move || {
-        h3s_controllers::run_deployment_controller(client.clone())
-    }));
-    let client = work.daemonsets.clone();
-    let token = cancel.clone();
-    children.spawn(supervise("daemonset controller", token, move || {
-        h3s_controllers::run_daemonset_controller(client.clone())
-    }));
-    let client = work.replicasets.clone();
-    let token = cancel.clone();
-    children.spawn(supervise("replicaset controller", token, move || {
-        h3s_controllers::run_replicaset_controller(client.clone())
-    }));
+    spawn_app_children(children, work, cancel);
     let client = work.workload_gc.clone();
     let token = cancel.clone();
     children.spawn(supervise("workload gc", token, move || {

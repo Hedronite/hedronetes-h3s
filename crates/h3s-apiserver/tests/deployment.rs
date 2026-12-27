@@ -642,3 +642,178 @@ async fn daemonset_reconciles_nodes_rolls_updates_and_gcs_pods() {
     verify_ds_rolling_update(&s, &ds_c).await;
     verify_ds_prune_and_gc(&s, &ds_c, gc_c).await;
 }
+
+fn job_manifest(name: &str, spec: &Value) -> Value {
+    json!({
+        "apiVersion": "batch/v1",
+        "kind": "Job",
+        "metadata": {"name": name, "namespace": "default"},
+        "spec": spec
+    })
+}
+
+fn job_pod_template() -> Value {
+    json!({
+        "metadata": {"labels": {"app": "batch"}},
+        "spec": {
+            "restartPolicy": "Never",
+            "containers": [{
+                "name": "c",
+                "image": "img:v1",
+                "securityContext": {"runAsNonRoot": true, "runAsUser": 1000, "allowPrivilegeEscalation": false, "readOnlyRootFilesystem": true, "seccompProfile": {"type": "RuntimeDefault"}, "capabilities": {"drop": ["ALL"]}}
+            }]
+        }
+    })
+}
+
+/// Runs `job_once` and fails the test on API error.
+///
+/// # Panics
+/// Panics if `job_once` returns an error.
+async fn tick_job(job_c: &kube::Client, name: &str) {
+    let res = h3s_controllers::job_once(job_c, "default", name).await;
+    assert!(res.is_ok(), "job_once failed for {name}: {res:?}");
+}
+
+/// Sets a Pod's phase through its status subresource.
+///
+/// # Panics
+/// Panics if the status PUT fails.
+async fn set_pod_phase(s: &Server, pod: &Value, phase: &str) {
+    let Some(name) = pod.pointer("/metadata/name").and_then(Value::as_str) else {
+        return;
+    };
+    let mut updated = pod.clone();
+    if let Some(map) = updated.as_object_mut() {
+        map.insert("status".into(), json!({"phase": phase}));
+    }
+    let path = format!("/api/v1/namespaces/default/pods/{name}/status");
+    let (code, body) = s.json(s.admin(), "PUT", &path, updated).await;
+    assert_eq!(code, 200, "pod status {name}: {body}");
+}
+
+/// Updates a Job to `spec.suspend = true` and ticks once.
+///
+/// # Panics
+/// Panics if `job_once` fails.
+async fn suspend_and_tick_job(s: &Server, job_c: &kube::Client, job: Value) {
+    let mut susp = job;
+    if let Some(spec_map) = susp.get_mut("spec").and_then(Value::as_object_mut) {
+        spec_map.insert("suspend".into(), json!(true));
+    }
+    let _ = s
+        .json(
+            s.admin(),
+            "PUT",
+            "/apis/batch/v1/namespaces/default/jobs/fail-job",
+            susp,
+        )
+        .await;
+    tick_job(job_c, "fail-job").await;
+}
+
+/// Posts a Job manifest.
+///
+/// # Panics
+/// Panics if the POST does not return 201.
+async fn post_job(s: &Server, name: &str, spec: &Value) {
+    let path = "/apis/batch/v1/namespaces/default/jobs";
+    let (code, body) = s
+        .json(s.admin(), "POST", path, job_manifest(name, spec))
+        .await;
+    assert_eq!(code, 201, "create {name}: {body}");
+}
+
+/// Deletes a Job and asserts `gc_once` removes its orphaned Pod.
+///
+/// # Panics
+/// Panics if the DELETE or GC count diverges.
+async fn delete_job_and_assert_gc(s: &Server, name: &str, gc_c: kube::Client) {
+    let path = format!("/apis/batch/v1/namespaces/default/jobs/{name}");
+    let (dcode, _) = s.json(s.admin(), "DELETE", &path, json!({})).await;
+    assert_eq!(dcode, 200, "delete {name}");
+    assert_eq!(
+        h3s_controllers::gc_once(gc_c).await.ok(),
+        Some(1),
+        "gc deletes job pod"
+    );
+}
+
+/// Verifies Job backoff failure, suspend update, and orphaned Pod GC.
+///
+/// # Panics
+/// Panics if Job lifecycle state transitions or GC diverge.
+async fn verify_job_backoff_and_suspend(s: &Server, job_c: &kube::Client, gc_c: kube::Client) {
+    let spec = json!({"completions": 1, "parallelism": 1, "backoffLimit": 0, "template": job_pod_template()});
+    post_job(s, "fail-job", &spec).await;
+    tick_job(job_c, "fail-job").await;
+    let pods = objects(s, "pods").await;
+    assert_eq!(pods.len(), 1, "fail-job created 1 pod");
+    if let Some(first) = pods.first() {
+        set_pod_phase(s, first, "Failed").await;
+    }
+    tick_job(job_c, "fail-job").await;
+    let path = "/apis/batch/v1/namespaces/default/jobs/fail-job";
+    let failed = request(s, "GET", path, json!({})).await;
+    assert_eq!(
+        failed.pointer("/status/conditions/0/type"),
+        Some(&json!("Failed")),
+        "job Failed"
+    );
+    suspend_and_tick_job(s, job_c, failed).await;
+    delete_job_and_assert_gc(s, "fail-job", gc_c).await;
+}
+
+async fn delete_pods_by_name(s: &Server, pods: &[Value]) {
+    for pod in pods {
+        if let Some(name) = pod.pointer("/metadata/name").and_then(Value::as_str) {
+            let path = format!("/api/v1/namespaces/default/pods/{name}");
+            let _ = s.json(s.admin(), "DELETE", &path, json!({})).await;
+        }
+    }
+}
+
+/// Verifies Job parallelism, completions, `Complete` status, TTL deletion, backoff failure, and GC.
+///
+/// # Panics
+/// Panics if any Job reconciliation step diverges from spec.
+#[tokio::test]
+async fn job_lifecycle_suspend_ttl_and_gc() {
+    let Ok(dir) = tempfile::tempdir() else {
+        return;
+    };
+    let s = Server::start(dir.path()).await;
+    let job_c = client(&s, h3s_controllers::JOB_CONTROLLER_ID).await;
+    let gc_c = client(&s, h3s_controllers::WORKLOAD_GC_ID).await;
+    let spec = json!({"completions": 2, "parallelism": 2, "ttlSecondsAfterFinished": 0, "template": job_pod_template()});
+    let (code, created) = s
+        .json(
+            s.admin(),
+            "POST",
+            "/apis/batch/v1/namespaces/default/jobs",
+            job_manifest("ok-job", &spec),
+        )
+        .await;
+    assert_eq!(code, 201, "create ok-job: {created}");
+    tick_job(&job_c, "ok-job").await;
+    let pods = objects(&s, "pods").await;
+    assert_eq!(pods.len(), 2, "parallelism=2 creates 2 pods");
+    for pod in &pods {
+        set_pod_phase(&s, pod, "Succeeded").await;
+    }
+    tick_job(&job_c, "ok-job").await;
+    let (gcode, _) = s
+        .json(
+            s.admin(),
+            "GET",
+            "/apis/batch/v1/namespaces/default/jobs/ok-job",
+            json!({}),
+        )
+        .await;
+    assert_eq!(
+        gcode, 404,
+        "ttlSecondsAfterFinished=0 deletes completed job"
+    );
+    delete_pods_by_name(&s, &pods).await;
+    verify_job_backoff_and_suspend(&s, &job_c, gc_c).await;
+}

@@ -2,6 +2,7 @@
 mod daemonset;
 mod deployment;
 mod endpoints;
+mod job;
 mod replicaset;
 use crate::{Error, ResourceCount};
 use chrono::{DateTime, Utc};
@@ -11,8 +12,10 @@ pub use endpoints::{
     endpoint_gc_once, endpoints_once, run_endpoint_controller, ENDPOINT_CONTROLLER_ID,
 };
 use futures_util::StreamExt;
+pub use job::{job_once, run_job_controller, JOB_CONTROLLER_ID};
 use k8s_openapi::api::{
     apps::v1::{DaemonSet, Deployment, ReplicaSet},
+    batch::v1::Job,
     core::v1::Pod,
 };
 use kube::{
@@ -303,6 +306,20 @@ where
 }
 
 /// # Errors
+async fn fetch_rs_or_job_uid(
+    client: &Client,
+    kind: &str,
+    namespace: &str,
+    name: &str,
+) -> Result<Option<String>, Error> {
+    if kind == "Job" {
+        fetch_owner_uid::<Job>(client, namespace, name).await
+    } else {
+        fetch_owner_uid::<ReplicaSet>(client, namespace, name).await
+    }
+}
+
+/// # Errors
 async fn owner_exists(
     client: &Client,
     kind: &str,
@@ -313,7 +330,7 @@ async fn owner_exists(
     let found = match kind {
         "Deployment" => fetch_owner_uid::<Deployment>(client, namespace, name).await,
         "DaemonSet" => fetch_owner_uid::<DaemonSet>(client, namespace, name).await,
-        _ => fetch_owner_uid::<ReplicaSet>(client, namespace, name).await,
+        _ => fetch_rs_or_job_uid(client, kind, namespace, name).await,
     }?;
     Ok(found.as_deref() == Some(uid))
 }
@@ -339,7 +356,8 @@ fn eligible_owner<'a>(object: &'a Value, kind: &str) -> Option<&'a Value> {
     if values(object.at("metadata").at("ownerReferences")).count() != 1 {
         return None;
     }
-    controller(object).filter(|owner| owner["apiVersion"] == "apps/v1" && owner["kind"] == kind)
+    let group = if kind == "Job" { "batch/v1" } else { "apps/v1" };
+    controller(object).filter(|owner| owner["apiVersion"] == group && owner["kind"] == kind)
 }
 /// # Errors
 async fn owner_missing(
@@ -376,54 +394,57 @@ async fn collect_orphans(
     Ok(deleted)
 }
 
-/// Only Pod -> ReplicaSet/DaemonSet and ReplicaSet -> Deployment single-controller ownership.
+/// # Errors
+async fn collect_pod_orphans(client: &Client, pods: &[Value]) -> Result<ResourceCount, Error> {
+    let rs = collect_orphans(client, pods, "ReplicaSet").await?;
+    let dsets = collect_orphans(client, pods, "DaemonSet").await?;
+    let jobs = collect_orphans(client, pods, "Job").await?;
+    Ok(rs + dsets + jobs)
+}
+/// Only Pod -> ReplicaSet/DaemonSet/Job and ReplicaSet -> Deployment single-controller ownership.
 /// Re-read the actual owner; errors never authorize collection.
 /// # Errors
 pub async fn gc_once(client: Client) -> Result<ResourceCount, Error> {
     let sets = list(&Api::<ReplicaSet>::all(client.clone())).await?;
     let pods = list(&Api::<Pod>::all(client.clone())).await?;
     let ds = collect_orphans(&client, &sets, "Deployment").await?;
-    let rs = collect_orphans(&client, &pods, "ReplicaSet").await?;
-    let dsets = collect_orphans(&client, &pods, "DaemonSet").await?;
-    Ok(ds + rs + dsets)
+    let pod_total = collect_pod_orphans(&client, &pods).await?;
+    Ok(ds + pod_total)
 }
 /// # Errors
+async fn run_gc_cycle(client: &Client) -> Result<(), Error> {
+    let outcome = tokio::time::timeout(Duration::from_secs(60), gc_once(client.clone()))
+        .await
+        .map_err(|error| {
+            let _ = error;
+            Error::Invalid("workload GC cycle timed out")
+        })?;
+    if let Err(error) = outcome {
+        eprintln!("workload GC: {}", failure(&error));
+    }
+    Ok(())
+}
+
+/// # Errors
 pub async fn run_workload_gc(client: Client) -> Result<(), Error> {
-    let mut sets = Box::pin(
-        watcher(
-            Api::<ReplicaSet>::all(client.clone()),
-            watcher::Config::default(),
-        )
-        .default_backoff(),
-    );
-    let mut daemonsets = Box::pin(
-        watcher(
-            Api::<DaemonSet>::all(client.clone()),
-            watcher::Config::default(),
-        )
-        .default_backoff(),
-    );
-    let mut pods = Box::pin(
-        watcher(Api::<Pod>::all(client.clone()), watcher::Config::default()).default_backoff(),
-    );
+    let cfg = watcher::Config::default;
+    let mut sets =
+        Box::pin(watcher(Api::<ReplicaSet>::all(client.clone()), cfg()).default_backoff());
+    let mut daemonsets =
+        Box::pin(watcher(Api::<DaemonSet>::all(client.clone()), cfg()).default_backoff());
+    let mut jobs = Box::pin(watcher(Api::<Job>::all(client.clone()), cfg()).default_backoff());
+    let mut pods = Box::pin(watcher(Api::<Pod>::all(client.clone()), cfg()).default_backoff());
     let mut tick = tokio::time::interval(Duration::from_secs(45));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
         tokio::select! {
             _ = sets.next() => {}
             _ = daemonsets.next() => {}
+            _ = jobs.next() => {}
             _ = pods.next() => {}
             _ = tick.tick() => {}
         }
-        let outcome = tokio::time::timeout(Duration::from_secs(60), gc_once(client.clone()))
-            .await
-            .map_err(|error| {
-                let _ = error;
-                Error::Invalid("workload GC cycle timed out")
-            })?;
-        if let Err(error) = outcome {
-            eprintln!("workload GC: {}", failure(&error));
-        }
+        run_gc_cycle(&client).await?;
     }
 }
 
@@ -635,6 +656,68 @@ mod mutation_tests {
             removed, 3,
             "expected 1 RS + 1 RS pod + 1 DS pod deleted, got {removed}"
         );
+    }
+
+    /// # Panics
+    /// Panics if `fetch_rs_or_job_uid` resolves wrong kind UIDs.
+    #[tokio::test]
+    async fn fetch_rs_or_job_uid_resolves_job_and_rs() {
+        let api = MockApi::start().await;
+        api.route("GET", "/apis/batch/v1/namespaces/default/jobs/j1", 200, json!({"apiVersion":"batch/v1","kind":"Job","metadata":{"name":"j1","namespace":"default","uid":"j-uid"}}));
+        api.route("GET", "/apis/apps/v1/namespaces/default/replicasets/r1", 200, json!({"apiVersion":"apps/v1","kind":"ReplicaSet","metadata":{"name":"r1","namespace":"default","uid":"r-uid"}}));
+        assert_eq!(
+            fetch_rs_or_job_uid(&api.client, "Job", "default", "j1")
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("j-uid")
+        );
+        assert_eq!(
+            fetch_rs_or_job_uid(&api.client, "ReplicaSet", "default", "r1")
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("r-uid")
+        );
+        assert_eq!(
+            fetch_rs_or_job_uid(&api.client, "Job", "default", "missing")
+                .await
+                .unwrap(),
+            None
+        );
+    }
+
+    /// # Panics
+    /// Panics if `collect_pod_orphans` or `run_gc_cycle` drops Job orphans.
+    #[tokio::test]
+    async fn collect_pod_orphans_and_run_gc_cycle_cover_job_orphans() {
+        let op_rs = json!({"apiVersion":"v1","kind":"Pod","metadata":{"name":"op-rs","namespace":"default","uid":"u-1","resourceVersion":"1","ownerReferences":[{"apiVersion":"apps/v1","kind":"ReplicaSet","name":"gone-rs","uid":"u-grs","controller":true}]}});
+        let op_ds = json!({"apiVersion":"v1","kind":"Pod","metadata":{"name":"op-ds","namespace":"default","uid":"u-2","resourceVersion":"1","ownerReferences":[{"apiVersion":"apps/v1","kind":"DaemonSet","name":"gone-ds","uid":"u-gds","controller":true}]}});
+        let op_jb = json!({"apiVersion":"v1","kind":"Pod","metadata":{"name":"op-jb","namespace":"default","uid":"u-3","resourceVersion":"1","ownerReferences":[{"apiVersion":"batch/v1","kind":"Job","name":"gone-jb","uid":"u-gjb","controller":true}]}});
+        let ok = json!({"kind":"Status","status":"Success","code":200});
+        let gc = MockApi::start().await;
+        for path in [
+            "/api/v1/namespaces/default/pods/op-rs",
+            "/api/v1/namespaces/default/pods/op-ds",
+            "/api/v1/namespaces/default/pods/op-jb",
+        ] {
+            gc.route("DELETE", path, 200, ok.clone());
+        }
+        assert_eq!(
+            collect_pod_orphans(&gc.client, &[op_rs, op_ds, op_jb.clone()])
+                .await
+                .unwrap(),
+            3
+        );
+        let cycle = MockApi::start().await;
+        cycle.route("GET", "/apis/apps/v1/replicasets", 200, json!({"apiVersion":"apps/v1","kind":"ReplicaSetList","metadata":{"resourceVersion":"1"},"items":[]}));
+        cycle.route("GET", "/api/v1/pods", 200, json!({"apiVersion":"v1","kind":"PodList","metadata":{"resourceVersion":"1"},"items":[op_jb]}));
+        cycle.route("DELETE", "/api/v1/namespaces/default/pods/op-jb", 200, ok);
+        assert!(run_gc_cycle(&cycle.client).await.is_ok());
+        assert!(cycle
+            .requests()
+            .iter()
+            .any(|(m, path, _)| m == "DELETE" && path.ends_with("/pods/op-jb")));
     }
 
     #[tokio::test]
