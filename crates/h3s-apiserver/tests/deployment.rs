@@ -907,7 +907,10 @@ async fn cronjob_schedules_replaces_forbids_prunes_and_gcs() {
 }
 
 fn sts_manifest(replicas: i64) -> Value {
-    let pod_spec = job_pod_template().get("spec").cloned().unwrap_or_default();
+    let mut pod_spec = job_pod_template().get("spec").cloned().unwrap_or_default();
+    if let Some(m) = pod_spec.as_object_mut() {
+        m.insert("nodeName".into(), json!("node-1"));
+    }
     json!({
         "apiVersion": "apps/v1",
         "kind": "StatefulSet",
@@ -950,7 +953,7 @@ async fn mark_pod_ready(s: &Server, name: &str) {
     if let Some(m) = updated.as_object_mut() {
         m.insert(
             "status".into(),
-            json!({"phase": "Running", "conditions": [{"type": "Ready", "status": "True"}]}),
+            json!({"phase": "Running", "podIP": "10.42.0.10", "podIPs": [{"ip": "10.42.0.10"}], "conditions": [{"type": "Ready", "status": "True"}]}),
         );
     }
     let path = format!("/api/v1/namespaces/default/pods/{name}/status");
@@ -1020,6 +1023,35 @@ async fn assert_sts_scale_and_gc(s: &Server, sts_c: &kube::Client, gc_c: kube::C
     );
 }
 
+/// Verifies `endpoints_once` emits `hostname: "db-0"` on the headless `EndpointSlice`.
+///
+/// # Panics
+/// Panics if `endpoints_once` fails or omits the `db-0` hostname.
+async fn assert_headless_endpoint_hostname(s: &Server) {
+    let ep_c = client(s, h3s_controllers::ENDPOINT_CONTROLLER_ID).await;
+    let res = h3s_controllers::endpoints_once(ep_c, "default", "db-hs").await;
+    assert!(res.is_ok(), "endpoints_once failed: {res:?}");
+    let body = request(
+        s,
+        "GET",
+        "/apis/discovery.k8s.io/v1/namespaces/default/endpointslices",
+        json!({}),
+    )
+    .await;
+    let found = body
+        .get("items")
+        .and_then(Value::as_array)
+        .is_some_and(|items| {
+            items
+                .iter()
+                .any(|sl| sl.pointer("/endpoints/0/hostname") == Some(&json!("db-0")))
+        });
+    assert!(
+        found,
+        "expected db-0 hostname in headless EndpointSlice: {body}"
+    );
+}
+
 /// Verifies StatefulSet `OrderedReady`, headless Service, PVCs, `/scale`, and GC.
 ///
 /// # Panics
@@ -1040,6 +1072,7 @@ async fn statefulset_headless_pvcs_scale_and_gc() {
         "ordered creates db-0 only"
     );
     mark_pod_ready(&s, "db-0").await;
+    assert_headless_endpoint_hostname(&s).await;
     tick_sts(&sts_c).await;
     assert_eq!(
         objects(&s, "pods").await.len(),

@@ -822,6 +822,33 @@ async fn select_sandbox(
     }
     Ok((existing, attempt))
 }
+const MAX_LINUX_HOSTNAME_LEN: usize = 64;
+
+fn subdomain_fqdn(base: &str, sub: &str, ns: &str, dns_config: &DnsConfig) -> Option<String> {
+    let prefix = format!("{sub}.{ns}.svc.");
+    let search = dns_config
+        .searches
+        .iter()
+        .find(|s| s.starts_with(&prefix))?;
+    let fqdn = format!("{base}.{search}");
+    (fqdn.len() <= MAX_LINUX_HOSTNAME_LEN).then_some(fqdn)
+}
+
+fn sandbox_hostname(p: &Value, id: &PodIdentity<'_>, dns_config: &DnsConfig) -> String {
+    let base = p
+        .at("spec")
+        .at("hostname")
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .unwrap_or(id.name);
+    if p.at("spec").at("setHostnameAsFQDN") != true {
+        return base.into();
+    }
+    dns::valid_subdomain(p)
+        .and_then(|sub| subdomain_fqdn(base, sub, id.ns, dns_config))
+        .unwrap_or_else(|| base.into())
+}
+
 /// # Errors
 fn build_sandbox_config(
     agent: &Agent,
@@ -835,6 +862,7 @@ fn build_sandbox_config(
         .to_str()
         .ok_or_else(|| invalid("non UTF-8 Pod log path"))?
         .into();
+    let hostname = sandbox_hostname(p, id, &dns_config);
     Ok(PodSandboxConfig {
         metadata: Some(PodSandboxMetadata {
             name: id.name.into(),
@@ -842,12 +870,7 @@ fn build_sandbox_config(
             uid: id.uid.into(),
             attempt,
         }),
-        hostname: p
-            .at("spec")
-            .at("hostname")
-            .as_str()
-            .unwrap_or(id.name)
-            .into(),
+        hostname,
         log_directory,
         dns_config: Some(dns_config),
         labels: pod::labels(&agent.name, id.uid),
@@ -3047,6 +3070,79 @@ mod tests {
         assert_eq!(
             sc.seccomp.expect("seccomp").profile_type,
             security_profile::ProfileType::RuntimeDefault as i32
+        );
+    }
+
+    fn pod_with_dns(base_pod: &Value, host: &str, sub: &str, fqdn: bool) -> Value {
+        let mut p = base_pod.clone();
+        if let Some(m) = p.get_mut("spec").and_then(Value::as_object_mut) {
+            m.insert("hostname".into(), json!(host));
+            m.insert("subdomain".into(), json!(sub));
+            m.insert("setHostnameAsFQDN".into(), json!(fqdn));
+        }
+        p
+    }
+
+    /// # Panics
+    /// Panics if `sandbox_hostname` mishandles `subdomain` or `setHostnameAsFQDN`.
+    #[test]
+    fn sandbox_hostname_handles_subdomain_and_fqdn_flag() {
+        let base_pod = test_pod("u-fqdn", None);
+        let id = pod_identity(&base_pod, "worker").expect("id");
+        let dns = DnsConfig {
+            searches: vec!["web-svc.default.svc.cluster.local".into()],
+            ..Default::default()
+        };
+        assert_eq!(sandbox_hostname(&base_pod, &id, &dns), id.name);
+        let no_flag = pod_with_dns(&base_pod, "web-0", "web-svc", false);
+        assert_eq!(sandbox_hostname(&no_flag, &id, &dns), "web-0");
+        let with_flag = pod_with_dns(&base_pod, "web-0", "web-svc", true);
+        assert_eq!(
+            sandbox_hostname(&with_flag, &id, &dns),
+            "web-0.web-svc.default.svc.cluster.local"
+        );
+    }
+
+    /// # Panics
+    /// Panics if `sandbox_hostname` breaks the 64-byte cap, blank subdomain, or empty hostname.
+    #[test]
+    fn sandbox_hostname_enforces_64_byte_cap_and_fallbacks() {
+        let base_pod = test_pod("u-fqdn", None);
+        let id = pod_identity(&base_pod, "worker").expect("id");
+        let dns = DnsConfig {
+            searches: vec!["web-svc.default.svc.cluster.local".into()],
+            ..Default::default()
+        };
+        let suffix_len = ".web-svc.default.svc.cluster.local".len();
+        let fit = "a".repeat(64 - suffix_len);
+        assert_eq!(
+            sandbox_hostname(&pod_with_dns(&base_pod, &fit, "web-svc", true), &id, &dns).len(),
+            64
+        );
+        let over = "a".repeat(65 - suffix_len);
+        assert_eq!(
+            sandbox_hostname(&pod_with_dns(&base_pod, &over, "web-svc", true), &id, &dns),
+            over
+        );
+        assert_eq!(
+            sandbox_hostname(&pod_with_dns(&base_pod, &over, "   ", true), &id, &dns),
+            over
+        );
+        let other = DnsConfig {
+            searches: vec!["default.svc.cluster.local".into()],
+            ..Default::default()
+        };
+        assert_eq!(
+            sandbox_hostname(
+                &pod_with_dns(&base_pod, &over, "web-svc", true),
+                &id,
+                &other
+            ),
+            over
+        );
+        assert_eq!(
+            sandbox_hostname(&pod_with_dns(&base_pod, "", "web-svc", false), &id, &other),
+            id.name
         );
     }
 

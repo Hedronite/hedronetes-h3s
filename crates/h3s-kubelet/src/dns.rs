@@ -243,6 +243,36 @@ fn host(text: &str) -> Result<DnsConfig> {
     bounded(&mut config)?;
     Ok(config)
 }
+/// Returns `spec.subdomain` when it is a non-empty valid DNS label.
+pub(crate) fn valid_subdomain(p: &Value) -> Option<&str> {
+    let sub = p.at("spec").at("subdomain").as_str()?;
+    label(sub).then_some(sub)
+}
+
+fn subdomain_search(p: &Value, namespace: &str, domain: &str) -> Option<String> {
+    let sub = valid_subdomain(p)?;
+    Some(format!("{sub}.{namespace}.svc.{domain}"))
+}
+
+/// # Errors
+fn cluster_searches(
+    p: &Value,
+    namespace: &str,
+    domain: &str,
+    host_resolver: &str,
+) -> Result<Vec<String>> {
+    let mut searches = Vec::with_capacity(4);
+    if let Some(sub_search) = subdomain_search(p, namespace, domain) {
+        searches.push(sub_search);
+    }
+    searches.push(format!("{namespace}.svc.{domain}"));
+    searches.push(format!("svc.{domain}"));
+    searches.push(domain.to_owned());
+    searches.extend(host(host_resolver)?.searches);
+    unique(&mut searches);
+    Ok(searches)
+}
+
 /// # Errors
 fn cluster_first(
     p: &Value,
@@ -254,12 +284,7 @@ fn cluster_first(
     if !label(namespace) {
         return Err(invalid("invalid DNS namespace"));
     }
-    let mut searches = vec![
-        format!("{namespace}.svc.{}", cluster.domain),
-        format!("svc.{}", cluster.domain),
-        cluster.domain.clone(),
-    ];
-    searches.extend(host(host_resolver)?.searches);
+    let searches = cluster_searches(p, namespace, &cluster.domain, host_resolver)?;
     Ok(DnsConfig {
         servers: vec![cluster.server.to_string()],
         searches,
@@ -515,5 +540,45 @@ mod tests {
         let path = dir.path().join("resolv.conf");
         std::fs::write(&path, "abcdef").unwrap();
         assert_eq!(read_limited(&path, 4).unwrap(), "abcde");
+    }
+    /// # Panics
+    /// Panics if `subdomain` search handling or deduplication diverges.
+    #[test]
+    fn subdomain_search_prepends_deduplicates_and_ignores_invalid() {
+        let base = json!({"metadata":{"namespace":"apps"},"spec":{"subdomain":"web-svc"}});
+        let cfg = resolve(
+            &base,
+            Some(&cluster()),
+            "search web-svc.apps.svc.cluster.local apps.svc.cluster.local
+",
+        )
+        .unwrap();
+        assert_eq!(
+            cfg.searches,
+            [
+                "web-svc.apps.svc.cluster.local",
+                "apps.svc.cluster.local",
+                "svc.cluster.local",
+                "cluster.local",
+            ]
+        );
+        for bad in ["", "   ", "Bad_Sub", "a..b"] {
+            let p = json!({"metadata":{"namespace":"apps"},"spec":{"subdomain":bad}});
+            assert!(valid_subdomain(&p).is_none(), "invalid {bad:?}");
+            let c = resolve(&p, Some(&cluster()), "").unwrap();
+            assert_eq!(
+                c.searches.first().map(String::as_str),
+                Some("apps.svc.cluster.local")
+            );
+        }
+        let none = json!({"metadata":{"namespace":"apps"},"spec":{}});
+        assert_eq!(
+            resolve(&none, Some(&cluster()), "").unwrap().searches,
+            [
+                "apps.svc.cluster.local",
+                "svc.cluster.local",
+                "cluster.local"
+            ]
+        );
     }
 }
