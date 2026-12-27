@@ -57,7 +57,7 @@ impl PodRuntimeProfile {
     /// # Errors
     /// Returns `Unsupported` when `spec` violates the restricted-v1 runtime profile.
     pub fn check(&self, spec: &Value) -> Result<()> {
-        let cleaned = strip_subdomain(spec)?;
+        let cleaned = strip_dns_fields(spec)?;
         let target = cleaned.as_ref().unwrap_or(spec);
         match extension(target)? {
             None => crate::pod_profile_gen::check(self, target),
@@ -356,6 +356,35 @@ fn strip_probe(probe: &mut Value, stripped: &[String]) {
 /// a validated runtimeClassName is stripped before the overlay sees it.
 fn has_extension(claims: &[String], projected: &[String], automount: bool, rc: bool) -> bool {
     !claims.is_empty() || !projected.is_empty() || automount || rc
+}
+
+/// Validates and removes `spec.setHostnameAsFQDN` when present.
+///
+/// # Errors
+/// Returns `Unsupported` when `spec.setHostnameAsFQDN` is not a boolean or null.
+fn strip_fqdn_flag(spec: &Value) -> Result<Option<Value>> {
+    let Some(val) = spec.get("setHostnameAsFQDN") else {
+        return Ok(None);
+    };
+    if !val.is_null() && !val.is_boolean() {
+        return Err(Unsupported("invalid Pod setHostnameAsFQDN"));
+    }
+    let mut copy = spec.clone();
+    if let Some(map) = copy.as_object_mut() {
+        map.remove("setHostnameAsFQDN");
+    }
+    Ok(Some(copy))
+}
+
+/// Validates and removes `spec.subdomain` and `spec.setHostnameAsFQDN`.
+///
+/// # Errors
+/// Returns `Unsupported` when either field has an invalid type or value.
+fn strip_dns_fields(spec: &Value) -> Result<Option<Value>> {
+    let sub = strip_subdomain(spec)?;
+    let cur = sub.as_ref().unwrap_or(spec);
+    let fqdn = strip_fqdn_flag(cur)?;
+    Ok(fqdn.or(sub))
 }
 
 /// Validates and removes `spec.subdomain` before the generated overlay runs.
@@ -998,5 +1027,13 @@ mod tests {
             strip_subdomain(&json!({"subdomain": 123})).is_err(),
             "non-string"
         );
+        let both = strip_dns_fields(&json!({"subdomain": "db-hs", "setHostnameAsFQDN": true}))
+            .unwrap()
+            .unwrap();
+        assert!(both.get("subdomain").is_none() && both.get("setHostnameAsFQDN").is_none());
+        assert!(strip_fqdn_flag(&json!({"setHostnameAsFQDN": null}))
+            .unwrap()
+            .is_some());
+        assert!(strip_fqdn_flag(&json!({"setHostnameAsFQDN": "yes"})).is_err());
     }
 }
