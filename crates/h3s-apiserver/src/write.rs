@@ -105,10 +105,13 @@ fn apply_scale_merge_patch(bytes: &[u8], current_scale: &Value) -> Result<Value>
 /// # Errors
 /// Returns 422 when decoding or applying a JSON patch fails.
 fn apply_scale_json_patch(bytes: &[u8], current_scale: &Value) -> Result<Value> {
-    let ops: json_patch::Patch =
-        serde_json::from_slice(bytes).map_err(|_| bad("invalid JSON patch body"))?;
+    let ops: json_patch::Patch = serde_json::from_slice(bytes).map_err(|err| {
+        Failure::new(400, "BadRequest", format!("invalid JSON patch body: {err}"))
+    })?;
     let mut patched = current_scale.clone();
-    json_patch::patch(&mut patched, &ops).map_err(|_| bad("scale JSON patch failed"))?;
+    json_patch::patch(&mut patched, &ops).map_err(|err| {
+        Failure::new(400, "BadRequest", format!("scale JSON patch failed: {err}"))
+    })?;
     Ok(patched)
 }
 

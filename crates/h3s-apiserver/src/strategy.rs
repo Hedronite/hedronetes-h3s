@@ -403,7 +403,7 @@ fn validate_ip_block(block: &Value) -> Result<()> {
         .ok_or_else(|| invalid("ipBlock.cidr is required"))?;
     let cidr: ipnet::IpNet = raw
         .parse()
-        .map_err(|_| invalid("ipBlock.cidr must be a valid CIDR"))?;
+        .map_err(|err| invalid(&format!("ipBlock.cidr must be a valid CIDR: {err}")))?;
     for entry in crate::json_at(block, &["except"])
         .as_array()
         .into_iter()
