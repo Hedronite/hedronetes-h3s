@@ -6,7 +6,7 @@ mod workload;
 use futures_util::StreamExt;
 pub use h3s_api::network::NODE_CIDR_CONTROLLER_ID;
 use k8s_openapi::api::{
-    apps::v1::{Deployment, ReplicaSet},
+    apps::v1::{DaemonSet, Deployment, ReplicaSet},
     coordination::v1::Lease,
     core::v1::{ConfigMap, Namespace, Pod, Secret, Service, ServiceAccount},
     discovery::v1::EndpointSlice,
@@ -25,9 +25,10 @@ pub use servicelb::{run_servicelb, servicelb_once, SERVICELB_CONTROLLER_ID};
 use std::{collections::BTreeMap, sync::Arc, time::Duration};
 pub use traefik::{run_traefik, Gateway as TraefikGateway, TRAEFIK_CONTROLLER_ID};
 pub use workload::{
-    deployment_once, endpoint_gc_once, endpoints_once, gc_once, replicaset_once,
-    run_deployment_controller, run_endpoint_controller, run_replicaset_controller, run_workload_gc,
-    DEPLOYMENT_CONTROLLER_ID, ENDPOINT_CONTROLLER_ID, REPLICASET_CONTROLLER_ID, WORKLOAD_GC_ID,
+    daemonset_once, deployment_once, endpoint_gc_once, endpoints_once, gc_once, replicaset_once,
+    run_daemonset_controller, run_deployment_controller, run_endpoint_controller,
+    run_replicaset_controller, run_workload_gc, DAEMONSET_CONTROLLER_ID, DEPLOYMENT_CONTROLLER_ID,
+    ENDPOINT_CONTROLLER_ID, REPLICASET_CONTROLLER_ID, WORKLOAD_GC_ID,
 };
 
 pub const CRATE_NAME: &str = env!("CARGO_PKG_NAME");
@@ -197,12 +198,18 @@ async fn reconcile_namespace(
 }
 
 /// # Errors
-async fn remove_workload_objects(client: &Client, name: &str) -> Result<ResourceCount, Error> {
+async fn remove_app_controllers(client: &Client, name: &str) -> Result<ResourceCount, Error> {
     let deployments = gc_namespaced::<Deployment>(client, name).await?;
+    let daemonsets = gc_namespaced::<DaemonSet>(client, name).await?;
     let sets = gc_namespaced::<ReplicaSet>(client, name).await?;
+    Ok(deployments + daemonsets + sets)
+}
+/// # Errors
+async fn remove_workload_objects(client: &Client, name: &str) -> Result<ResourceCount, Error> {
+    let apps = remove_app_controllers(client, name).await?;
     let pods = gc_namespaced::<Pod>(client, name).await?;
     let services = gc_namespaced::<Service>(client, name).await?;
-    Ok(deployments + sets + pods + services)
+    Ok(apps + pods + services)
 }
 /// # Errors
 async fn remove_config_objects(client: &Client, name: &str) -> Result<ResourceCount, Error> {
@@ -522,6 +529,7 @@ mod tests {
         let api = MockApi::start().await;
         let paths = [
             "/apis/apps/v1/namespaces/demo/deployments",
+            "/apis/apps/v1/namespaces/demo/daemonsets",
             "/apis/apps/v1/namespaces/demo/replicasets",
             "/api/v1/namespaces/demo/pods",
             "/api/v1/namespaces/demo/services",
@@ -567,11 +575,16 @@ mod mutation_tests {
     use crate::test_support::{list, MockApi};
     use serde_json::{json, Value};
 
-    const NAMESPACE_ROUTES: [(&str, &str, &str); 11] = [
+    const NAMESPACE_ROUTES: [(&str, &str, &str); 12] = [
         (
             "/apis/apps/v1/namespaces/demo/deployments",
             "apps/v1",
             "Deployment",
+        ),
+        (
+            "/apis/apps/v1/namespaces/demo/daemonsets",
+            "apps/v1",
+            "DaemonSet",
         ),
         (
             "/apis/apps/v1/namespaces/demo/replicasets",
@@ -610,7 +623,7 @@ mod mutation_tests {
     ];
 
     /// # Panics
-    fn route_namespace_lists(api: &MockApi, counts: [usize; 11]) {
+    fn route_namespace_lists(api: &MockApi, counts: [usize; 12]) {
         for (index, (path, api_version, kind)) in NAMESPACE_ROUTES.iter().enumerate() {
             let count = counts.get(index).copied().unwrap_or(0);
             let items: Vec<Value> = (0..count)
@@ -687,10 +700,10 @@ mod mutation_tests {
     #[tokio::test]
     /// # Panics
     async fn namespace_removal_helpers_sum_each_resource_group() {
-        let cases: [([usize; 11], u8); 3] = [
-            ([1, 2, 3, 4, 0, 0, 0, 0, 0, 0, 0], 0),
-            ([0, 0, 0, 0, 1, 2, 3, 4, 0, 0, 0], 1),
-            ([0, 0, 0, 0, 0, 0, 0, 0, 1, 2, 3], 2),
+        let cases: [([usize; 12], u8); 3] = [
+            ([1, 1, 2, 3, 4, 0, 0, 0, 0, 0, 0, 0], 0),
+            ([0, 0, 0, 0, 0, 1, 2, 3, 4, 0, 0, 0], 1),
+            ([0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 2, 3], 2),
         ];
         for (counts, which) in cases {
             let api = MockApi::start().await;
@@ -701,7 +714,8 @@ mod mutation_tests {
                 _ => remove_access_objects(&api.client, "demo").await.unwrap(),
             };
             let expected = match which {
-                0 | 1 => 10,
+                0 => 11,
+                1 => 10,
                 _ => 6,
             };
             assert_eq!(removed, expected);
@@ -711,12 +725,12 @@ mod mutation_tests {
     #[tokio::test]
     /// # Panics
     async fn terminating_namespace_requeues_for_each_nonzero_remainder_branch() {
-        let cases: [[usize; 11]; 5] = [
-            [1, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0],
-            [1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
-            [1, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0],
-            [0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0],
-            [0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0],
+        let cases: [[usize; 12]; 5] = [
+            [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0],
+            [1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+            [0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+            [0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0],
+            [0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0],
         ];
         for counts in cases {
             let api = MockApi::start().await;
