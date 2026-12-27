@@ -11,7 +11,7 @@ use tokio_util::sync::CancellationToken;
 use crate::{
     cert_reload, config, ensure_ca_export, input_error, kubeconfig, leader, local_node, observe,
     parse_addons, postgres_endpoint, postgres_secrets_dir, resolve_cluster_dns, run_native_agent,
-    supervise, RunResult, ServerArgs, ADMIN_PORT_OFFSET, GC_WINDOW,
+    supervise, AddonFlags, RunResult, ServerArgs, ADMIN_PORT_OFFSET, GC_WINDOW,
 };
 
 /// Build the deduplicated serving certificate SAN list for this server.
@@ -356,7 +356,7 @@ struct BackgroundContext<'a> {
     endpoint: &'a str,
     node: Option<(String, IpAddr)>,
     cluster_dns: Option<h3s_kubelet::ClusterDns>,
-    addons: (bool, bool),
+    addons: AddonFlags,
 }
 
 fn spawn_leader_task(ctx: &BackgroundContext<'_>, shutdown: &CancellationToken) -> JoinHandle<()> {
@@ -366,10 +366,11 @@ fn spawn_leader_task(ctx: &BackgroundContext<'_>, shutdown: &CancellationToken) 
             pki: Arc::clone(&ctx.pki_state.pki),
             endpoint: ctx.endpoint.to_owned(),
             node_name: ctx.node.as_ref().map(|(name, _)| name.clone()),
-            servicelb: ctx.addons.1,
+            servicelb: ctx.addons.servicelb,
+            coredns: ctx.addons.coredns,
             traefik: ctx
                 .addons
-                .0
+                .traefik
                 .then_some((local_ip, ctx.args.traefik_http_port)),
             store: Arc::clone(ctx.store),
             timing: leader::Timing::default(),
@@ -432,7 +433,7 @@ struct PreparedServer {
     listener: TcpListener,
     observe_listener: TcpListener,
     endpoint: String,
-    addons: (bool, bool),
+    addons: AddonFlags,
     tls: rustls::ServerConfig,
     resolver: h3s_certs::ReloadableServerCert,
 }
