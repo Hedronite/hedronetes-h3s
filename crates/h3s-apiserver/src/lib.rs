@@ -16,6 +16,7 @@ mod bootstrap;
 mod cache;
 mod http;
 mod kubelet;
+mod netpol;
 mod node_cidrs;
 mod nodes;
 mod openapi;
@@ -378,6 +379,7 @@ enum H3sRoute {
     Serving,
     Renew,
     Connect,
+    Netpol,
 }
 
 fn classify_h3s_route(path: &str) -> Option<H3sRoute> {
@@ -385,6 +387,7 @@ fn classify_h3s_route(path: &str) -> Option<H3sRoute> {
         "/v1-h3s/serving" => Some(H3sRoute::Serving),
         "/v1-h3s/renew" => Some(H3sRoute::Renew),
         "/v1-h3s/connect" => Some(H3sRoute::Connect),
+        "/v1-h3s/netpol" => Some(H3sRoute::Netpol),
         _ => None,
     }
 }
@@ -400,6 +403,7 @@ async fn run_h3s_route(
         H3sRoute::Serving => bootstrap::serving(api, user, request).await,
         H3sRoute::Renew => bootstrap::renew(api, user, request).await,
         H3sRoute::Connect => supervisor::connect(api, user, request).await,
+        H3sRoute::Netpol => netpol::handle(api, user, request).await,
     }
 }
 

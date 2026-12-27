@@ -428,7 +428,7 @@ struct RenewRequest {
 }
 
 /// # Errors
-fn require_node_caller<'a>(user: &'a h3s_auth::User, label: &str) -> Result<&'a str> {
+pub(crate) fn require_node_caller<'a>(user: &'a h3s_auth::User, label: &str) -> Result<&'a str> {
     user.node_name()
         .filter(|n| h3s_api::valid_node_name(n))
         .ok_or_else(|| {
