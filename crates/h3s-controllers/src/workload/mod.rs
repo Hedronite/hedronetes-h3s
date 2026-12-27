@@ -1,4 +1,6 @@
 //! API-only workload ownership, rollout and background collection.
+mod cron;
+mod cronjob;
 mod daemonset;
 mod deployment;
 mod endpoints;
@@ -6,6 +8,10 @@ mod job;
 mod replicaset;
 use crate::{Error, ResourceCount};
 use chrono::{DateTime, Utc};
+pub use cron::CronSchedule;
+pub use cronjob::{
+    cronjob_once, cronjob_once_at_epoch, run_cronjob_controller, CRONJOB_CONTROLLER_ID,
+};
 pub use daemonset::{daemonset_once, run_daemonset_controller, DAEMONSET_CONTROLLER_ID};
 pub use deployment::{deployment_once, run_deployment_controller};
 pub use endpoints::{
@@ -15,7 +21,7 @@ use futures_util::StreamExt;
 pub use job::{job_once, run_job_controller, JOB_CONTROLLER_ID};
 use k8s_openapi::api::{
     apps::v1::{DaemonSet, Deployment, ReplicaSet},
-    batch::v1::Job,
+    batch::v1::{CronJob, Job},
     core::v1::Pod,
 };
 use kube::{
@@ -312,10 +318,10 @@ async fn fetch_rs_or_job_uid(
     namespace: &str,
     name: &str,
 ) -> Result<Option<String>, Error> {
-    if kind == "Job" {
-        fetch_owner_uid::<Job>(client, namespace, name).await
-    } else {
-        fetch_owner_uid::<ReplicaSet>(client, namespace, name).await
+    match kind {
+        "Job" => fetch_owner_uid::<Job>(client, namespace, name).await,
+        "CronJob" => fetch_owner_uid::<CronJob>(client, namespace, name).await,
+        _ => fetch_owner_uid::<ReplicaSet>(client, namespace, name).await,
     }
 }
 
@@ -341,14 +347,16 @@ async fn delete_orphan(
     kind: &str,
     namespace: &str,
 ) -> Result<bool, Error> {
-    if kind == "Deployment" {
-        delete(
-            &Api::<ReplicaSet>::namespaced(client.clone(), namespace),
-            object,
-        )
-        .await
-    } else {
-        delete(&Api::<Pod>::namespaced(client.clone(), namespace), object).await
+    match kind {
+        "Deployment" => {
+            delete(
+                &Api::<ReplicaSet>::namespaced(client.clone(), namespace),
+                object,
+            )
+            .await
+        }
+        "CronJob" => delete(&Api::<Job>::namespaced(client.clone(), namespace), object).await,
+        _ => delete(&Api::<Pod>::namespaced(client.clone(), namespace), object).await,
     }
 }
 fn eligible_owner<'a>(object: &'a Value, kind: &str) -> Option<&'a Value> {
@@ -356,7 +364,11 @@ fn eligible_owner<'a>(object: &'a Value, kind: &str) -> Option<&'a Value> {
     if values(object.at("metadata").at("ownerReferences")).count() != 1 {
         return None;
     }
-    let group = if kind == "Job" { "batch/v1" } else { "apps/v1" };
+    let group = if matches!(kind, "Job" | "CronJob") {
+        "batch/v1"
+    } else {
+        "apps/v1"
+    };
     controller(object).filter(|owner| owner["apiVersion"] == group && owner["kind"] == kind)
 }
 /// # Errors
@@ -401,15 +413,21 @@ async fn collect_pod_orphans(client: &Client, pods: &[Value]) -> Result<Resource
     let jobs = collect_orphans(client, pods, "Job").await?;
     Ok(rs + dsets + jobs)
 }
-/// Only Pod -> ReplicaSet/DaemonSet/Job and ReplicaSet -> Deployment single-controller ownership.
+/// # Errors
+async fn collect_job_orphans(client: &Client) -> Result<ResourceCount, Error> {
+    let jobs = list(&Api::<Job>::all(client.clone())).await?;
+    collect_orphans(client, &jobs, "CronJob").await
+}
+/// Only Pod -> ReplicaSet/DaemonSet/Job, Job -> CronJob, and ReplicaSet -> Deployment ownership.
 /// Re-read the actual owner; errors never authorize collection.
 /// # Errors
 pub async fn gc_once(client: Client) -> Result<ResourceCount, Error> {
     let sets = list(&Api::<ReplicaSet>::all(client.clone())).await?;
     let pods = list(&Api::<Pod>::all(client.clone())).await?;
     let ds = collect_orphans(&client, &sets, "Deployment").await?;
+    let cj = collect_job_orphans(&client).await?;
     let pod_total = collect_pod_orphans(&client, &pods).await?;
-    Ok(ds + pod_total)
+    Ok(ds + cj + pod_total)
 }
 /// # Errors
 async fn run_gc_cycle(client: &Client) -> Result<(), Error> {
@@ -433,6 +451,8 @@ pub async fn run_workload_gc(client: Client) -> Result<(), Error> {
     let mut daemonsets =
         Box::pin(watcher(Api::<DaemonSet>::all(client.clone()), cfg()).default_backoff());
     let mut jobs = Box::pin(watcher(Api::<Job>::all(client.clone()), cfg()).default_backoff());
+    let mut cronjobs =
+        Box::pin(watcher(Api::<CronJob>::all(client.clone()), cfg()).default_backoff());
     let mut pods = Box::pin(watcher(Api::<Pod>::all(client.clone()), cfg()).default_backoff());
     let mut tick = tokio::time::interval(Duration::from_secs(45));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -441,6 +461,7 @@ pub async fn run_workload_gc(client: Client) -> Result<(), Error> {
             _ = sets.next() => {}
             _ = daemonsets.next() => {}
             _ = jobs.next() => {}
+            _ = cronjobs.next() => {}
             _ = pods.next() => {}
             _ = tick.tick() => {}
         }
@@ -552,6 +573,7 @@ mod tests {
             200,
             list(vec![orphan_set.clone(), kept_set], "5"),
         );
+        api.route("GET", "/apis/batch/v1/jobs", 200, list(vec![], "5"));
         api.route(
             "GET",
             "/api/v1/pods",
@@ -651,10 +673,18 @@ mod mutation_tests {
             200,
             json!({"kind":"Status","status":"Success","code":200}),
         );
+        let orphan_job = json!({"apiVersion":"batch/v1","kind":"Job","metadata":{"name":"ojob","namespace":"default","uid":"u-oj","resourceVersion":"1","ownerReferences":[{"apiVersion":"batch/v1","kind":"CronJob","name":"gone-cj","uid":"u-gcj","controller":true}]}});
+        api.route("GET", "/apis/batch/v1/jobs", 200, json!({"apiVersion":"batch/v1","kind":"JobList","metadata":{"resourceVersion":"1"},"items":[orphan_job]}));
+        api.route(
+            "DELETE",
+            "/apis/batch/v1/namespaces/default/jobs/ojob",
+            200,
+            json!({"kind":"Status","status":"Success","code":200}),
+        );
         let removed = gc_once(api.client.clone()).await.unwrap();
         assert_eq!(
-            removed, 3,
-            "expected 1 RS + 1 RS pod + 1 DS pod deleted, got {removed}"
+            removed, 4,
+            "expected 1 RS + 1 CJ job + 1 RS pod + 1 DS pod deleted, got {removed}"
         );
     }
 
@@ -664,6 +694,7 @@ mod mutation_tests {
     async fn fetch_rs_or_job_uid_resolves_job_and_rs() {
         let api = MockApi::start().await;
         api.route("GET", "/apis/batch/v1/namespaces/default/jobs/j1", 200, json!({"apiVersion":"batch/v1","kind":"Job","metadata":{"name":"j1","namespace":"default","uid":"j-uid"}}));
+        api.route("GET", "/apis/batch/v1/namespaces/default/cronjobs/c1", 200, json!({"apiVersion":"batch/v1","kind":"CronJob","metadata":{"name":"c1","namespace":"default","uid":"c-uid"}}));
         api.route("GET", "/apis/apps/v1/namespaces/default/replicasets/r1", 200, json!({"apiVersion":"apps/v1","kind":"ReplicaSet","metadata":{"name":"r1","namespace":"default","uid":"r-uid"}}));
         assert_eq!(
             fetch_rs_or_job_uid(&api.client, "Job", "default", "j1")
@@ -678,6 +709,13 @@ mod mutation_tests {
                 .unwrap()
                 .as_deref(),
             Some("r-uid")
+        );
+        assert_eq!(
+            fetch_rs_or_job_uid(&api.client, "CronJob", "default", "c1")
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("c-uid")
         );
         assert_eq!(
             fetch_rs_or_job_uid(&api.client, "Job", "default", "missing")
@@ -711,6 +749,7 @@ mod mutation_tests {
         );
         let cycle = MockApi::start().await;
         cycle.route("GET", "/apis/apps/v1/replicasets", 200, json!({"apiVersion":"apps/v1","kind":"ReplicaSetList","metadata":{"resourceVersion":"1"},"items":[]}));
+        cycle.route("GET", "/apis/batch/v1/jobs", 200, json!({"apiVersion":"batch/v1","kind":"JobList","metadata":{"resourceVersion":"1"},"items":[]}));
         cycle.route("GET", "/api/v1/pods", 200, json!({"apiVersion":"v1","kind":"PodList","metadata":{"resourceVersion":"1"},"items":[op_jb]}));
         cycle.route("DELETE", "/api/v1/namespaces/default/pods/op-jb", 200, ok);
         assert!(run_gc_cycle(&cycle.client).await.is_ok());

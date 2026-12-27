@@ -73,6 +73,7 @@ struct Work {
     deployments: Client,
     daemonsets: Client,
     jobs: Client,
+    cronjobs: Client,
     replicasets: Client,
     workload_gc: Client,
     scheduler: Client,
@@ -446,6 +447,7 @@ struct WorkClients {
     deployments: Client,
     daemonsets: Client,
     jobs: Client,
+    cronjobs: Client,
     replicasets: Client,
     workload_gc: Client,
     scheduler: Client,
@@ -485,11 +487,13 @@ async fn core_clients(config: &LeaderConfig) -> Result<CoreClients, SetupError> 
     })
 }
 
-/// Build Deployment, DaemonSet, and Job leader clients.
+/// Build Deployment, DaemonSet, Job, and CronJob leader clients.
 ///
 /// # Errors
 /// Returns client construction or kubeconfig errors.
-async fn app_clients(config: &LeaderConfig) -> Result<(Client, Client, Client), SetupError> {
+async fn app_clients(
+    config: &LeaderConfig,
+) -> Result<(Client, Client, Client, Client), SetupError> {
     let deployments = crate::kubeconfig::client_for(
         &config.pki,
         &config.endpoint,
@@ -508,7 +512,13 @@ async fn app_clients(config: &LeaderConfig) -> Result<(Client, Client, Client), 
         h3s_controllers::JOB_CONTROLLER_ID,
     )
     .await?;
-    Ok((deployments, daemonsets, jobs))
+    let cronjobs = crate::kubeconfig::client_for(
+        &config.pki,
+        &config.endpoint,
+        h3s_controllers::CRONJOB_CONTROLLER_ID,
+    )
+    .await?;
+    Ok((deployments, daemonsets, jobs, cronjobs))
 }
 
 /// Build the workload and scheduler leader clients.
@@ -516,7 +526,7 @@ async fn app_clients(config: &LeaderConfig) -> Result<(Client, Client, Client), 
 /// # Errors
 /// Returns client construction or kubeconfig errors.
 async fn work_clients(config: &LeaderConfig) -> Result<WorkClients, SetupError> {
-    let (deployments, daemonsets, jobs) = app_clients(config).await?;
+    let (deployments, daemonsets, jobs, cronjobs) = app_clients(config).await?;
     let replicasets = crate::kubeconfig::client_for(
         &config.pki,
         &config.endpoint,
@@ -536,6 +546,7 @@ async fn work_clients(config: &LeaderConfig) -> Result<WorkClients, SetupError> 
         deployments,
         daemonsets,
         jobs,
+        cronjobs,
         replicasets,
         workload_gc,
         scheduler,
@@ -590,6 +601,7 @@ async fn prepare(config: &LeaderConfig) -> Result<Work, SetupError> {
         deployments: work.deployments,
         daemonsets: work.daemonsets,
         jobs: work.jobs,
+        cronjobs: work.cronjobs,
         replicasets: work.replicasets,
         workload_gc: work.workload_gc,
         scheduler: work.scheduler,
@@ -689,6 +701,11 @@ fn spawn_app_children(children: &mut JoinSet<()>, work: &Work, cancel: &Cancella
     let token = cancel.clone();
     children.spawn(supervise("job controller", token, move || {
         h3s_controllers::run_job_controller(client.clone())
+    }));
+    let client = work.cronjobs.clone();
+    let token = cancel.clone();
+    children.spawn(supervise("cronjob controller", token, move || {
+        h3s_controllers::run_cronjob_controller(client.clone())
     }));
     let client = work.replicasets.clone();
     let token = cancel.clone();
@@ -2000,9 +2017,9 @@ mod tests {
     }
 
     /// # Panics
-    /// Panics if `spawn_app_children` does not spawn all four app controllers.
+    /// Panics if `spawn_app_children` does not spawn all five app controllers.
     #[tokio::test]
-    async fn spawn_app_children_starts_all_four_workload_controllers() {
+    async fn spawn_app_children_starts_all_five_workload_controllers() {
         let Ok(uri) = "http://127.0.0.1:1".parse() else {
             return;
         };
@@ -2020,6 +2037,7 @@ mod tests {
             deployments: client.clone(),
             daemonsets: client.clone(),
             jobs: client.clone(),
+            cronjobs: client.clone(),
             replicasets: client.clone(),
             workload_gc: client.clone(),
             scheduler: client,
@@ -2034,8 +2052,8 @@ mod tests {
         spawn_app_children(&mut children, &work, &cancel);
         assert_eq!(
             children.len(),
-            4,
-            "deployments, daemonsets, jobs, replicasets"
+            5,
+            "deployments, daemonsets, jobs, cronjobs, replicasets"
         );
         cancel.cancel();
         children.abort_all();
