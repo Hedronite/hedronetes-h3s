@@ -319,7 +319,7 @@ fn emit_event(client: &Client, namespace: &str, value: Value) {
     let api = Api::<Event>::namespaced(client.clone(), namespace);
     tokio::spawn(async move {
         if let Ok(event) = serde_json::from_value::<Event>(value) {
-            let _ = api.create(&PostParams::default(), &event).await;
+            drop(api.create(&PostParams::default(), &event).await);
         }
     });
 }
