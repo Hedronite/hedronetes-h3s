@@ -431,11 +431,25 @@ fn int_or_string_json(message: &DynamicMessage, depth: usize, budget: &mut usize
     }
 }
 
+fn omit_proto_zero_field(name: &str, value: &Pb) -> bool {
+    match value {
+        Pb::String(value) => value.is_empty(),
+        Pb::Bool(false) => matches!(
+            name,
+            "hostNetwork" | "hostPID" | "hostIPC" | "stdin" | "stdinOnce" | "tty"
+        ),
+        _ => false,
+    }
+}
+
 /// # Errors
 /// Returns an error when the operation or validation fails.
 fn object_json(message: &DynamicMessage, depth: usize, budget: &mut usize) -> Result<Value> {
     let mut map = Map::new();
     for (field, value) in message.fields() {
+        if omit_proto_zero_field(field.name(), value) {
+            continue;
+        }
         map.insert(field.name().into(), to_json(value, depth + 1, budget)?);
     }
     Ok(Value::Object(map))
@@ -800,6 +814,173 @@ mod tests {
         assert_eq!(
             to_json(&Pb::EnumNumber(-2), 0, &mut 100).unwrap(),
             json!(-2)
+        );
+    }
+
+    /// # Panics
+    /// Panics when the pinned probe message descriptors are missing.
+    fn probe_container() -> DynamicMessage {
+        let mut context = dynamic("k8s.io.api.core.v1.SecurityContext").unwrap();
+        context.set_field_by_name("allowPrivilegeEscalation", Pb::Bool(false));
+        context.set_field_by_name("readOnlyRootFilesystem", Pb::Bool(true));
+        context.set_field_by_name("runAsNonRoot", Pb::Bool(true));
+        let mut container = dynamic("k8s.io.api.core.v1.Container").unwrap();
+        container.set_field_by_name("name", Pb::String("web".into()));
+        container.set_field_by_name("image", Pb::String("example.invalid/web:v1".into()));
+        container.set_field_by_name("stdin", Pb::Bool(false));
+        container.set_field_by_name("stdinOnce", Pb::Bool(false));
+        container.set_field_by_name("tty", Pb::Bool(false));
+        container.set_field_by_name("securityContext", Pb::Message(context));
+        container
+    }
+
+    /// # Panics
+    /// Panics when the pinned probe volume descriptors are missing.
+    fn probe_volume() -> DynamicMessage {
+        let mut volume_source = dynamic("k8s.io.api.core.v1.VolumeSource").unwrap();
+        volume_source.set_field_by_name(
+            "emptyDir",
+            Pb::Message(dynamic("k8s.io.api.core.v1.EmptyDirVolumeSource").unwrap()),
+        );
+        let mut volume = dynamic("k8s.io.api.core.v1.Volume").unwrap();
+        volume.set_field_by_name("name", Pb::String("scratch".into()));
+        volume.set_field_by_name("volumeSource", Pb::Message(volume_source));
+        volume
+    }
+
+    /// # Panics
+    /// Panics when the pinned probe PodSpec descriptor is missing.
+    fn probe_spec() -> DynamicMessage {
+        let mut spec = dynamic("k8s.io.api.core.v1.PodSpec").unwrap();
+        spec.set_field_by_name("subdomain", Pb::String(String::new()));
+        spec.set_field_by_name("hostNetwork", Pb::Bool(false));
+        spec.set_field_by_name("hostPID", Pb::Bool(false));
+        spec.set_field_by_name("hostIPC", Pb::Bool(false));
+        spec.set_field_by_name("automountServiceAccountToken", Pb::Bool(false));
+        spec.set_field_by_name("containers", Pb::List(vec![Pb::Message(probe_container())]));
+        spec.set_field_by_name("volumes", Pb::List(vec![Pb::Message(probe_volume())]));
+        spec
+    }
+
+    /// # Panics
+    /// Panics when zero-default omission predicates differ from the contract.
+    #[test]
+    fn protobuf_zero_default_predicate_omits_expected_fields() {
+        assert!(omit_proto_zero_field(
+            "subdomain",
+            &Pb::String(String::new())
+        ));
+        assert!(!omit_proto_zero_field(
+            "subdomain",
+            &Pb::String("web".into())
+        ));
+        for name in [
+            "hostNetwork",
+            "hostPID",
+            "hostIPC",
+            "stdin",
+            "stdinOnce",
+            "tty",
+        ] {
+            assert!(
+                omit_proto_zero_field(name, &Pb::Bool(false)),
+                "{name} false omitted"
+            );
+            assert!(
+                !omit_proto_zero_field(name, &Pb::Bool(true)),
+                "{name} true preserved"
+            );
+        }
+        assert!(!omit_proto_zero_field(
+            "allowPrivilegeEscalation",
+            &Pb::Bool(false)
+        ));
+        assert!(!omit_proto_zero_field("hostNetwork", &Pb::I64(0)));
+    }
+
+    /// # Panics
+    /// Panics when pinned protobuf descriptor lookups or JSON assertions fail.
+    #[test]
+    fn protobuf_zero_default_pod_preserves_pointer_and_message_fields() {
+        let mut pod = dynamic("k8s.io.api.core.v1.Pod").unwrap();
+        pod.set_field_by_name("spec", Pb::Message(probe_spec()));
+        let value = message_json(&pod, 0, &mut 1_000).unwrap();
+        for pointer in [
+            "/spec/subdomain",
+            "/spec/hostNetwork",
+            "/spec/hostPID",
+            "/spec/hostIPC",
+            "/spec/containers/0/stdin",
+            "/spec/containers/0/stdinOnce",
+            "/spec/containers/0/tty",
+        ] {
+            assert!(value.pointer(pointer).is_none(), "{pointer} omitted");
+        }
+        for (pointer, expected) in [
+            ("/spec/automountServiceAccountToken", json!(false)),
+            (
+                "/spec/containers/0/securityContext/allowPrivilegeEscalation",
+                json!(false),
+            ),
+            (
+                "/spec/containers/0/securityContext/readOnlyRootFilesystem",
+                json!(true),
+            ),
+            (
+                "/spec/containers/0/securityContext/runAsNonRoot",
+                json!(true),
+            ),
+            ("/spec/volumes/0/volumeSource/emptyDir", json!({})),
+        ] {
+            assert_eq!(
+                value.pointer(pointer),
+                Some(&expected),
+                "{pointer} preserved"
+            );
+        }
+    }
+
+    /// # Panics
+    /// Panics when non-pointer true booleans are not retained in Pod JSON.
+    #[test]
+    fn protobuf_non_pointer_bool_true_is_retained() {
+        for field in ["hostNetwork", "hostPID", "hostIPC"] {
+            let mut spec = probe_spec();
+            spec.set_field_by_name(field, Pb::Bool(true));
+            let mut pod = dynamic("k8s.io.api.core.v1.Pod").unwrap();
+            pod.set_field_by_name("spec", Pb::Message(spec));
+            let rendered = message_json(&pod, 0, &mut 1_000).unwrap();
+            let pointer = format!("/spec/{field}");
+            assert_eq!(
+                rendered.pointer(&pointer),
+                Some(&json!(true)),
+                "{field} true retained"
+            );
+        }
+    }
+
+    /// # Panics
+    /// Panics when ConfigMap protobuf map conversion or assertions fail.
+    #[test]
+    fn protobuf_configmap_empty_map_values_are_preserved() {
+        let mut data = std::collections::HashMap::new();
+        data.insert(MapKey::String("empty".into()), Pb::String(String::new()));
+        data.insert(MapKey::String("set".into()), Pb::String("value".into()));
+        let mut metadata = dynamic("k8s.io.apimachinery.pkg.apis.meta.v1.ObjectMeta").unwrap();
+        metadata.set_field_by_name("name", Pb::String("cm".into()));
+        let mut config_map = dynamic("k8s.io.api.core.v1.ConfigMap").unwrap();
+        config_map.set_field_by_name("metadata", Pb::Message(metadata));
+        config_map.set_field_by_name("data", Pb::Map(data));
+        let value = message_json(&config_map, 0, &mut 1_000).unwrap();
+        assert_eq!(
+            value.pointer("/data/empty"),
+            Some(&json!("")),
+            "empty ConfigMap data value preserved"
+        );
+        assert_eq!(
+            value.pointer("/data/set"),
+            Some(&json!("value")),
+            "non-empty ConfigMap data value preserved"
         );
     }
 }
