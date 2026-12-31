@@ -3,6 +3,7 @@
 use crate::services::KUBERNETES_SERVICE_IP;
 use crate::Api;
 use h3s_api::network::{NODE_CIDR_CONTROLLER_ID, NODE_CIDR_PATH};
+use h3s_storage::{ListSelect, StoredObject};
 use serde_json::{json, Value};
 use std::net::Ipv4Addr;
 
@@ -106,6 +107,80 @@ fn kubernetes_endpointslice_doc(address: &str, https_port: u16) -> Value {
     })
 }
 
+const DEFAULT_CLASS_ANNOTATION: &str = "storageclass.kubernetes.io/is-default-class";
+const BETA_DEFAULT_CLASS_ANNOTATION: &str = "storageclass.beta.kubernetes.io/is-default-class";
+
+fn is_default_class(value: &Value) -> bool {
+    let annotations = value.pointer("/metadata/annotations");
+    [DEFAULT_CLASS_ANNOTATION, BETA_DEFAULT_CLASS_ANNOTATION]
+        .iter()
+        .any(|key| {
+            annotations
+                .and_then(|labels| labels.get(*key))
+                .and_then(Value::as_str)
+                == Some("true")
+        })
+}
+
+/// # Errors
+/// Returns a storage worker error when a stored StorageClass is not valid JSON.
+fn parse_class(saved: &StoredObject) -> std::result::Result<Value, h3s_storage::Error> {
+    serde_json::from_slice(&saved.value)
+        .map_err(|error| h3s_storage::Error::Worker(format!("invalid StorageClass: {error}")))
+}
+
+/// # Errors
+/// Returns storage or decode errors while listing StorageClasses.
+async fn storage_class_values(api: &Api) -> std::result::Result<Vec<Value>, h3s_storage::Error> {
+    let mut values = Vec::new();
+    let mut select = ListSelect::new("/registry/storageclasses/");
+    loop {
+        let page = api.store.list(select.clone()).await?;
+        select.at_revision = Some(page.revision);
+        for saved in page.items {
+            values.push(parse_class(&saved)?);
+        }
+        let Some(next) = page.next_after else {
+            return Ok(values);
+        };
+        select.start_after = Some(next);
+    }
+}
+
+fn local_path_class_doc() -> Value {
+    json!({
+        "apiVersion": "storage.k8s.io/v1",
+        "kind": "StorageClass",
+        "metadata": {
+            "name": "local-path",
+            "annotations": {DEFAULT_CLASS_ANNOTATION: "true"}
+        },
+        "provisioner": "h3s.io/local-path",
+        "reclaimPolicy": "Delete",
+        "volumeBindingMode": "Immediate"
+    })
+}
+
+/// Seed `local-path` as the default StorageClass only when none exists.
+///
+/// # Errors
+/// Returns storage or decode errors from the StorageClass list or bootstrap write.
+async fn default_storage_class(api: &Api) -> Result {
+    let classes = storage_class_values(api).await?;
+    let has_default = classes.iter().any(is_default_class);
+    let has_local = classes
+        .iter()
+        .any(|class| class.pointer("/metadata/name").and_then(Value::as_str) == Some("local-path"));
+    if has_default || has_local {
+        return Ok(());
+    }
+    api.bootstrap(
+        "/registry/storageclasses/local-path".into(),
+        local_path_class_doc(),
+    )
+    .await
+}
+
 /// Seed the API server's `default/kubernetes` Service, Endpoints and EndpointSlice.
 /// Existing objects are left untouched so restarts and HA servers are idempotent.
 ///
@@ -134,37 +209,46 @@ pub(crate) async fn kubernetes_service(
     .await
 }
 
-/// System namespaces plus the discovery, controller and scheduler grants.
-///
 /// # Errors
-/// Returns the storage error when any namespace or RBAC bootstrap write fails.
-pub(crate) async fn cluster(api: &Api) -> Result {
-    namespaces(api).await?;
+/// Returns the storage error when the discovery role cannot be created.
+async fn discovery_role(api: &Api) -> Result {
     cluster_role(
         api,
         "h3s-discovery",
         json!([{"verbs":["get"],"nonResourceURLs":["/api","/api/*","/apis","/apis/*","/openapi","/openapi/*"]}]),
         group("system:authenticated"),
     )
-    .await?;
+    .await
+}
+
+/// # Errors
+/// Returns the storage error when the namespace controller role cannot be created.
+async fn namespace_controller_role(api: &Api) -> Result {
+    cluster_role(
+        api,
+        "h3s-namespace-controller",
+        json!([
+            {"apiGroups":[""],"resources":["namespaces"],"verbs":["get","list","watch","update"]},
+            {"apiGroups":[""],"resources":["serviceaccounts"],"verbs":["get","watch"],"resourceNames":["default"]},
+            {"apiGroups":[""],"resources":["configmaps"],"verbs":["get","watch","update"],"resourceNames":["kube-root-ca.crt"]},
+            {"apiGroups":[""],"resources":["serviceaccounts","configmaps"],"verbs":["create"]},
+            {"apiGroups":[""],"resources":["pods","services","configmaps","secrets","serviceaccounts"],"verbs":["list","delete"]},
+            {"apiGroups":["apps"],"resources":["deployments","replicasets","daemonsets","statefulsets"],"verbs":["list","delete"]},
+            {"apiGroups":["batch"],"resources":["jobs","cronjobs"],"verbs":["list","delete"]},
+            {"apiGroups":["networking.k8s.io"],"resources":["networkpolicies"],"verbs":["list","delete"]},
+            {"apiGroups":["discovery.k8s.io"],"resources":["endpointslices"],"verbs":["list","delete"]},
+            {"apiGroups":["rbac.authorization.k8s.io"],"resources":["roles","rolebindings"],"verbs":["list","delete"]},
+            {"apiGroups":["coordination.k8s.io"],"resources":["leases"],"verbs":["list","delete"]}
+        ]),
+        user("system:h3s:namespace-controller"),
+    )
+    .await
+}
+
+/// # Errors
+/// Returns the storage error when a scheduler or network role cannot be created.
+async fn scheduler_and_network_roles(api: &Api) -> Result {
     for (name, identity, rules) in [
-        (
-            "h3s-namespace-controller",
-            "system:h3s:namespace-controller",
-            json!([
-                {"apiGroups":[""],"resources":["namespaces"],"verbs":["get","list","watch","update"]},
-                {"apiGroups":[""],"resources":["serviceaccounts"],"verbs":["get","watch"],"resourceNames":["default"]},
-                {"apiGroups":[""],"resources":["configmaps"],"verbs":["get","watch","update"],"resourceNames":["kube-root-ca.crt"]},
-                {"apiGroups":[""],"resources":["serviceaccounts","configmaps"],"verbs":["create"]},
-                {"apiGroups":[""],"resources":["pods","services","configmaps","secrets","serviceaccounts"],"verbs":["list","delete"]},
-                {"apiGroups":["apps"],"resources":["deployments","replicasets","daemonsets","statefulsets"],"verbs":["list","delete"]},
-                {"apiGroups":["batch"],"resources":["jobs","cronjobs"],"verbs":["list","delete"]},
-                {"apiGroups":["networking.k8s.io"],"resources":["networkpolicies"],"verbs":["list","delete"]},
-                {"apiGroups":["discovery.k8s.io"],"resources":["endpointslices"],"verbs":["list","delete"]},
-                {"apiGroups":["rbac.authorization.k8s.io"],"resources":["roles","rolebindings"],"verbs":["list","delete"]},
-                {"apiGroups":["coordination.k8s.io"],"resources":["leases"],"verbs":["list","delete"]}
-            ]),
-        ),
         (
             "h3s-scheduler",
             "system:h3s:scheduler",
@@ -192,6 +276,16 @@ pub(crate) async fn cluster(api: &Api) -> Result {
                 {"apiGroups":[""],"resources":["services"],"verbs":["list","watch"]}
             ]),
         ),
+    ] {
+        cluster_role(api, name, rules, user(identity)).await?;
+    }
+    Ok(())
+}
+
+/// # Errors
+/// Returns the storage error when a workload controller role cannot be created.
+async fn workload_controller_roles(api: &Api) -> Result {
+    for (name, identity, rules) in [
         (
             "h3s-endpointslice-controller",
             "system:h3s:endpointslice-controller",
@@ -220,6 +314,16 @@ pub(crate) async fn cluster(api: &Api) -> Result {
                 {"apiGroups":[""],"resources":["pods"],"verbs":["get","list","watch","create","update","delete"]}
             ]),
         ),
+    ] {
+        cluster_role(api, name, rules, user(identity)).await?;
+    }
+    Ok(())
+}
+
+/// # Errors
+/// Returns the storage error when a stateful workload role cannot be created.
+async fn workload_state_roles(api: &Api) -> Result {
+    for (name, identity, rules) in [
         (
             "h3s-daemonset-controller",
             "system:h3s:daemonset-controller",
@@ -249,6 +353,16 @@ pub(crate) async fn cluster(api: &Api) -> Result {
                 {"apiGroups":[""],"resources":["pods"],"verbs":["get","list","watch","create","delete","update"]}
             ]),
         ),
+    ] {
+        cluster_role(api, name, rules, user(identity)).await?;
+    }
+    Ok(())
+}
+
+/// # Errors
+/// Returns the storage error when a batch or addon role cannot be created.
+async fn batch_and_addon_roles(api: &Api) -> Result {
+    for (name, identity, rules) in [
         (
             "h3s-cronjob-controller",
             "system:h3s:cronjob-controller",
@@ -282,8 +396,12 @@ pub(crate) async fn cluster(api: &Api) -> Result {
     ] {
         cluster_role(api, name, rules, user(identity)).await?;
     }
-    // One lease in kube-system gates every single-active control loop. The
-    // elector identity can only read, create and renew kube-system leases.
+    Ok(())
+}
+
+/// # Errors
+/// Returns the storage error when the leader elector role cannot be created.
+async fn leader_elector_role(api: &Api) -> Result {
     namespace_role(
         api,
         "kube-system",
@@ -295,9 +413,12 @@ pub(crate) async fn cluster(api: &Api) -> Result {
         }]),
         user("system:h3s:leader-elector"),
     )
-    .await?;
-    // A node mounts the local paths its Pods claim and mints the bound token
-    // each Pod projects. Admission still holds both to a Pod assigned to it.
+    .await
+}
+
+/// # Errors
+/// Returns the storage error when the node volume role cannot be created.
+async fn node_volumes_role(api: &Api) -> Result {
     cluster_role(
         api,
         "h3s-node-volumes",
@@ -307,8 +428,42 @@ pub(crate) async fn cluster(api: &Api) -> Result {
         ]),
         group("system:nodes"),
     )
-    .await?;
-    Ok(())
+    .await
+}
+
+/// # Errors
+/// Returns the storage error when a core RBAC role cannot be created.
+async fn rbac_core(api: &Api) -> Result {
+    discovery_role(api).await?;
+    namespace_controller_role(api).await?;
+    scheduler_and_network_roles(api).await?;
+    leader_elector_role(api).await?;
+    node_volumes_role(api).await
+}
+
+/// # Errors
+/// Returns the storage error when a workload RBAC role cannot be created.
+async fn rbac_workloads(api: &Api) -> Result {
+    workload_controller_roles(api).await?;
+    workload_state_roles(api).await?;
+    batch_and_addon_roles(api).await
+}
+
+/// # Errors
+/// Returns the storage error when any RBAC bootstrap role cannot be created.
+async fn rbac(api: &Api) -> Result {
+    rbac_core(api).await?;
+    rbac_workloads(api).await
+}
+
+/// System namespaces plus the discovery, controller and scheduler grants.
+///
+/// # Errors
+/// Returns the storage error when any namespace or RBAC bootstrap write fails.
+pub(crate) async fn cluster(api: &Api) -> Result {
+    namespaces(api).await?;
+    default_storage_class(api).await?;
+    rbac(api).await
 }
 
 /// # Errors
@@ -431,6 +586,183 @@ mod tests {
             Some(&json!("127.0.0.1"))
         );
         assert_eq!(slice.pointer("/ports/0/port"), Some(&json!(6443)));
+    }
+
+    async fn store_with_class(doc: &Value) -> Option<Arc<dyn Storage>> {
+        let store: Arc<dyn Storage> = Arc::new(SqliteStore::open(":memory:").await.ok()?);
+        let name = doc.pointer("/metadata/name").and_then(Value::as_str)?;
+        let key = StoreKey::new(format!("/registry/storageclasses/{name}")).ok()?;
+        let object = h3s_storage::StoredObject {
+            key,
+            value: serde_json::to_vec(doc).ok()?,
+            revision: 0,
+        };
+        store.create(object).await.ok()?;
+        Some(store)
+    }
+
+    /// # Panics
+    /// Panics when the seeded default StorageClass fields differ.
+    #[tokio::test]
+    async fn default_storage_class_is_seeded_with_local_path() {
+        let Some((store, _api)) = seeded_store().await else {
+            return;
+        };
+        let class = seed_json(&store, "/registry/storageclasses/local-path")
+            .await
+            .expect("default StorageClass present");
+        assert_eq!(
+            class.pointer("/metadata/annotations/storageclass.kubernetes.io~1is-default-class"),
+            Some(&json!("true"))
+        );
+        assert_eq!(
+            class.pointer("/provisioner"),
+            Some(&json!("h3s.io/local-path"))
+        );
+        assert_eq!(class.pointer("/reclaimPolicy"), Some(&json!("Delete")));
+        assert_eq!(
+            class.pointer("/volumeBindingMode"),
+            Some(&json!("Immediate"))
+        );
+    }
+
+    /// # Panics
+    /// Panics when default-class annotation classification differs.
+    #[test]
+    fn is_default_class_checks_values_and_annotations() {
+        let v1 = json!({"metadata":{"annotations":{DEFAULT_CLASS_ANNOTATION:"true"}}});
+        let beta = json!({"metadata":{"annotations":{BETA_DEFAULT_CLASS_ANNOTATION:"true"}}});
+        let false_value = json!({"metadata":{"annotations":{DEFAULT_CLASS_ANNOTATION:"false"}}});
+        let missing = json!({"metadata":{}});
+        assert!(is_default_class(&v1));
+        assert!(is_default_class(&beta));
+        assert!(!is_default_class(&false_value));
+        assert!(!is_default_class(&missing));
+    }
+
+    /// # Panics
+    /// Panics when the fixture StorageClass cannot be stored.
+    async fn add_class(store: &Arc<dyn Storage>, doc: &Value) {
+        let Some(name) = doc.pointer("/metadata/name").and_then(Value::as_str) else {
+            return;
+        };
+        let Ok(key) = StoreKey::new(format!("/registry/storageclasses/{name}")) else {
+            return;
+        };
+        let Ok(value) = serde_json::to_vec(doc) else {
+            return;
+        };
+        assert!(
+            store
+                .create(h3s_storage::StoredObject {
+                    key,
+                    value,
+                    revision: 0,
+                })
+                .await
+                .is_ok(),
+            "seed class"
+        );
+    }
+
+    /// # Panics
+    /// Panics when a non-default class blocks the local-path default seed.
+    #[tokio::test]
+    async fn non_default_existing_class_still_seeds_local_path() {
+        let fast = json!({
+            "apiVersion": "storage.k8s.io/v1",
+            "kind": "StorageClass",
+            "metadata": {
+                "name": "fast",
+                "annotations": {"storageclass.kubernetes.io/is-default-class": "false"}
+            },
+            "provisioner": "example.invalid/fast"
+        });
+        let plain = json!({
+            "apiVersion": "storage.k8s.io/v1",
+            "kind": "StorageClass",
+            "metadata": {"name": "plain"},
+            "provisioner": "example.invalid/plain"
+        });
+        let Some(store) = store_with_class(&fast).await else {
+            return;
+        };
+        add_class(&store, &plain).await;
+        let api = Api::new_with_kubernetes_endpoint(Arc::clone(&store), Ipv4Addr::LOCALHOST, 6443)
+            .await
+            .expect("api seeds");
+        drop(api);
+        let class = seed_json(&store, "/registry/storageclasses/local-path")
+            .await
+            .expect("local-path seeded");
+        assert_eq!(
+            class.pointer("/metadata/annotations/storageclass.kubernetes.io~1is-default-class"),
+            Some(&json!("true"))
+        );
+    }
+
+    /// # Panics
+    /// Panics when local-path is seeded beside an operator default class.
+    #[tokio::test]
+    async fn existing_default_class_prevents_local_path_seed() {
+        let operator = json!({
+            "apiVersion": "storage.k8s.io/v1",
+            "kind": "StorageClass",
+            "metadata": {
+                "name": "operator-default",
+                "annotations": {"storageclass.kubernetes.io/is-default-class": "true"}
+            },
+            "provisioner": "example.invalid/operator"
+        });
+        let Some(store) = store_with_class(&operator).await else {
+            return;
+        };
+        let api = Api::new_with_kubernetes_endpoint(Arc::clone(&store), Ipv4Addr::LOCALHOST, 6443)
+            .await
+            .expect("api seeds");
+        drop(api);
+        assert!(seed_json(&store, "/registry/storageclasses/local-path")
+            .await
+            .is_none());
+        let list = store
+            .list(ListSelect::new("/registry/storageclasses/"))
+            .await
+            .expect("list classes");
+        assert_eq!(list.items.len(), 1, "no second default class");
+    }
+
+    /// # Panics
+    /// Panics when an operator-edited local-path class is reseeded.
+    #[tokio::test]
+    async fn existing_local_path_without_default_is_preserved() {
+        let local = json!({
+            "apiVersion": "storage.k8s.io/v1",
+            "kind": "StorageClass",
+            "metadata": {
+                "name": "local-path",
+                "annotations": {"storageclass.kubernetes.io/is-default-class": "false"}
+            },
+            "provisioner": "h3s.io/local-path"
+        });
+        let Some(store) = store_with_class(&local).await else {
+            return;
+        };
+        let api = Api::new_with_kubernetes_endpoint(Arc::clone(&store), Ipv4Addr::LOCALHOST, 6443)
+            .await
+            .expect("api seeds");
+        drop(api);
+        let class = seed_json(&store, "/registry/storageclasses/local-path")
+            .await
+            .expect("local-path preserved");
+        assert_eq!(
+            class.pointer("/metadata/annotations/storageclass.kubernetes.io~1is-default-class"),
+            Some(&json!("false"))
+        );
+        let list = store
+            .list(ListSelect::new("/registry/storageclasses/"))
+            .await
+            .expect("list classes");
+        assert_eq!(list.items.len(), 1, "operator edits not clobbered");
     }
 
     /// # Panics
