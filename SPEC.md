@@ -1283,7 +1283,7 @@ Shipped on `e64c14c4fa9b00035a6f65fcf2ef974ed354464c`, merged in PR #71 on
   remaining safe API/kubelet gaps. `h3s` is **not CNCF Certified Kubernetes**;
   `restricted-v1` is not weakened; exact commands, CoreDNS `/coredns`
   `cap_net_bind_service=ep` image disclosure, and breakdown live in
-  [`docs/conformance.md`](./conformance.md). Not `v1.0.0`.
+  [`docs/conformance.md`](./docs/conformance.md). Not `v1.0.0`.
 - **Honest follow-ups / not in this release:** automatic root CA rotation,
   IPv6 `NetworkPolicy`, Firecracker, `libkrun`, macOS `h3s agent`, and full
   `KP-41` certification remain unshipped; `v1.0.0` stays reserved.
