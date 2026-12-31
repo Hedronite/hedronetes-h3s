@@ -21,8 +21,9 @@ use axum::{
 };
 use base64::{engine::general_purpose::STANDARD, Engine};
 use h3s_auth::User;
-use h3s_storage::{ListSelect, StoreKey, StoredObject};
+use h3s_storage::{ListSelect, Storage, StoreKey, StoredObject};
 use serde_json::{json, Value};
+use std::sync::Arc;
 
 /// # Errors
 /// Returns an error when the operation or validation fails.
@@ -233,7 +234,7 @@ async fn dispatch_write(
     bytes: &[u8],
     query: &Query,
 ) -> Result<Response> {
-    if write.verb == "deletecollection" {
+    if let "deletecollection" = write.verb {
         return delete_collection_write(write, query).await;
     }
     if let Some(resp) = dispatch_subresource_write(write, content_type, bytes).await? {
@@ -248,12 +249,42 @@ async fn dispatch_write(
 }
 
 /// # Errors
-/// Returns an error when selector parsing, listing, or per-object delete fails.
-async fn delete_collection_items(
-    write: &Write<'_>,
-    values: Vec<Value>,
-    items: &mut Vec<Value>,
-) -> Result<()> {
+/// Returns an error when paginated listing or object decoding fails.
+async fn collect_matching_objects(
+    store: &Arc<dyn Storage>,
+    prefix: &str,
+    selection: &selectors::Selection,
+) -> Result<(u64, Vec<Value>)> {
+    let mut select = ListSelect::new(prefix);
+    let mut revision = None;
+    let mut values = Vec::new();
+    loop {
+        let page = store.list(select.clone()).await?;
+        let rev = *revision.get_or_insert(page.revision);
+        select.at_revision = Some(rev);
+        for stored in page.items {
+            let value = object(stored)?;
+            values.extend(selection.matches(&value).then_some(value));
+        }
+        let Some(next) = page.next_after else {
+            break;
+        };
+        select.start_after = Some(next);
+    }
+    Ok((revision.unwrap_or_default(), values))
+}
+
+/// # Errors
+/// Returns an error when collection selectors, listing, or per-object delete fails.
+async fn delete_collection_write(write: &Write<'_>, query: &Query) -> Result<Response> {
+    let selection = selectors::Selection::parse(
+        query.get("labelSelector").unwrap_or(""),
+        query.get("fieldSelector").unwrap_or(""),
+        write.target.resource.kind,
+    )?;
+    let (revision, values) =
+        collect_matching_objects(&write.api.store, &write.target.prefix(), &selection).await?;
+    let mut items = Vec::with_capacity(values.len());
     for value in values {
         let Some(name) = value.pointer("/metadata/name").and_then(Value::as_str) else {
             continue;
@@ -273,37 +304,6 @@ async fn delete_collection_items(
         let _response = single.delete(json!({})).await?;
         items.push(value);
     }
-    Ok(())
-}
-
-/// # Errors
-/// Returns an error when collection selectors, listing, or per-object delete fails.
-async fn delete_collection_write(write: &Write<'_>, query: &Query) -> Result<Response> {
-    let selection = selectors::Selection::parse(
-        query.get("labelSelector").unwrap_or(""),
-        query.get("fieldSelector").unwrap_or(""),
-        write.target.resource.kind,
-    )?;
-    let mut select = ListSelect::new(write.target.prefix());
-    let mut values = Vec::new();
-    let mut revision = 0;
-    loop {
-        let page = write.api.store.list(select.clone()).await?;
-        revision = page.revision;
-        select.at_revision = Some(revision);
-        for stored in page.items {
-            let value = object(stored)?;
-            if selection.matches(&value) {
-                values.push(value);
-            }
-        }
-        let Some(next) = page.next_after else {
-            break;
-        };
-        select.start_after = Some(next);
-    }
-    let mut items = Vec::new();
-    delete_collection_items(write, values, &mut items).await?;
     Ok(Json(json!({
         "apiVersion": write.target.resource.api_version(),
         "kind": format!("{}List", write.target.resource.kind),

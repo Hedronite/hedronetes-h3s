@@ -1189,7 +1189,7 @@ async fn create_ok(s: &Server, path: &str, body: Value) -> Value {
     created
 }
 
-fn restricted_pod(name: &str, labels: Value) -> Value {
+fn restricted_pod(name: &str, labels: &Value) -> Value {
     json!({
         "apiVersion": "v1",
         "kind": "Pod",
@@ -1268,8 +1268,18 @@ async fn deletecollection_deletes_only_matching_pods() {
     let s = Server::start(dir.path()).await;
     s.namespace("team-a").await;
     let base = "/api/v1/namespaces/team-a/pods";
-    let _keep = create_ok(&s, base, restricted_pod("pod-keep", json!({"tier":"keep"}))).await;
-    let _drop = create_ok(&s, base, restricted_pod("pod-drop", json!({"tier":"drop"}))).await;
+    let _keep = create_ok(
+        &s,
+        base,
+        restricted_pod("pod-keep", &json!({"tier":"keep"})),
+    )
+    .await;
+    let _drop = create_ok(
+        &s,
+        base,
+        restricted_pod("pod-drop", &json!({"tier":"drop"})),
+    )
+    .await;
     let path = format!("{base}?labelSelector=tier%3Ddrop");
     let (code, body) = s.json(s.admin(), "DELETE", &path, json!({})).await;
     assert_eq!(code, 200, "{body}");
