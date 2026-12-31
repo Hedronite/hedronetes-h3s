@@ -198,10 +198,7 @@ mod tests {
         addr: std::net::SocketAddr,
         ca_pem: &str,
     ) -> Result<Vec<u8>, Box<dyn std::error::Error + Send + Sync>> {
-        use rustls::pki_types::pem::PemObject;
-        let mut roots = rustls::RootCertStore::empty();
-        let ca = rustls::pki_types::CertificateDer::from_pem_slice(ca_pem.as_bytes())?;
-        roots.add(ca)?;
+        let roots = h3s_certs::root_store_from_pem(ca_pem.as_bytes())?;
         let cfg = rustls::ClientConfig::builder()
             .with_root_certificates(roots)
             .with_no_client_auth();

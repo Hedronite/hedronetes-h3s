@@ -483,12 +483,12 @@ fn require_join_token(config: &Config) -> Result<String> {
 /// # Errors
 async fn enroll_with_server(
     config: &Config,
-    ca_cert: reqwest::Certificate,
+    ca_certs: Vec<reqwest::Certificate>,
     path: &Path,
     state: &mut EnrollState,
 ) -> Result<()> {
     let token = require_join_token(config)?;
-    let anonymous = builder().tls_certs_only([ca_cert]).build()?;
+    let anonymous = builder().tls_certs_only(ca_certs).build()?;
     let (code, value) = failover_request(&state.selector, true, |index| {
         let endpoint = state.endpoints.urls().get(index);
         let request = JoinRequest {
@@ -565,10 +565,14 @@ fn build_h3s_agent(config: Config, state: EnrollState) -> Result<Agent> {
     })
 }
 /// # Errors
-fn load_ca_and_cert(ca_file: &Path) -> Result<(String, reqwest::Certificate)> {
+fn load_ca_and_cert(ca_file: &Path) -> Result<(String, Vec<reqwest::Certificate>)> {
     let ca = read_ca_pem(ca_file)?;
-    let ca_cert = reqwest::Certificate::from_pem(ca.as_bytes())?;
-    Ok((ca, ca_cert))
+    let _certificates = h3s_certs::parse_ca_bundle_pem(ca.as_bytes())?;
+    let ca_certs = reqwest::Certificate::from_pem_bundle(ca.as_bytes())?;
+    if ca_certs.is_empty() {
+        return Err(invalid("CA bundle contains no certificates"));
+    }
+    Ok((ca, ca_certs))
 }
 /// # Errors
 fn prepare_identity(dir: &Path, endpoint: &Url, node_name: &str, ca: &str) -> Result<Enrollment> {
@@ -578,7 +582,7 @@ fn prepare_identity(dir: &Path, endpoint: &Url, node_name: &str, ca: &str) -> Re
     Ok(enrollment)
 }
 /// # Errors
-fn open_enroll_state(config: &Config) -> Result<(EnrollState, reqwest::Certificate)> {
+fn open_enroll_state(config: &Config) -> Result<(EnrollState, Vec<reqwest::Certificate>)> {
     let endpoints = Endpoints::parse(&config.servers)?;
     let (ca, ca_cert) = load_ca_and_cert(&config.ca_file)?;
     let (dir, lock) = open_agent_dir(&config.data_dir)?;
@@ -599,14 +603,14 @@ fn open_enroll_state(config: &Config) -> Result<(EnrollState, reqwest::Certifica
 /// # Errors
 async fn ensure_enrolled(
     config: &Config,
-    ca_cert: reqwest::Certificate,
+    ca_certs: Vec<reqwest::Certificate>,
     state: &mut EnrollState,
 ) -> Result<()> {
     if state.enrollment.certificate_pem.is_some() {
         return Ok(());
     }
     let path = state.dir.join("identity.json");
-    enroll_with_server(config, ca_cert, &path, state).await
+    enroll_with_server(config, ca_certs, &path, state).await
 }
 /// # Errors
 async fn connect_h3s(config: Config) -> Result<Agent> {
@@ -2786,6 +2790,70 @@ connection: close
             "live resolver updated"
         );
         task.abort();
+    }
+
+    /// # Panics
+    /// Panics when the dual CA fixture or bundle cannot be created.
+    fn dual_ca_fixture(
+        dir: &Path,
+    ) -> (
+        h3s_certs::ClusterPki,
+        h3s_certs::ClusterPki,
+        std::path::PathBuf,
+    ) {
+        let first = h3s_certs::ClusterPki::open_or_create(
+            &dir.join("ca1"),
+            &["localhost".into(), "127.0.0.1".into()],
+        )
+        .expect("first ca");
+        let second = h3s_certs::ClusterPki::open_or_create(
+            &dir.join("ca2"),
+            &["localhost".into(), "127.0.0.1".into()],
+        )
+        .expect("second ca");
+        let bundle = format!("{}{}", first.ca_pem(), second.ca_pem());
+        let path = dir.join("ca.pem");
+        std::fs::write(&path, &bundle).expect("write ca bundle");
+        (first, second, path)
+    }
+
+    /// # Panics
+    /// Panics when a multi-PEM CA bundle does not trust both server CAs.
+    #[tokio::test]
+    async fn multi_pem_ca_bundle_builds_reqwest_client_trusting_both_cas() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (first, second, path) = dual_ca_fixture(dir.path());
+        let (ca, certs) = load_ca_and_cert(&path).expect("load ca bundle");
+        assert_eq!(ca, format!("{}{}", first.ca_pem(), second.ca_pem()));
+        assert_eq!(certs.len(), 2);
+        let client = builder().tls_certs_only(certs).build().expect("client");
+        let (url1, task1) = spawn_tls_json_reply(&first, 200, "{}".into()).await;
+        let (url2, task2) = spawn_tls_json_reply(&second, 200, "{}".into()).await;
+        assert_eq!(
+            client
+                .get(url1)
+                .send()
+                .await
+                .expect("ca1 request")
+                .status()
+                .as_u16(),
+            200
+        );
+        assert_eq!(
+            client
+                .get(url2)
+                .send()
+                .await
+                .expect("ca2 request")
+                .status()
+                .as_u16(),
+            200
+        );
+        task1.abort();
+        task2.abort();
+        let bad = dir.path().join("bad-ca.pem");
+        std::fs::write(&bad, "not a certificate").expect("write bad ca");
+        assert!(load_ca_and_cert(&bad).is_err());
     }
 
     /// # Panics

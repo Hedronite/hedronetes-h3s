@@ -5,8 +5,6 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use rustls::pki_types::pem::PemObject;
-
 use crate::{config, hex_digest, input_error, secure_token_ca_hash, BootstrapVerifier, RunResult};
 
 /// Build an authenticated `kube::Client` for an internal control-plane identity.
@@ -144,9 +142,9 @@ fn split_http_response(response: &[u8]) -> Result<(&str, &[u8]), std::io::Error>
 
 /// # Errors
 fn check_ca_pem(ca: &str) -> Result<(), std::io::Error> {
-    rustls::pki_types::CertificateDer::from_pem_slice(ca.as_bytes())
-        .map_err(|error| input_error(format!("CA endpoint returned invalid PEM: {error}")))?;
-    Ok(())
+    h3s_certs::parse_ca_bundle_pem(ca.as_bytes())
+        .map(|_| ())
+        .map_err(|error| input_error(format!("CA endpoint returned invalid PEM: {error}")))
 }
 
 /// # Errors
@@ -301,6 +299,66 @@ mod tests {
         assert!(persist_agent_ca(dir.path(), &long_ca).is_ok());
         assert!(persist_agent_ca(dir.path(), &long_ca).is_ok());
         assert!(persist_agent_ca(dir.path(), "ca-two").is_err());
+    }
+
+    /// # Panics
+    /// Panics when the multi-PEM kubeconfig fixture or validation fails.
+    fn multi_ca_kubeconfig_fixture(dir: &Path) -> (h3s_certs::ClusterPki, String) {
+        use serde_json::{json, Value};
+        let first =
+            h3s_certs::ClusterPki::open_or_create(&dir.join("first"), &["localhost".into()])
+                .expect("first pki");
+        let second =
+            h3s_certs::ClusterPki::open_or_create(&dir.join("second"), &["localhost".into()])
+                .expect("second pki");
+        let bundle = format!("{}{}", first.ca_pem(), second.ca_pem());
+        assert!(validate_ca_body(bundle.as_bytes(), &hex_digest(&bundle)).is_ok());
+        let raw = std::fs::read(dir.join("first").join("cluster-pki.json")).expect("bundle json");
+        let mut document: Value = serde_json::from_slice(&raw).expect("parse bundle");
+        if let Some(field) = document.pointer_mut("/ca/certificate_pem") {
+            *field = json!(bundle);
+        }
+        let multi_dir = dir.join("multi");
+        h3s_certs::private::directory(&multi_dir).expect("multi dir");
+        h3s_certs::private::write(
+            &multi_dir.join("cluster-pki.json"),
+            &serde_json::to_vec(&document).expect("encode bundle"),
+            false,
+        )
+        .expect("write multi bundle");
+        let multi = h3s_certs::ClusterPki::open_or_create(&multi_dir, &["localhost".into()])
+            .expect("multi pki");
+        (multi, bundle)
+    }
+
+    /// # Panics
+    /// Panics when multi-PEM CA validation or kubeconfig rendering differs.
+    #[test]
+    fn multi_pem_ca_bundle_validates_and_renders_kubeconfig() {
+        use serde_json::Value;
+        let Ok(dir) = tempfile::tempdir() else {
+            return;
+        };
+        let (multi, bundle) = multi_ca_kubeconfig_fixture(dir.path());
+        assert!(check_ca_pem(&bundle).is_ok());
+        let rendered = multi
+            .kubeconfig("https://127.0.0.1:6443", multi.admin())
+            .expect("render kubeconfig");
+        let config: Value = serde_json::from_str(&rendered).expect("parse kubeconfig");
+        let encoded = config
+            .pointer("/clusters/0/cluster/certificate-authority-data")
+            .and_then(Value::as_str)
+            .expect("ca data");
+        assert!(!encoded.is_empty());
+        assert_eq!(multi.ca_pem(), bundle);
+        assert_eq!(
+            h3s_certs::parse_ca_bundle_pem(multi.ca_pem().as_bytes())
+                .expect("multi parses")
+                .len(),
+            2
+        );
+        assert!(check_ca_pem("not-pem").is_err());
+        assert!(check_ca_pem("").is_err());
     }
 
     struct FakeTls {

@@ -418,11 +418,21 @@ impl ClusterPki {
         fs::File::open(directory)?.sync_all()?;
         Ok(())
     }
+    /// # Errors
+    /// Returns an error when the CA bundle is malformed or has no certificate.
+    fn ca_primary_der(&self) -> Result<CertificateDer<'static>> {
+        let certificates = parse_ca_bundle_pem(self.ca.certificate_pem.as_bytes())?;
+        certificates
+            .into_iter()
+            .next()
+            .ok_or_else(|| Error::Invalid("cluster CA bundle is empty".into()))
+    }
+
+    /// # Errors
+    /// Returns an error when the CA key or primary CA certificate is invalid.
     fn issuer(&self) -> Result<Issuer<'static, KeyPair>> {
-        Ok(Issuer::from_ca_cert_pem(
-            &self.ca.certificate_pem,
-            KeyPair::from_pem(&self.ca.private_key_pem)?,
-        )?)
+        let key = KeyPair::from_pem(&self.ca.private_key_pem)?;
+        Ok(Issuer::from_ca_cert_der(&self.ca_primary_der()?, key)?)
     }
     fn validate(&self, server_names: &[String]) -> Result<()> {
         self.server.validate_key_pair()?;
@@ -433,10 +443,23 @@ impl ClusterPki {
     }
 
     /// # Errors
+    fn validate_primary_key(&self, primary: &CertificateDer<'static>) -> Result<()> {
+        let key = PrivateKeyDer::from_pem_slice(self.ca.private_key_pem.as_bytes())
+            .map_err(|error| Error::Invalid(format!("private key PEM: {error}")))?;
+        rustls::sign::CertifiedKey::from_der(vec![primary.clone()], key, &provider())?;
+        Ok(())
+    }
+
+    /// # Errors
     fn validate_ca(&self) -> Result<()> {
-        self.ca.validate_key_pair()?;
-        let ca_der = self.ca.certificate_der()?;
-        verify_ca_constraints(&ca_der)
+        let certificates = parse_ca_bundle_pem(self.ca.certificate_pem.as_bytes())?;
+        for certificate in &certificates {
+            verify_ca_constraints(certificate)?;
+        }
+        let primary = certificates
+            .first()
+            .ok_or_else(|| Error::Invalid("cluster CA bundle is empty".into()))?;
+        self.validate_primary_key(primary)
     }
 
     /// # Errors
@@ -469,9 +492,7 @@ impl ClusterPki {
         &self.admin
     }
     pub fn roots(&self) -> Result<RootCertStore> {
-        let mut roots = RootCertStore::empty();
-        roots.add(self.ca.certificate_der()?)?;
-        Ok(roots)
+        root_store_from_pem(self.ca.certificate_pem.as_bytes())
     }
     /// The authorized join handler chooses node subjects; joining clients cannot
     /// supply arbitrary usernames/groups.
@@ -866,13 +887,113 @@ fn extract_legacy_sans(cert: &X509Certificate<'_>) -> Result<Vec<String>> {
         .collect()
 }
 
+#[derive(Default)]
+struct PemState {
+    inside: bool,
+}
+
+/// # Errors
+/// Returns an error when non-certificate content appears outside a block.
+fn validate_outside_pem(text: &str, state: &mut PemState) -> Result<()> {
+    if text == "-----BEGIN CERTIFICATE-----" {
+        state.inside = true;
+        return Ok(());
+    }
+    if text.is_empty() {
+        return Ok(());
+    }
+    Err(Error::Invalid(
+        "CA PEM bundle contains non-certificate data".into(),
+    ))
+}
+
+fn validate_inside_pem(text: &str, state: &mut PemState) {
+    if text == "-----END CERTIFICATE-----" {
+        state.inside = false;
+    }
+}
+
+/// # Errors
+/// Returns an error when a PEM line violates certificate framing.
+fn validate_pem_line(line: &str, state: &mut PemState) -> Result<()> {
+    let text = line.trim();
+    if state.inside {
+        validate_inside_pem(text, state);
+        Ok(())
+    } else {
+        validate_outside_pem(text, state)
+    }
+}
+
+/// # Errors
+/// Returns an error when non-certificate content or malformed framing is present.
+fn validate_pem_framing(text: &str) -> Result<()> {
+    let mut state = PemState::default();
+    for line in text.lines() {
+        validate_pem_line(line, &mut state)?;
+    }
+    Ok(())
+}
+
+/// # Errors
+/// Returns an error when the PEM bytes are empty or not UTF-8.
+fn pem_text(pem: &[u8]) -> Result<&str> {
+    if pem.is_empty() {
+        return Err(Error::Invalid("CA PEM bundle is empty".into()));
+    }
+    std::str::from_utf8(pem)
+        .map_err(|error| Error::Invalid(format!("CA PEM bundle is not UTF-8: {error}")))
+}
+
+/// # Errors
+/// Returns an error when one PEM certificate item cannot be decoded or parsed.
+fn decode_pem_certificate(
+    item: std::result::Result<CertificateDer<'static>, rustls::pki_types::pem::Error>,
+) -> Result<CertificateDer<'static>> {
+    let certificate =
+        item.map_err(|error| Error::Invalid(format!("CA PEM certificate: {error}")))?;
+    X509Certificate::from_der(certificate.as_ref())
+        .map_err(|error| Error::Invalid(format!("CA PEM X.509 certificate: {error}")))?;
+    Ok(certificate)
+}
+
+/// Parse one or more X.509 certificates from a PEM bundle.
+///
+/// # Errors
+/// Returns an error for empty input, malformed or non-certificate PEM,
+/// trailing garbage, or a bundle with no valid certificate.
+pub fn parse_ca_bundle_pem(pem: &[u8]) -> Result<Vec<CertificateDer<'static>>> {
+    let text = pem_text(pem)?;
+    validate_pem_framing(text)?;
+    let certificates = CertificateDer::pem_slice_iter(pem)
+        .map(decode_pem_certificate)
+        .collect::<Result<Vec<_>>>()?;
+    if certificates.is_empty() {
+        return Err(Error::Invalid(
+            "CA PEM bundle contains no certificates".into(),
+        ));
+    }
+    Ok(certificates)
+}
+
+/// Build a rustls root store from a one- or multi-certificate CA PEM bundle.
+///
+/// # Errors
+/// Returns an error when the bundle is invalid or any certificate is rejected.
+pub fn root_store_from_pem(pem: &[u8]) -> Result<RootCertStore> {
+    let mut roots = RootCertStore::empty();
+    for certificate in parse_ca_bundle_pem(pem)? {
+        roots.add(certificate).map_err(|error| {
+            Error::Invalid(format!("CA certificate rejected by trust store: {error}"))
+        })?;
+    }
+    Ok(roots)
+}
+
 /// # Errors
 fn parse_ca_roots(ca_pem: &str, label: &str) -> Result<RootCertStore> {
-    let mut roots = RootCertStore::empty();
-    let ca = CertificateDer::from_pem_slice(ca_pem.as_bytes())
-        .map_err(|error| Error::Invalid(format!("{label}: {error}")))?;
-    roots.add(ca)?;
-    Ok(roots)
+    root_store_from_pem(ca_pem.as_bytes())
+        .map_err(|error| Error::Invalid(format!("{label}: {error}")))
 }
 
 /// # Errors
@@ -1291,6 +1412,157 @@ mod tests {
             check_bundle_metadata(&over_file).is_err(),
             "1 MiB + 1 rejected"
         );
+    }
+
+    /// # Panics
+    /// Panics when single-CA backward compatibility or malformed bundle rejection differs.
+    #[test]
+    fn ca_bundle_parser_accepts_single_and_dual_and_rejects_invalid() {
+        let sans = vec!["localhost".to_owned()];
+        let first = ClusterPki::generate(&sans).expect("first");
+        let second = ClusterPki::generate(&sans).expect("second");
+        assert_eq!(
+            parse_ca_bundle_pem(first.ca_pem().as_bytes())
+                .expect("single parses")
+                .len(),
+            1
+        );
+        let dual = format!("{}{}", first.ca_pem(), second.ca_pem());
+        assert_eq!(
+            parse_ca_bundle_pem(dual.as_bytes())
+                .expect("dual parses")
+                .len(),
+            2
+        );
+        assert!(root_store_from_pem(dual.as_bytes()).is_ok());
+        let padded = format!("\n{}\n\n", first.ca_pem());
+        assert_eq!(
+            parse_ca_bundle_pem(padded.as_bytes())
+                .expect("blank lines parse")
+                .len(),
+            1
+        );
+    }
+
+    /// # Panics
+    /// Panics when malformed or non-certificate bundles are accepted.
+    #[test]
+    fn ca_bundle_parser_rejects_invalid_bundles() {
+        let sans = vec!["localhost".to_owned()];
+        let first = ClusterPki::generate(&sans).expect("first");
+        for invalid in [
+            String::new(),
+            "not pem".into(),
+            format!("{}\ntrailing\n", first.ca_pem()),
+            "-----BEGIN CERTIFICATE-----\n-----END CERTIFICATE-----".into(),
+            "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----".into(),
+            "-----BEGIN CERTIFICATE-----\nAAAA".into(),
+            "-----END CERTIFICATE-----".into(),
+            "-----BEGIN CERTIFICATE-----\n-----BEGIN CERTIFICATE-----".into(),
+        ] {
+            assert!(
+                parse_ca_bundle_pem(invalid.as_bytes()).is_err(),
+                "{invalid:?}"
+            );
+        }
+    }
+
+    /// # Panics
+    /// Panics when dual CA fixture generation or validation fails.
+    fn dual_ca_pki(server_names: &[String]) -> (ClusterPki, ClusterPki) {
+        let primary = ClusterPki::generate(server_names).expect("primary");
+        let staged = ClusterPki::generate(server_names).expect("staged");
+        let bundle = format!("{}{}", primary.ca_pem(), staged.ca_pem());
+        let ClusterPki {
+            mut ca,
+            server,
+            admin,
+            ..
+        } = primary;
+        ca.certificate_pem = bundle;
+        let dual = ClusterPki {
+            version: 1,
+            ca,
+            server,
+            admin,
+        };
+        dual.validate(server_names).expect("dual validates");
+        assert!(
+            dual.issue_client("system:coredns", None).is_ok(),
+            "primary issuer signs"
+        );
+        (dual, staged)
+    }
+
+    /// # Panics
+    /// Panics when the loopback listener or client connection cannot be created.
+    async fn tls_handshake(server: rustls::ServerConfig, client: rustls::ClientConfig) -> bool {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("listener");
+        let address = listener.local_addr().expect("address");
+        let task = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.expect("accept");
+            tokio_rustls::TlsAcceptor::from(Arc::new(server))
+                .accept(tcp)
+                .await
+                .is_ok()
+        });
+        let tcp = tokio::net::TcpStream::connect(address)
+            .await
+            .expect("connect");
+        let name = ServerName::try_from("localhost").expect("name");
+        let client_ok = tokio_rustls::TlsConnector::from(Arc::new(client))
+            .connect(name, tcp)
+            .await
+            .is_ok();
+        client_ok && task.await.unwrap_or(false)
+    }
+
+    /// # Panics
+    /// Panics when single or dual CA TLS handshakes reject a trusted signer.
+    #[tokio::test]
+    async fn multi_pem_ca_bundle_trusts_leaves_from_either_ca_in_handshakes() {
+        let sans = vec!["localhost".to_owned()];
+        let single = ClusterPki::generate(&sans).expect("single");
+        assert!(
+            tls_handshake(
+                single.server_config().expect("single server"),
+                single
+                    .client_config(Some(single.admin()))
+                    .expect("single client"),
+            )
+            .await,
+            "single CA handshake"
+        );
+        let (dual, staged) = dual_ca_pki(&sans);
+        assert!(
+            tls_handshake(
+                staged.server_config().expect("ca2 server"),
+                dual.client_config(None).expect("dual client"),
+            )
+            .await,
+            "dual client trusts CA2 server"
+        );
+        assert!(
+            tls_handshake(
+                dual.server_config().expect("dual server"),
+                dual.client_config(Some(staged.admin()))
+                    .expect("ca2 client"),
+            )
+            .await,
+            "dual server trusts CA2 client"
+        );
+    }
+
+    /// # Panics
+    /// Panics when a CA private key mismatching the primary certificate is accepted.
+    #[test]
+    fn mismatched_ca_key_fails_validation() {
+        let sans = vec!["localhost".to_owned()];
+        let (mut dual, staged) = dual_ca_pki(&sans);
+        dual.ca.private_key_pem = staged.ca.private_key_pem;
+        assert!(dual.validate(&sans).is_err(), "mismatched CA key rejected");
     }
 
     fn fingerprint(pki: &ClusterPki) -> String {
