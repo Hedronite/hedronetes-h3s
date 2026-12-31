@@ -395,6 +395,14 @@ fn next_cluster_ip(used: &BTreeSet<Ipv4Addr>) -> Result<String> {
         .ok_or_else(|| Failure::new(503, "ServiceUnavailable", "Service CIDR exhausted"))
 }
 
+/// Whether an explicit ClusterIP is allocatable for the Service identity.
+fn allocatable_cluster_ip(ip: Ipv4Addr, kubernetes_service: bool) -> bool {
+    if ip == KUBERNETES_SERVICE_ADDR {
+        return kubernetes_service;
+    }
+    (SERVICE_IPV4_BASE + 2..SERVICE_IPV4_BASE + 65535).contains(&u32::from(ip))
+}
+
 /// Validate an explicitly requested ClusterIP against range and usage.
 ///
 /// # Errors
@@ -407,17 +415,7 @@ fn requested_cluster_ip(
     let ip = requested
         .parse::<Ipv4Addr>()
         .map_err(|err| invalid(&format!("invalid ClusterIP: {err}")))?;
-    if ip == KUBERNETES_SERVICE_ADDR {
-        if !kubernetes_service {
-            return Err(invalid("ClusterIP outside allocatable 10.43.0.0/16 range"));
-        }
-        if used.contains(&ip) {
-            return Err(invalid("ClusterIP already allocated"));
-        }
-        return Ok(requested.to_owned());
-    }
-    let number = u32::from(ip);
-    if !(SERVICE_IPV4_BASE + 2..SERVICE_IPV4_BASE + 65535).contains(&number) {
+    if !allocatable_cluster_ip(ip, kubernetes_service) {
         return Err(invalid("ClusterIP outside allocatable 10.43.0.0/16 range"));
     }
     if used.contains(&ip) {

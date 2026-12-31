@@ -46,6 +46,66 @@ async fn namespaces(api: &Api) -> Result {
     Ok(())
 }
 
+fn kubernetes_service_doc(https_port: u16) -> Value {
+    json!({
+        "apiVersion": "v1",
+        "kind": "Service",
+        "metadata": {
+            "name": "kubernetes",
+            "namespace": "default",
+            "labels": {"component": "apiserver", "provider": "kubernetes"}
+        },
+        "spec": {
+            "clusterIP": KUBERNETES_SERVICE_IP,
+            "clusterIPs": [KUBERNETES_SERVICE_IP],
+            "ipFamilies": ["IPv4"],
+            "ipFamilyPolicy": "SingleStack",
+            "type": "ClusterIP",
+            "sessionAffinity": "None",
+            "ports": [{
+                "name": "https",
+                "protocol": "TCP",
+                "port": 443,
+                "targetPort": https_port
+            }]
+        }
+    })
+}
+
+fn kubernetes_endpoints_doc(address: &str, https_port: u16) -> Value {
+    json!({
+        "apiVersion": "v1",
+        "kind": "Endpoints",
+        "metadata": {
+            "name": "kubernetes",
+            "namespace": "default",
+            "labels": {"component": "apiserver", "provider": "kubernetes"}
+        },
+        "subsets": [{
+            "addresses": [{"ip": address}],
+            "ports": [{"name": "https", "port": https_port, "protocol": "TCP"}]
+        }]
+    })
+}
+
+fn kubernetes_endpointslice_doc(address: &str, https_port: u16) -> Value {
+    json!({
+        "apiVersion": "discovery.k8s.io/v1",
+        "kind": "EndpointSlice",
+        "metadata": {
+            "name": "kubernetes",
+            "namespace": "default",
+            "labels": {"kubernetes.io/service-name": "kubernetes"}
+        },
+        "addressType": "IPv4",
+        "ports": [{"name": "https", "port": https_port, "protocol": "TCP"}],
+        "endpoints": [{
+            "addresses": [address],
+            "conditions": {"ready": true, "serving": true, "terminating": false}
+        }]
+    })
+}
+
 /// Seed the API server's `default/kubernetes` Service, Endpoints and EndpointSlice.
 /// Existing objects are left untouched so restarts and HA servers are idempotent.
 ///
@@ -59,65 +119,17 @@ pub(crate) async fn kubernetes_service(
     let address = advertise_ip.to_string();
     api.bootstrap(
         "/registry/services/default/kubernetes".into(),
-        json!({
-            "apiVersion": "v1",
-            "kind": "Service",
-            "metadata": {
-                "name": "kubernetes",
-                "namespace": "default",
-                "labels": {"component": "apiserver", "provider": "kubernetes"}
-            },
-            "spec": {
-                "clusterIP": KUBERNETES_SERVICE_IP,
-                "clusterIPs": [KUBERNETES_SERVICE_IP],
-                "ipFamilies": ["IPv4"],
-                "ipFamilyPolicy": "SingleStack",
-                "type": "ClusterIP",
-                "sessionAffinity": "None",
-                "ports": [{
-                    "name": "https",
-                    "protocol": "TCP",
-                    "port": 443,
-                    "targetPort": https_port
-                }]
-            }
-        }),
+        kubernetes_service_doc(https_port),
     )
     .await?;
     api.bootstrap(
         "/registry/endpoints/default/kubernetes".into(),
-        json!({
-            "apiVersion": "v1",
-            "kind": "Endpoints",
-            "metadata": {
-                "name": "kubernetes",
-                "namespace": "default",
-                "labels": {"component": "apiserver", "provider": "kubernetes"}
-            },
-            "subsets": [{
-                "addresses": [{"ip": address}],
-                "ports": [{"name": "https", "port": https_port, "protocol": "TCP"}]
-            }]
-        }),
+        kubernetes_endpoints_doc(&address, https_port),
     )
     .await?;
     api.bootstrap(
         "/registry/endpointslices/default/kubernetes".into(),
-        json!({
-            "apiVersion": "discovery.k8s.io/v1",
-            "kind": "EndpointSlice",
-            "metadata": {
-                "name": "kubernetes",
-                "namespace": "default",
-                "labels": {"kubernetes.io/service-name": "kubernetes"}
-            },
-            "addressType": "IPv4",
-            "ports": [{"name": "https", "port": https_port, "protocol": "TCP"}],
-            "endpoints": [{
-                "addresses": [address],
-                "conditions": {"ready": true, "serving": true, "terminating": false}
-            }]
-        }),
+        kubernetes_endpointslice_doc(&address, https_port),
     )
     .await
 }
