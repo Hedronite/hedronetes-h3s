@@ -2154,12 +2154,13 @@ mod tests {
     /// # Panics
     /// Panics when the agent TLS client or identity file cannot be built.
     fn fake_agent(dir: &Path, endpoint: &str, pki: &h3s_certs::ClusterPki) -> Agent {
-        let cert = reqwest::Certificate::from_pem(pki.ca_pem().as_bytes()).expect("fake api ca");
+        let certs =
+            reqwest::Certificate::from_pem_bundle(pki.ca_pem().as_bytes()).expect("fake api ca");
         let client = reqwest::Client::builder()
             .https_only(true)
             .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
-            .tls_certs_only([cert])
+            .tls_certs_only(certs)
             .build()
             .expect("fake api client");
         let lock = std::fs::File::create(dir.join("agent.lock")).expect("agent lock");

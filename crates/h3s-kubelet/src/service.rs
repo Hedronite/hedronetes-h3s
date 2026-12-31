@@ -662,12 +662,12 @@ mod tests {
         }
     }
     fn tls_client(pki: &h3s_certs::ClusterPki) -> Option<reqwest::Client> {
-        let cert = reqwest::Certificate::from_pem(pki.ca_pem().as_bytes()).ok()?;
+        let certs = reqwest::Certificate::from_pem_bundle(pki.ca_pem().as_bytes()).ok()?;
         reqwest::Client::builder()
             .https_only(true)
             .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
-            .tls_certs_only([cert])
+            .tls_certs_only(certs)
             .build()
             .ok()
     }
