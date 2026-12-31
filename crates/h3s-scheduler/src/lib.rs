@@ -4,7 +4,7 @@ use chrono::Utc;
 use futures_util::StreamExt;
 use k8s_openapi::api::{
     coordination::v1::Lease,
-    core::v1::{Binding, Node, Pod},
+    core::v1::{Binding, Event, Node, Pod},
 };
 use kube::{
     api::{ListParams, PostParams},
@@ -281,6 +281,49 @@ fn complete(cursor: &Option<String>, len: usize) -> Result<(), Error> {
     }
     Ok(())
 }
+fn event_timestamp() -> String {
+    Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+}
+fn pod_event(
+    pod: &Value,
+    namespace: &str,
+    name: &str,
+    event_type: &str,
+    reason: &str,
+    message: &str,
+) -> Value {
+    let now = event_timestamp();
+    let uid = pod.pointer("/metadata/uid").cloned().unwrap_or(Value::Null);
+    json!({
+        "apiVersion": "v1",
+        "kind": "Event",
+        "metadata": {"generateName": format!("{name}-"), "namespace": namespace},
+        "involvedObject": {
+            "apiVersion": "v1",
+            "kind": "Pod",
+            "name": name,
+            "namespace": namespace,
+            "uid": uid
+        },
+        "reason": reason,
+        "message": message,
+        "type": event_type,
+        "source": {"component": "h3s-scheduler"},
+        "reportingComponent": "h3s-scheduler",
+        "firstTimestamp": now,
+        "lastTimestamp": now,
+        "count": 1
+    })
+}
+fn emit_event(client: &Client, namespace: &str, value: Value) {
+    let api = Api::<Event>::namespaced(client.clone(), namespace);
+    tokio::spawn(async move {
+        if let Ok(event) = serde_json::from_value::<Event>(value) {
+            drop(api.create(&PostParams::default(), &event).await);
+        }
+    });
+}
+
 /// Build a Pod binding request from the validated Pod metadata.
 ///
 /// # Errors
@@ -406,8 +449,28 @@ async fn reconcile_pod(
     let (pod, namespace, name) = prepare_pod(objects, index)?;
     let api = Api::<Pod>::namespaced(client.clone(), &namespace);
     match placement::select(&pod, nodes, objects, leases, now) {
-        Ok(node) => accepted_binding(&api, &pod, &name, &node, objects, index).await,
-        Err(reason) => rejected_pod(&api, pod, reason).await,
+        Ok(node) => {
+            let bound = accepted_binding(&api, &pod, &name, &node, objects, index).await?;
+            if bound {
+                let message = format!("Successfully assigned {namespace}/{name} to {node}");
+                let event = pod_event(&pod, &namespace, &name, "Normal", "Scheduled", &message);
+                emit_event(client, &namespace, event);
+            }
+            Ok(bound)
+        }
+        Err(reason) => {
+            let message = format!("0/{} nodes are available: {reason}", nodes.len());
+            let event = pod_event(
+                &pod,
+                &namespace,
+                &name,
+                "Warning",
+                "FailedScheduling",
+                &message,
+            );
+            emit_event(client, &namespace, event);
+            rejected_pod(&api, pod, reason).await
+        }
     }
 }
 struct ReflectorSnapshot {
@@ -833,6 +896,7 @@ mod metric_tests {
         client: Client,
         pod: Arc<std::sync::Mutex<Value>>,
         requests: Arc<std::sync::Mutex<Vec<String>>>,
+        events: Arc<std::sync::Mutex<Vec<Value>>>,
     }
 
     /// # Panics
@@ -844,8 +908,10 @@ mod metric_tests {
         let address = listener.local_addr().unwrap();
         let pod = Arc::new(std::sync::Mutex::new(pod));
         let requests = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let events = Arc::new(std::sync::Mutex::new(Vec::new()));
         let server_pod = Arc::clone(&pod);
         let server_requests = Arc::clone(&requests);
+        let server_events = Arc::clone(&events);
         let node = Arc::new(node);
         let lease = Arc::new(lease);
         tokio::spawn(async move {
@@ -855,6 +921,7 @@ mod metric_tests {
                 };
                 let pod = Arc::clone(&server_pod);
                 let requests = Arc::clone(&server_requests);
+                let events = Arc::clone(&server_events);
                 let node = Arc::clone(&node);
                 let lease = Arc::clone(&lease);
                 tokio::spawn(async move {
@@ -885,6 +952,20 @@ mod metric_tests {
                         drop(stream.flush().await);
                         tokio::time::sleep(Duration::from_secs(5)).await;
                         return;
+                    } else if method == "POST" && path == "/api/v1/namespaces/default/events" {
+                        let failure = pod
+                            .lock()
+                            .unwrap()
+                            .pointer("/metadata/labels/event-failure")
+                            .is_some();
+                        if failure {
+                            drop(stream.write_all(b"HTTP/1.1 500 Internal Server Error\r\ncontent-type: application/json\r\ncontent-length: 17\r\nconnection: close\r\n\r\n{\"kind\":\"Status\"}").await);
+                            return;
+                        }
+                        let payload: Value =
+                            serde_json::from_str(body).unwrap_or_else(|_| json!({}));
+                        events.lock().unwrap().push(payload);
+                        json!({"apiVersion":"v1","kind":"Event","metadata":{"name":"event-1","namespace":"default"}})
                     } else if method == "GET" && path == "/api/v1/pods" {
                         let current = pod.lock().unwrap().clone();
                         json!({"apiVersion":"v1","kind":"PodList","metadata":{"resourceVersion":"1"},"items":[current]})
@@ -991,6 +1072,7 @@ mod metric_tests {
             client,
             pod,
             requests,
+            events,
         }
     }
 
@@ -1088,6 +1170,128 @@ mod metric_tests {
             pod.pointer("/status/conditions/0/reason"),
             Some(&json!("Unschedulable"))
         );
+    }
+
+    /// # Panics
+    /// Panics when events are not recorded within the deadline.
+    async fn wait_for_events(api: &FakeApi, expected: usize) -> Vec<Value> {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            let events = api.events.lock().unwrap().clone();
+            if events.len() >= expected || tokio::time::Instant::now() >= deadline {
+                return events;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    #[tokio::test]
+    /// # Panics
+    /// Panics when a scheduled event payload or emission fails.
+    async fn reconcile_once_emits_scheduled_event() {
+        let api = fake_api(
+            pending_pod_fixture(),
+            Some(node_fixture()),
+            Some(lease_fixture()),
+        )
+        .await;
+        assert_eq!(
+            reconcile_once(api.client.clone()).await.unwrap(),
+            1,
+            "one bound pod"
+        );
+        let events = wait_for_events(&api, 1).await;
+        let event = events.first().unwrap();
+        assert_eq!(event.pointer("/type"), Some(&json!("Normal")), "type");
+        assert_eq!(
+            event.pointer("/reason"),
+            Some(&json!("Scheduled")),
+            "reason"
+        );
+        assert_eq!(
+            event.pointer("/involvedObject/name"),
+            Some(&json!("worker")),
+            "involved name"
+        );
+        assert_eq!(
+            event.pointer("/involvedObject/uid"),
+            Some(&json!("pod-1")),
+            "involved uid"
+        );
+        assert_eq!(
+            event.pointer("/reportingComponent"),
+            Some(&json!("h3s-scheduler")),
+            "reporter"
+        );
+        let first = event.pointer("/firstTimestamp").and_then(Value::as_str);
+        let last = event.pointer("/lastTimestamp").and_then(Value::as_str);
+        let stamps = first.is_some_and(|v| chrono::DateTime::parse_from_rfc3339(v).is_ok())
+            && last.is_some_and(|v| chrono::DateTime::parse_from_rfc3339(v).is_ok());
+        assert!(stamps, "first and last timestamps");
+    }
+
+    #[tokio::test]
+    /// # Panics
+    /// Panics when a FailedScheduling event payload or emission fails.
+    async fn reconcile_once_emits_failed_scheduling_event() {
+        let api = fake_api(pending_pod_fixture(), None, None).await;
+        assert_eq!(
+            reconcile_once(api.client.clone()).await.unwrap(),
+            0,
+            "no placement"
+        );
+        let events = wait_for_events(&api, 1).await;
+        let event = events.first().unwrap();
+        assert_eq!(event.pointer("/type"), Some(&json!("Warning")), "type");
+        assert_eq!(
+            event.pointer("/reason"),
+            Some(&json!("FailedScheduling")),
+            "reason"
+        );
+        assert_eq!(
+            event.pointer("/source/component"),
+            Some(&json!("h3s-scheduler")),
+            "source component"
+        );
+        assert!(
+            event
+                .pointer("/message")
+                .and_then(Value::as_str)
+                .is_some_and(|m| m.contains("Unschedulable")),
+            "message"
+        );
+    }
+
+    #[tokio::test]
+    /// # Panics
+    /// Panics when an event post failure changes scheduling success.
+    async fn reconcile_once_schedules_when_event_post_fails() {
+        let mut pod = pending_pod_fixture();
+        if let Some(metadata) = pod.get_mut("metadata").and_then(Value::as_object_mut) {
+            metadata.insert("labels".into(), json!({"event-failure": "true"}));
+        }
+        let api = fake_api(pod, Some(node_fixture()), Some(lease_fixture())).await;
+        let bound = reconcile_once(api.client.clone()).await.unwrap();
+        assert_eq!(bound, 1, "binding succeeds despite event failure");
+        assert_eq!(
+            api.pod.lock().unwrap().pointer("/spec/nodeName"),
+            Some(&json!("worker")),
+            "pod remains bound"
+        );
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while !api
+            .requests
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|path| path == "POST /api/v1/namespaces/default/events")
+        {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "event post was attempted"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
