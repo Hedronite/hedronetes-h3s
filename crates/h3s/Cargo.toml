@@ -37,12 +37,14 @@ hostname = "0.4"
 time = { version = "0.3", features = ["formatting"] }
 h3s-api = { path = "../h3s-api", version = "0.17.0" }
 kube.workspace = true
+x509-parser = "0.18.1"
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["test-util"] }
 tonic = { version = "0.14.6", default-features = false, features = ["server", "router"] }
 tokio-stream = { version = "0.1", features = ["net"] }
 http = "1"
+rcgen = { version = "0.14.10", default-features = false, features = ["aws_lc_rs", "pem", "x509-parser"] }
 
 [lints]
 

@@ -8,6 +8,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 mod agent_servers;
 mod backup;
 mod cert_reload;
+mod certs_cli;
 mod config;
 mod kubeconfig;
 mod leader;
@@ -85,6 +86,8 @@ enum Command {
     Backup(BackupArgs),
     /// Restore a durable registry and server identity offline.
     Restore(RestoreArgs),
+    /// Rotate the cluster root CA offline through stage, cutover, and finalize.
+    Certs(certs_cli::CertsArgs),
 }
 #[derive(Debug, Args)]
 struct TokenArgs {
@@ -368,7 +371,8 @@ fn command_log_format(command: &Multicall) -> LogFormat {
         })
         | Multicall::RuntimeInfo(args) => args.log_format,
         Multicall::H3s(H3sCli {
-            command: Command::Token(_) | Command::Backup(_) | Command::Restore(_),
+            command:
+                Command::Token(_) | Command::Backup(_) | Command::Restore(_) | Command::Certs(_),
         }) => LogFormat::Text,
     }
 }
@@ -771,11 +775,29 @@ async fn run_command(command: Command) -> RunResult {
         Command::RuntimeInfo(args) => {
             runtime_inspect::runtime_info(&args.container_runtime_endpoint).await
         }
+        offline => run_offline_command(offline),
+    }
+}
+
+/// # Errors
+/// Returns the selected offline command's error, if any.
+fn run_offline_command(command: Command) -> RunResult {
+    match command {
         Command::Token(TokenArgs {
             command: TokenCommand::Rotate(args),
         }) => rotate_token(args),
+        other => run_offline_tail(other),
+    }
+}
+
+/// # Errors
+/// Returns the selected command's error, if any.
+fn run_offline_tail(command: Command) -> RunResult {
+    match command {
         Command::Backup(args) => backup(args),
         Command::Restore(args) => backup::restore(&args.data_dir, &args.from),
+        Command::Certs(args) => certs_cli::run(args),
+        _ => Err(input_error("unsupported offline command").into()),
     }
 }
 #[tokio::main]

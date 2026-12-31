@@ -81,6 +81,22 @@ pub(crate) fn write_kubeconfig(path: &Path, contents: &str) -> RunResult {
     write_kubeconfig_atomic(path, contents)
 }
 
+/// Atomically replace an existing private (mode `0600`) kubeconfig file.
+///
+/// # Errors
+/// Returns filesystem, permission, or write errors.
+pub(crate) fn replace_kubeconfig(path: &Path, contents: &str) -> RunResult {
+    check_regular_kubeconfig(path)?;
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let temp = write_temp_synced(parent, contents)?;
+    temp.persist(path).map_err(|error| error.error)?;
+    std::fs::File::open(parent)?.sync_all()?;
+    Ok(())
+}
+
 fn bootstrap_client_config() -> Arc<rustls::ClientConfig> {
     Arc::new(
         rustls::ClientConfig::builder()
