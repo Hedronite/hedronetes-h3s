@@ -8,6 +8,7 @@ use crate::{key, nodes, object, resources::Target, selectors::Selection, Api, Fa
 use h3s_auth::{Rbac, Request as AuthRequest, ResourceRequest, User};
 use h3s_storage::{EventKind, ListSelect, ResourceVersion, Storage, StoreKey, WatchEvent};
 use k8s_openapi::api::rbac::v1::{ClusterRole, ClusterRoleBinding, Role, RoleBinding};
+use serde::Deserialize;
 use serde_json::Value;
 use std::sync::{Arc, RwLock};
 
@@ -81,27 +82,90 @@ impl RbacCache {
         let Some((kind, namespace, name)) = rbac_key_parts(key) else {
             return true;
         };
+        let Some(item) = parse_optional_item(kind, value) else {
+            self.invalidate();
+            return false;
+        };
         let Ok(mut guard) = self.snapshot.write() else {
             return false;
         };
-        let Some(snapshot) = guard.as_ref().cloned() else {
+        let Some(existing) = guard.as_mut() else {
             return true;
         };
-        let mut next = Rbac {
-            roles: snapshot.roles.clone(),
-            cluster_roles: snapshot.cluster_roles.clone(),
-            role_bindings: snapshot.role_bindings.clone(),
-            cluster_role_bindings: snapshot.cluster_role_bindings.clone(),
-        };
-        remove_rbac_item(&mut next, kind, namespace, name);
-        if let Some(value) = value {
-            if !insert_rbac_item(&mut next, kind, value) {
-                *guard = None;
-                return false;
-            }
-        }
-        *guard = Some(Arc::new(next));
+        update_cached_rbac(existing, kind, namespace, name, item);
         true
+    }
+}
+
+enum RbacItem {
+    Role(Role),
+    RoleBinding(RoleBinding),
+    ClusterRole(ClusterRole),
+    ClusterRoleBinding(ClusterRoleBinding),
+}
+
+fn parse_optional_item(kind: &str, value: Option<&Value>) -> Option<Option<RbacItem>> {
+    match value {
+        Some(value) => parse_rbac_item(kind, value).ok().map(Some),
+        None => Some(None),
+    }
+}
+
+/// # Errors
+/// Returns a deserialization error when the item does not match its RBAC kind.
+fn parse_rbac_item(kind: &str, value: &Value) -> std::result::Result<RbacItem, serde_json::Error> {
+    match kind {
+        "roles" => Role::deserialize(value).map(RbacItem::Role),
+        "rolebindings" => RoleBinding::deserialize(value).map(RbacItem::RoleBinding),
+        "clusterroles" => ClusterRole::deserialize(value).map(RbacItem::ClusterRole),
+        _ => ClusterRoleBinding::deserialize(value).map(RbacItem::ClusterRoleBinding),
+    }
+}
+
+fn clone_rbac(snapshot: &Rbac) -> Rbac {
+    Rbac {
+        roles: snapshot.roles.clone(),
+        cluster_roles: snapshot.cluster_roles.clone(),
+        role_bindings: snapshot.role_bindings.clone(),
+        cluster_role_bindings: snapshot.cluster_role_bindings.clone(),
+    }
+}
+
+fn update_cached_rbac(
+    existing: &mut Arc<Rbac>,
+    kind: &str,
+    namespace: Option<&str>,
+    name: &str,
+    item: Option<RbacItem>,
+) {
+    if let Some(snapshot) = Arc::get_mut(existing) {
+        replace_rbac_item(snapshot, kind, namespace, name, item);
+        return;
+    }
+    let mut next = clone_rbac(existing);
+    replace_rbac_item(&mut next, kind, namespace, name, item);
+    *existing = Arc::new(next);
+}
+
+fn replace_rbac_item(
+    rbac: &mut Rbac,
+    kind: &str,
+    namespace: Option<&str>,
+    name: &str,
+    item: Option<RbacItem>,
+) {
+    remove_rbac_item(rbac, kind, namespace, name);
+    if let Some(item) = item {
+        push_rbac_item(rbac, item);
+    }
+}
+
+fn push_rbac_item(rbac: &mut Rbac, item: RbacItem) {
+    match item {
+        RbacItem::Role(role) => rbac.roles.push(role),
+        RbacItem::RoleBinding(binding) => rbac.role_bindings.push(binding),
+        RbacItem::ClusterRole(role) => rbac.cluster_roles.push(role),
+        RbacItem::ClusterRoleBinding(binding) => rbac.cluster_role_bindings.push(binding),
     }
 }
 
@@ -138,20 +202,9 @@ fn remove_rbac_item(rbac: &mut Rbac, kind: &str, namespace: Option<&str>, name: 
 }
 
 fn insert_rbac_item(rbac: &mut Rbac, kind: &str, value: &Value) -> bool {
-    match kind {
-        "roles" => serde_json::from_value::<Role>(value.clone())
-            .map(|role| rbac.roles.push(role))
-            .is_ok(),
-        "rolebindings" => serde_json::from_value::<RoleBinding>(value.clone())
-            .map(|binding| rbac.role_bindings.push(binding))
-            .is_ok(),
-        "clusterroles" => serde_json::from_value::<ClusterRole>(value.clone())
-            .map(|role| rbac.cluster_roles.push(role))
-            .is_ok(),
-        _ => serde_json::from_value::<ClusterRoleBinding>(value.clone())
-            .map(|binding| rbac.cluster_role_bindings.push(binding))
-            .is_ok(),
-    }
+    parse_rbac_item(kind, value)
+        .map(|item| push_rbac_item(rbac, item))
+        .is_ok()
 }
 
 /// # Errors
@@ -755,6 +808,166 @@ mod tests {
             None => format!("/registry/{kind}/{name}"),
         };
         cache.apply_local(&StoreKey::new(key).unwrap(), value)
+    }
+
+    /// # Panics
+    /// Panics when an uncontended RBAC change replaces the cached Arc or misses the update.
+    #[test]
+    fn apply_change_mutates_in_place_when_uncontended() {
+        let cache = RbacCache::empty();
+        cache.replace(Rbac::default());
+        let before = {
+            let guard = cache.snapshot.read().unwrap();
+            Arc::as_ptr(guard.as_ref().unwrap())
+        };
+        let role = rbac_json("roles", Some("team-a"), "reader");
+        assert!(apply_local_item(
+            &cache,
+            "roles",
+            Some("team-a"),
+            "reader",
+            Some(&role)
+        ));
+        let after = {
+            let guard = cache.snapshot.read().unwrap();
+            Arc::as_ptr(guard.as_ref().unwrap())
+        };
+        assert_eq!(before, after, "uncontended update keeps the snapshot Arc");
+        let snapshot = cache.snapshot().unwrap();
+        assert_eq!(snapshot.roles.len(), 1);
+        assert_eq!(
+            snapshot
+                .roles
+                .first()
+                .and_then(|role| role.metadata.name.as_deref()),
+            Some("reader")
+        );
+    }
+
+    /// # Panics
+    /// Panics when a held RBAC snapshot is mutated or copy-on-write loses the update.
+    #[test]
+    fn apply_change_uses_cow_when_snapshot_is_shared() {
+        let cache = RbacCache::empty();
+        cache.replace(Rbac::default());
+        let role = rbac_json("roles", Some("team-a"), "reader");
+        assert!(apply_local_item(
+            &cache,
+            "roles",
+            Some("team-a"),
+            "reader",
+            Some(&role)
+        ));
+        let held = cache.snapshot().unwrap();
+        let held_ptr = Arc::as_ptr(&held);
+        let updated = json!({"apiVersion":"rbac.authorization.k8s.io/v1","kind":"Role","metadata":{"name":"reader","namespace":"team-a"},"rules":[{"apiGroups":[""],"resources":["pods"],"verbs":["get"]}]});
+        assert!(apply_local_item(
+            &cache,
+            "roles",
+            Some("team-a"),
+            "reader",
+            Some(&updated)
+        ));
+        let current = cache.snapshot().unwrap();
+        assert_ne!(Arc::as_ptr(&current), held_ptr, "shared snapshot copied");
+        assert_eq!(
+            held.roles
+                .first()
+                .and_then(|role| role.rules.as_ref())
+                .map_or(0, Vec::len),
+            0,
+            "held snapshot stays immutable"
+        );
+        assert_eq!(
+            current
+                .roles
+                .first()
+                .and_then(|role| role.rules.as_ref())
+                .map_or(0, Vec::len),
+            1
+        );
+    }
+
+    /// # Panics
+    /// Panics when copy-on-write drops unrelated roles or binding collections.
+    #[test]
+    fn cow_fallback_preserves_all_unrelated_rbac_collections() {
+        let cache = RbacCache::empty();
+        cache.replace(Rbac::default());
+        for (kind, namespace, name) in [
+            ("roles", Some("team-a"), "reader"),
+            ("roles", Some("team-b"), "other"),
+            ("rolebindings", Some("team-a"), "bind"),
+            ("clusterroles", None, "cr"),
+            ("clusterrolebindings", None, "crb"),
+        ] {
+            let value = rbac_json(kind, namespace, name);
+            assert!(apply_local_item(
+                &cache,
+                kind,
+                namespace,
+                name,
+                Some(&value)
+            ));
+        }
+        let held = cache.snapshot().unwrap();
+        let updated = json!({"apiVersion":"rbac.authorization.k8s.io/v1","kind":"Role","metadata":{"name":"reader","namespace":"team-a"},"rules":[{"apiGroups":[""],"resources":["pods"],"verbs":["get"]}]});
+        assert!(apply_local_item(
+            &cache,
+            "roles",
+            Some("team-a"),
+            "reader",
+            Some(&updated)
+        ));
+        let current = cache.snapshot().unwrap();
+        assert_ne!(Arc::as_ptr(&current), Arc::as_ptr(&held));
+        assert_eq!(current.roles.len(), 2);
+        assert_eq!(current.role_bindings.len(), 1);
+        assert_eq!(current.cluster_roles.len(), 1);
+        assert_eq!(current.cluster_role_bindings.len(), 1);
+        assert!(current
+            .roles
+            .iter()
+            .any(|role| role.metadata.name.as_deref() == Some("other")));
+        assert_eq!(held.roles.len(), 2);
+    }
+
+    /// # Panics
+    /// Panics when invalid RBAC JSON fails open or partially mutates the cache.
+    #[test]
+    fn invalid_rbac_json_fails_closed_without_partial_mutation() {
+        let cache = RbacCache::empty();
+        cache.replace(Rbac::default());
+        let valid = rbac_json("roles", Some("team-a"), "reader");
+        assert!(apply_local_item(
+            &cache,
+            "roles",
+            Some("team-a"),
+            "reader",
+            Some(&valid)
+        ));
+        let invalid = json!({"apiVersion":"rbac.authorization.k8s.io/v1","kind":"Role","metadata":{"name":"bad","namespace":"team-a"},"rules":"not-an-array"});
+        assert!(!apply_local_item(
+            &cache,
+            "roles",
+            Some("team-a"),
+            "bad",
+            Some(&invalid)
+        ));
+        let error = cache.snapshot().err().unwrap();
+        assert_eq!(error.code, 503);
+        assert_eq!(error.reason, "ServiceUnavailable");
+        assert!(apply_local_item(
+            &cache,
+            "roles",
+            Some("team-a"),
+            "reader",
+            Some(&valid)
+        ));
+        assert!(
+            cache.snapshot().is_err(),
+            "invalid change keeps cache closed"
+        );
     }
 
     /// # Panics
