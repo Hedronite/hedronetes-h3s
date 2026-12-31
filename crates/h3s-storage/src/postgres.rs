@@ -27,12 +27,28 @@ use crate::{
     StoreKey, StoredObject, Unsealed, WatchEvent, WatchSelect, WatchStream,
 };
 
-const POOL_SIZE: usize = 4;
-const HUB_CAPACITY: usize = 1024;
+const POOL_SIZE: usize = 8;
+const HUB_CAPACITY: usize = 2048;
 const WATCH_SAFETY_POLL: Duration = Duration::from_secs(3);
 const LISTEN_CHANNEL: &str = "h3s_registry";
 const LISTEN_SQL: &str = "LISTEN h3s_registry";
 const LISTEN_REVISION_SQL: &str = "SELECT revision FROM registry_meta WHERE singleton";
+const COMPACT_VERSIONS_SQL: &str = "
+DELETE FROM registry_versions
+WHERE revision <= $1
+  AND revision NOT IN (
+    SELECT latest.revision
+    FROM registry_versions AS latest
+    JOIN (
+      SELECT key, MAX(revision) AS max_rev
+      FROM registry_versions
+      WHERE revision <= $1
+      GROUP BY key
+    ) AS per_key
+      ON latest.key = per_key.key AND latest.revision = per_key.max_rev
+    WHERE latest.kind <> 2
+  )";
+const COMPACT_CURRENT_SQL: &str = "DELETE FROM registry_current WHERE kind = 2 AND revision <= $1";
 
 const SCHEMA_TABLES: &str = "
 CREATE TABLE IF NOT EXISTS registry_meta (
@@ -498,12 +514,8 @@ macro_rules! impl_pg_read {
                 Ok(())
             }
             async fn compact_delete(&self, revision: i64) -> Result<()> {
-                pg_execute(
-                    self,
-                    "DELETE FROM registry_versions WHERE revision < $1 AND revision NOT IN (SELECT max(revision) FROM registry_versions WHERE revision <= $1 GROUP BY key)",
-                    &[p_i64(revision)],
-                )
-                .await?;
+                pg_execute(self, COMPACT_VERSIONS_SQL, &[p_i64(revision)]).await?;
+                pg_execute(self, COMPACT_CURRENT_SQL, &[p_i64(revision)]).await?;
                 Ok(())
             }
             async fn set_compacted(&self, revision: i64) -> Result<()> {
@@ -2017,6 +2029,20 @@ mod unit_tests {
         assert!(log
             .first()
             .is_some_and(|line| line.contains("CREATE TABLE IF NOT EXISTS registry_meta")));
+    }
+
+    #[test]
+    /// # Panics
+    /// Panics when tombstone compaction SQL or pool/watch headroom constants drift.
+    fn tombstone_compaction_sql_and_pool_capacity_match_contract() {
+        assert_eq!(POOL_SIZE, 8);
+        assert_eq!(HUB_CAPACITY, 2048);
+        assert!(COMPACT_VERSIONS_SQL.contains("revision <= $1"));
+        assert!(COMPACT_VERSIONS_SQL.contains("MAX(revision) AS max_rev"));
+        assert!(COMPACT_VERSIONS_SQL.contains("latest.kind <> 2"));
+        assert!(COMPACT_VERSIONS_SQL.contains("latest.key = per_key.key"));
+        assert!(COMPACT_CURRENT_SQL.contains("DELETE FROM registry_current WHERE kind = 2"));
+        assert!(COMPACT_CURRENT_SQL.contains("revision <= $1"));
     }
 
     #[tokio::test]

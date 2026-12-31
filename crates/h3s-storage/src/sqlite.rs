@@ -39,8 +39,24 @@ impl fmt::Debug for SqliteStore {
 }
 
 const READER_POOL_SIZE: usize = 4;
-const HUB_CAPACITY: usize = 1024;
+const HUB_CAPACITY: usize = 2048;
 const WATCH_SAFETY_POLL: Duration = Duration::from_secs(3);
+const COMPACT_VERSIONS_SQL: &str = "
+DELETE FROM registry_versions
+WHERE revision <= ?1
+  AND revision NOT IN (
+    SELECT latest.revision
+    FROM registry_versions AS latest
+    JOIN (
+      SELECT key, MAX(revision) AS max_rev
+      FROM registry_versions
+      WHERE revision <= ?1
+      GROUP BY key
+    ) AS per_key
+      ON latest.key = per_key.key AND latest.revision = per_key.max_rev
+    WHERE latest.kind <> 2
+  )";
+const COMPACT_CURRENT_SQL: &str = "DELETE FROM registry_current WHERE kind = 2 AND revision <= ?1";
 const APPLICATION_ID: i64 = 0x4833_5331;
 const SCHEMA_V2: &str = "
 CREATE TABLE IF NOT EXISTS registry_meta (
@@ -1093,6 +1109,55 @@ fn lease_ttl_ms(ttl: Duration) -> Result<i64> {
     Ok(ttl_ms)
 }
 
+/// # Errors
+fn compact_write(connection: &mut Connection, rev: ResourceVersion) -> Result<bool> {
+    let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let changed = compact_transaction(&tx, rev)?;
+    if changed {
+        tx.commit()?;
+    }
+    Ok(changed)
+}
+
+/// # Errors
+fn compact_transaction(tx: &Transaction<'_>, rev: ResourceVersion) -> Result<bool> {
+    if !compact_allowed(tx, rev)? {
+        return Ok(false);
+    }
+    let revision = revision_i64(rev)?;
+    apply_compaction_rows(tx, revision)?;
+    Ok(true)
+}
+
+/// # Errors
+fn apply_compaction_rows(tx: &Transaction<'_>, revision: i64) -> Result<()> {
+    purge_compacted_rows(tx, revision)?;
+    tx.execute(
+        "UPDATE registry_meta SET compacted=?1 WHERE singleton=1",
+        [revision],
+    )?;
+    Ok(())
+}
+
+/// # Errors
+fn compact_allowed(tx: &Transaction<'_>, rev: ResourceVersion) -> Result<bool> {
+    let (current, floor) = head(tx)?;
+    if rev > current {
+        return Err(Error::FutureRevision {
+            requested: rev,
+            current,
+        });
+    }
+    Ok(rev > floor)
+}
+
+/// # Errors
+fn purge_compacted_rows(tx: &Transaction<'_>, revision: i64) -> Result<()> {
+    tx.execute(COMPACT_VERSIONS_SQL, [revision])?;
+    tx.execute(COMPACT_CURRENT_SQL, [revision])?;
+    Ok(())
+}
+
 #[async_trait]
 impl Storage for SqliteStore {
     async fn get(&self, key: &StoreKey) -> Result<Option<StoredObject>> {
@@ -1183,30 +1248,7 @@ impl Storage for SqliteStore {
 
     async fn compact(&self, rev: ResourceVersion) -> Result<()> {
         let changed = self
-            .write(move |connection| {
-                let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-                let (current, floor) = head(&tx)?;
-                if rev > current {
-                    return Err(Error::FutureRevision {
-                        requested: rev,
-                        current,
-                    });
-                }
-                if rev <= floor {
-                    return Ok(false);
-                }
-                tx.execute(
-                    "DELETE FROM registry_versions WHERE revision<?1 AND revision NOT IN
-                (SELECT MAX(revision) FROM registry_versions WHERE revision<=?1 GROUP BY key)",
-                    [revision_i64(rev)?],
-                )?;
-                tx.execute(
-                    "UPDATE registry_meta SET compacted=?1 WHERE singleton=1",
-                    [revision_i64(rev)?],
-                )?;
-                tx.commit()?;
-                Ok(true)
-            })
+            .write(move |connection| compact_write(connection, rev))
             .await?;
         if changed {
             self.hub.set_floor(rev).await;
@@ -1336,6 +1378,281 @@ mod tests {
             value: value.as_bytes().to_vec(),
             revision: 0,
         }
+    }
+
+    struct ChurnSeed {
+        store: SqliteStore,
+        floor: ResourceVersion,
+        active: StoreKey,
+        updated: StoreKey,
+        recreated: StoreKey,
+    }
+
+    /// # Panics
+    /// Panics when the churn fixture cannot create, update, or delete keys.
+    async fn seed_churn_store() -> ChurnSeed {
+        let store = SqliteStore::open(":memory:").await.expect("store");
+        let prefix = "/registry/pods/default/";
+        seed_churn_keys(&store).await;
+        let active = StoreKey::new(format!("{prefix}active")).expect("active key");
+        let a1 = store
+            .create(object(active.as_str(), "active-v1"))
+            .await
+            .expect("active create");
+        store
+            .update(object(active.as_str(), "active-v2"), a1.revision)
+            .await
+            .expect("active update");
+        let updated = StoreKey::new(format!("{prefix}updated")).expect("updated key");
+        let u1 = store
+            .create(object(updated.as_str(), "u1"))
+            .await
+            .expect("updated create");
+        store
+            .update(object(updated.as_str(), "u2"), u1.revision)
+            .await
+            .expect("updated update");
+        let recreated = StoreKey::new(format!("{prefix}recreated")).expect("recreated key");
+        let r1 = store
+            .create(object(recreated.as_str(), "old"))
+            .await
+            .expect("recreated create");
+        store
+            .delete(&recreated, r1.revision)
+            .await
+            .expect("recreated delete");
+        let floor = r1.revision + 1;
+        ChurnSeed {
+            store,
+            floor,
+            active,
+            updated,
+            recreated,
+        }
+    }
+
+    /// # Panics
+    /// Panics when the 200 churn keys cannot be created and deleted.
+    async fn seed_churn_keys(store: &SqliteStore) {
+        let prefix = "/registry/pods/default/";
+        for index in 0..200 {
+            let key = StoreKey::new(format!("{prefix}churn-{index}")).expect("churn key");
+            let created = store
+                .create(object(key.as_str(), "payload"))
+                .await
+                .expect("churn create");
+            store
+                .delete(&key, created.revision)
+                .await
+                .expect("churn delete");
+        }
+    }
+
+    /// # Panics
+    /// Panics when tombstone or churn rows remain after compaction.
+    fn assert_tombstones_purged(seed: &ChurnSeed) {
+        let writer = seed.store.writer.lock().expect("writer");
+        let floor = revision_i64(seed.floor).expect("floor");
+        let count = |sql: &str| -> i64 {
+            writer
+                .query_row(sql, [floor], |row| row.get(0))
+                .expect("count")
+        };
+        assert_eq!(
+            count("SELECT count(*) FROM registry_versions WHERE kind=2 AND revision<=?1"),
+            0,
+            "version tombstones <= floor"
+        );
+        let churn: i64 = writer
+            .query_row(
+                "SELECT count(*) FROM registry_versions WHERE key LIKE '/registry/pods/default/churn-%'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("churn count");
+        assert_eq!(churn, 0, "all churn rows deleted");
+        assert_eq!(
+            count("SELECT count(*) FROM registry_current WHERE kind=2 AND revision<=?1"),
+            0,
+            "current tombstones <= floor"
+        );
+        let recreated: i64 = writer
+            .query_row(
+                "SELECT count(*) FROM registry_current WHERE key=?1",
+                [seed.recreated.as_str()],
+                |row| row.get(0),
+            )
+            .expect("recreated count");
+        assert_eq!(recreated, 0, "deleted key purged from current");
+    }
+
+    fn object_value(list: &ObjectList, key: &StoreKey) -> Option<Vec<u8>> {
+        list.items
+            .iter()
+            .find(|item| &item.key == key)
+            .map(|item| item.value.clone())
+    }
+
+    /// # Panics
+    /// Panics when current reads or lists do not match the recreated and updated keys.
+    async fn assert_current_views(seed: &ChurnSeed) {
+        let active = seed
+            .store
+            .get(&seed.active)
+            .await
+            .expect("get active")
+            .expect("active object");
+        assert_eq!(active.value, b"active-v3");
+        let updated = seed
+            .store
+            .get(&seed.updated)
+            .await
+            .expect("get updated")
+            .expect("updated object");
+        assert_eq!(updated.value, b"u2");
+        let recreated = seed
+            .store
+            .get(&seed.recreated)
+            .await
+            .expect("get recreated")
+            .expect("recreated object");
+        assert_eq!(recreated.value, b"reborn");
+        let churn = StoreKey::new("/registry/pods/default/churn-0").expect("churn key");
+        assert!(seed.store.get(&churn).await.expect("get churn").is_none());
+        let current = seed
+            .store
+            .list(ListSelect::new("/registry/pods/default/"))
+            .await
+            .expect("current list");
+        assert_eq!(
+            object_value(&current, &seed.active),
+            Some(b"active-v3".to_vec())
+        );
+        assert_eq!(object_value(&current, &seed.updated), Some(b"u2".to_vec()));
+        assert_eq!(
+            object_value(&current, &seed.recreated),
+            Some(b"reborn".to_vec())
+        );
+    }
+
+    /// # Panics
+    /// Panics when the compacted revision view resurrects a deleted key or loses history.
+    async fn assert_floor_views(seed: &ChurnSeed) {
+        let mut select = ListSelect::new("/registry/pods/default/");
+        select.at_revision = Some(seed.floor);
+        let floor_view = seed.store.list(select).await.expect("floor list");
+        assert_eq!(
+            object_value(&floor_view, &seed.active),
+            Some(b"active-v2".to_vec())
+        );
+        assert_eq!(
+            object_value(&floor_view, &seed.updated),
+            Some(b"u2".to_vec())
+        );
+        assert_eq!(object_value(&floor_view, &seed.recreated), None);
+    }
+
+    /// # Panics
+    /// Panics when watching from the floor misses or corrupts subsequent events.
+    async fn assert_watch_events(watch: &mut WatchStream, first_rev: ResourceVersion) {
+        use futures_util::StreamExt;
+        let first = tokio::time::timeout(Duration::from_millis(500), watch.next())
+            .await
+            .expect("watch timeout")
+            .expect("watch item")
+            .expect("watch event");
+        assert_eq!(first.revision, first_rev);
+        assert_eq!(first.kind, EventKind::Added);
+        assert_eq!(
+            first.object.as_ref().map(|o| o.value.clone()),
+            Some(b"reborn".to_vec())
+        );
+        let second = tokio::time::timeout(Duration::from_millis(500), watch.next())
+            .await
+            .expect("watch timeout")
+            .expect("watch item")
+            .expect("watch event");
+        assert_eq!(second.revision, first_rev + 1);
+        assert_eq!(second.kind, EventKind::Modified);
+        assert_eq!(
+            second.object.as_ref().map(|o| o.value.clone()),
+            Some(b"active-v3".to_vec())
+        );
+    }
+
+    /// # Panics
+    /// Panics when compaction retains tombstones, resurrects deleted keys, or breaks watches.
+    #[tokio::test]
+    async fn sqlite_churn_compaction_purges_tombstones_and_preserves_active_history() {
+        let seed = seed_churn_store().await;
+        seed.store.compact(seed.floor).await.expect("compact");
+        assert_tombstones_purged(&seed);
+        let below = seed
+            .store
+            .watch(WatchSelect::new("/registry/pods/", Some(seed.floor - 1)))
+            .await;
+        assert!(matches!(
+            below,
+            Err(Error::Compacted { requested, floor })
+                if requested == seed.floor - 1 && floor == seed.floor
+        ));
+        let mut watch = seed
+            .store
+            .watch(WatchSelect::new("/registry/pods/", Some(seed.floor)))
+            .await
+            .expect("watch at floor");
+        let reborn = seed
+            .store
+            .create(object(seed.recreated.as_str(), "reborn"))
+            .await
+            .expect("recreated create");
+        assert_eq!(reborn.revision, seed.floor + 1);
+        let active = seed
+            .store
+            .get(&seed.active)
+            .await
+            .expect("active get")
+            .expect("active");
+        seed.store
+            .update(object(seed.active.as_str(), "active-v3"), active.revision)
+            .await
+            .expect("active update");
+        assert_current_views(&seed).await;
+        assert_floor_views(&seed).await;
+        assert_watch_events(&mut watch, reborn.revision).await;
+    }
+
+    /// # Panics
+    /// Panics when SQLite watch ring capacity does not match the 50-node headroom contract.
+    #[test]
+    fn hub_capacity_matches_headroom_contract() {
+        assert_eq!(HUB_CAPACITY, 2048);
+    }
+
+    /// # Panics
+    /// Panics when compact skips the floor incorrectly or accepts a future revision.
+    #[tokio::test]
+    async fn compact_rejects_future_and_skips_already_compacted_floor() {
+        let store = SqliteStore::open(":memory:").await.expect("store");
+        let created = store
+            .create(object("/registry/pods/default/a", "one"))
+            .await
+            .expect("create");
+        assert!(matches!(
+            store.compact(created.revision + 5).await,
+            Err(Error::FutureRevision { .. })
+        ));
+        store
+            .compact(created.revision)
+            .await
+            .expect("compact floor");
+        store
+            .compact(created.revision)
+            .await
+            .expect("skip repeat floor");
+        let mut writer = store.writer.lock().expect("writer");
+        let tx = writer.transaction().expect("tx");
+        assert!(!compact_allowed(&tx, created.revision).expect("allowed"));
     }
 
     /// # Panics
