@@ -5,9 +5,17 @@ use h3s_cri::v1::KeyValue;
 use reqwest::Method;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
-use std::{collections::BTreeMap, time::Duration};
-const INPUT_REFRESH: Duration = Duration::from_secs(300);
-const TOKEN_REFRESH: Duration = Duration::from_secs(2400);
+use std::collections::BTreeMap;
+#[derive(Clone, Copy)]
+pub(super) struct InputScope<'a> {
+    pub(super) key: &'a str,
+    pub(super) pod_uid: &'a str,
+}
+impl<'a> InputScope<'a> {
+    pub(super) fn new(key: &'a str, pod_uid: &'a str) -> Self {
+        Self { key, pod_uid }
+    }
+}
 trait ValueAt {
     fn at(&self, key: &str) -> &Value;
 }
@@ -20,19 +28,20 @@ pub(super) struct DataSpec<'a> {
     pub(super) namespace: &'a str,
     pub(super) kind: &'a str,
     pub(super) name: &'a str,
-    pub(super) scope: &'a str,
+    pub(super) scope: InputScope<'a>,
     pub(super) optional: bool,
     pub(super) binary: bool,
 }
 fn cached_path(agent: &Agent, key: &str) -> Option<String> {
-    let cached = agent.cached_input(key, INPUT_REFRESH)?;
+    let cached = agent.cached_input(key, crate::INPUT_CACHE_TTL)?;
     cached
         .get("path")
         .and_then(|value| std::str::from_utf8(value).ok())
         .map(str::to_owned)
 }
-fn store_path(agent: &Agent, key: String, path: &str) {
+fn store_path(agent: &Agent, scope: InputScope<'_>, key: String, path: &str) {
     agent.store_input(
+        scope.pod_uid,
         key,
         BTreeMap::from([("path".to_owned(), path.as_bytes().to_vec())]),
     );
@@ -54,7 +63,7 @@ fn validate_data_spec(spec: &DataSpec<'_>) -> Result<()> {
 fn data_key(spec: &DataSpec<'_>) -> String {
     format!(
         "{}:{}:{}:{}:{}:{}",
-        spec.scope, spec.namespace, spec.kind, spec.name, spec.optional, spec.binary
+        spec.scope.key, spec.namespace, spec.kind, spec.name, spec.optional, spec.binary
     )
 }
 fn optional_missing(code: u16, optional: bool) -> Option<BTreeMap<String, Vec<u8>>> {
@@ -84,14 +93,14 @@ async fn fetch_data(
     }
     ensure_data_success(code)?;
     let decoded = decode_data(&v, spec.kind == "secrets", spec.binary)?;
-    agent.store_input(key, decoded.clone());
+    agent.store_input(spec.scope.pod_uid, key, decoded.clone());
     Ok(decoded)
 }
 /// # Errors
 pub(super) async fn data(agent: &Agent, spec: DataSpec<'_>) -> Result<BTreeMap<String, Vec<u8>>> {
     validate_data_spec(&spec)?;
     let key = data_key(&spec);
-    if let Some(cached) = agent.cached_input(&key, INPUT_REFRESH) {
+    if let Some(cached) = agent.cached_input(&key, crate::INPUT_CACHE_TTL) {
         return Ok(cached);
     }
     fetch_data(agent, &spec, key).await
@@ -158,23 +167,34 @@ async fn local_volume(agent: &Agent, volume_name: &str) -> Result<Value> {
     Ok(volume)
 }
 /// # Errors
-async fn fetch_claim_path(agent: &Agent, ns: &str, claim: &str, key: &str) -> Result<String> {
+async fn fetch_claim_path(
+    agent: &Agent,
+    ns: &str,
+    claim: &str,
+    key: &str,
+    scope: InputScope<'_>,
+) -> Result<String> {
     let volume_name = bound_volume(agent, ns, claim).await?;
     let volume = local_volume(agent, &volume_name).await?;
     let path = local_volume_path(&volume)?;
-    store_path(agent, key.to_owned(), &path);
+    store_path(agent, scope, key.to_owned(), &path);
     Ok(path)
 }
 /// The local directory a bound claim's volume publishes. Only the API's own
 /// local-path provisioner publishes one, so an unbound claim fails here.
 /// # Errors
-pub(super) async fn claim(agent: &Agent, ns: &str, claim: &str, scope: &str) -> Result<String> {
+pub(super) async fn claim(
+    agent: &Agent,
+    ns: &str,
+    claim: &str,
+    scope: InputScope<'_>,
+) -> Result<String> {
     ensure_claim_ref(ns, claim)?;
-    let key = format!("{scope}:claim:{ns}:{claim}");
+    let key = format!("{}:claim:{ns}:{claim}", scope.key);
     if let Some(path) = cached_path(agent, &key) {
         return Ok(path);
     }
-    fetch_claim_path(agent, ns, claim, &key).await
+    fetch_claim_path(agent, ns, claim, &key, scope).await
 }
 
 /// Build a TokenRequest body; omitted audiences let Kubernetes/GKE use its
@@ -217,7 +237,7 @@ pub(super) async fn token(
         return Err(invalid("invalid token subject"));
     }
     let key = format!("{ns}:{account}:{pod_name}:{uid}:{:?}", agent.token_audience);
-    if let Some(token) = agent.cached_token(&key, TOKEN_REFRESH) {
+    if let Some(token) = agent.cached_token(&key, crate::TOKEN_CACHE_TTL) {
         return Ok(token);
     }
     let body = token_request_body(agent, pod_name, uid);
@@ -238,7 +258,7 @@ pub(super) async fn token(
         .filter(|t| !t.is_empty())
         .map(str::to_owned)
         .ok_or_else(|| invalid("the API returned no token"))?;
-    agent.store_token(key, token.clone());
+    agent.store_token(uid, key, token.clone());
     Ok(token)
 }
 /// # Errors
@@ -331,7 +351,7 @@ fn env_ref(source: &Value) -> Result<(&'static str, &'static str)> {
 /// # Errors
 async fn env_data(
     agent: &Agent,
-    context: (&str, &str),
+    context: (&str, InputScope<'_>),
     source: &Value,
     key: &str,
     kind: &str,
@@ -368,7 +388,7 @@ fn apply_env_values(
 /// # Errors
 async fn env_source(
     agent: &Agent,
-    context: (&str, &str),
+    context: (&str, InputScope<'_>),
     source: &Value,
     vars: &mut BTreeMap<String, String>,
 ) -> Result<()> {
@@ -449,7 +469,7 @@ fn key_value(source: &Value, mut values: BTreeMap<String, Vec<u8>>) -> Result<Op
 /// # Errors
 async fn key_ref_value(
     agent: &Agent,
-    context: (&str, &str),
+    context: (&str, InputScope<'_>),
     source: &Value,
 ) -> Result<Option<String>> {
     let (item, kind) = key_ref(source)?;
@@ -473,7 +493,7 @@ async fn key_ref_value(
 async fn value_source(
     agent: &Agent,
     pod: &Value,
-    context: (&str, &str),
+    context: (&str, InputScope<'_>),
     source: &Value,
 ) -> Result<Option<String>> {
     pod::fields(source, &["configMapKeyRef", "secretKeyRef", "fieldRef"])?;
@@ -517,7 +537,7 @@ fn check_env_nul(value: String) -> Result<String> {
 async fn entry_value(
     agent: &Agent,
     pod: &Value,
-    context: (&str, &str),
+    context: (&str, InputScope<'_>),
     vars: &BTreeMap<String, String>,
     e: &Value,
 ) -> Result<Option<String>> {
@@ -530,7 +550,7 @@ async fn entry_value(
 async fn env_entry(
     agent: &Agent,
     pod: &Value,
-    context: (&str, &str),
+    context: (&str, InputScope<'_>),
     vars: &BTreeMap<String, String>,
     e: &Value,
 ) -> Result<Option<(String, String)>> {
@@ -555,19 +575,51 @@ fn inject_kubernetes_service_env(p: &Value, vars: &mut BTreeMap<String, String>)
     }
 }
 /// # Errors
-pub async fn env(agent: &Agent, p: &Value, c: &Value) -> Result<Vec<KeyValue>> {
+fn env_context<'a>(p: &'a Value, scope_key: &'a str) -> Result<(&'a str, InputScope<'a>)> {
     let ns = pod::text(p.at("metadata"), "namespace")?;
-    let scope = input_scope(p)?;
-    let context = (ns, scope.as_str());
-    let mut vars = BTreeMap::new();
-    for source in c.at("envFrom").as_array().into_iter().flatten() {
-        env_source(agent, context, source, &mut vars).await?;
+    let pod_uid = pod::text(p.at("metadata"), "uid")?;
+    Ok((
+        ns,
+        InputScope {
+            key: scope_key,
+            pod_uid,
+        },
+    ))
+}
+/// # Errors
+async fn env_from_sources(
+    agent: &Agent,
+    context: (&str, InputScope<'_>),
+    sources: &Value,
+    vars: &mut BTreeMap<String, String>,
+) -> Result<()> {
+    for source in sources.as_array().into_iter().flatten() {
+        env_source(agent, context, source, vars).await?;
     }
-    for e in c.at("env").as_array().into_iter().flatten() {
-        if let Some((name, value)) = env_entry(agent, p, context, &vars, e).await? {
+    Ok(())
+}
+/// # Errors
+async fn env_entries(
+    agent: &Agent,
+    pod: &Value,
+    context: (&str, InputScope<'_>),
+    entries: &Value,
+    vars: &mut BTreeMap<String, String>,
+) -> Result<()> {
+    for e in entries.as_array().into_iter().flatten() {
+        if let Some((name, value)) = env_entry(agent, pod, context, vars, e).await? {
             vars.insert(name, value);
         }
     }
+    Ok(())
+}
+/// # Errors
+pub(super) async fn env(agent: &Agent, p: &Value, c: &Value) -> Result<Vec<KeyValue>> {
+    let scope_key = input_scope(p)?;
+    let context = env_context(p, &scope_key)?;
+    let mut vars = BTreeMap::new();
+    env_from_sources(agent, context, c.at("envFrom"), &mut vars).await?;
+    env_entries(agent, p, context, c.at("env"), &mut vars).await?;
     inject_kubernetes_service_env(p, &mut vars);
     Ok(vars
         .into_iter()
@@ -712,7 +764,7 @@ mod tests {
             namespace: "default",
             kind: "configmaps",
             name: "good",
-            scope: "scope",
+            scope: InputScope::new("scope", "uid"),
             optional: false,
             binary: false,
         };
@@ -727,7 +779,12 @@ mod tests {
         assert!(optional_missing(404, false).is_none());
         assert!(ensure_data_success(200).is_ok());
         assert!(ensure_data_success(500).is_err());
-        store_path(&agent, "k".into(), "/tmp/path");
+        store_path(
+            &agent,
+            InputScope::new("scope", "uid"),
+            "k".into(),
+            "/tmp/path",
+        );
         assert_eq!(cached_path(&agent, "k").as_deref(), Some("/tmp/path"));
         assert!(cached_path(&agent, "missing").is_none());
         assert!(ensure_claim_ref("default", "claim").is_ok());

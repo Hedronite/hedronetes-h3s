@@ -228,7 +228,7 @@ impl Runtime {
         let observed_ids = collect_observed(results)?;
         self.cleanup_sandboxes(&cri, agent, &sandboxes, &desired)
             .await?;
-        self.cleanup_directories(&desired).await?;
+        self.cleanup_directories(agent, &desired).await?;
         self.probes.retain(&observed_ids);
         self.seen
             .lock()
@@ -246,20 +246,27 @@ impl Runtime {
     ) -> Result<()> {
         // Only the complete, validated API snapshot can establish absence.
         for s in sandboxes {
-            if pod::owned(&s.labels, &agent.name) && !desired.contains(&s.labels[pod::UID]) {
+            let Some(uid) = s.labels.get(pod::UID) else {
+                continue;
+            };
+            if pod::owned(&s.labels, &agent.name) && !desired.contains(uid) {
                 remove(cri, s, &agent.name).await?;
+                agent.evict_pod_caches(uid);
             }
         }
         Ok(())
     }
     /// # Errors
-    async fn cleanup_directories(&self, desired: &HashSet<String>) -> Result<()> {
+    async fn cleanup_directories(&self, agent: &Agent, desired: &HashSet<String>) -> Result<()> {
         // Include directories left by a failed sync before sandbox creation.
         let root = self.root.clone();
         let desired = desired.clone();
-        tokio::task::spawn_blocking(move || cleanup_orphan_dirs(&root, &desired))
+        let removed = tokio::task::spawn_blocking(move || cleanup_orphan_dirs(&root, &desired))
             .await
             .map_err(std::io::Error::other)??;
+        for uid in removed {
+            agent.evict_pod_caches(&uid);
+        }
         Ok(())
     }
     /// # Errors
@@ -322,6 +329,7 @@ impl Runtime {
                 self.remove_pod_dir(uid).await?;
             }
         }
+        agent.evict_pod_caches(uid);
         Ok(())
     }
     /// # Errors
@@ -1364,22 +1372,27 @@ fn dir_uid(name: &std::ffi::OsStr) -> Result<&str> {
     safe_dir_uid(name).ok_or_else(|| invalid("invalid local Pod directory identity"))
 }
 /// # Errors
-fn remove_if_orphan(path: &Path, uid: &str, desired: &HashSet<String>) -> Result<()> {
+fn remove_orphan_entry(
+    entry: &std::fs::DirEntry,
+    desired: &HashSet<String>,
+) -> Result<Option<String>> {
+    let name = entry.file_name();
+    let uid = dir_uid(&name)?;
     if desired.contains(uid) {
-        Ok(())
-    } else {
-        cleanup_pod_dir(path)
+        return Ok(None);
     }
+    cleanup_pod_dir(&entry.path())?;
+    Ok(Some(uid.to_owned()))
 }
 /// # Errors
-fn cleanup_orphan_dirs(root: &Path, desired: &HashSet<String>) -> Result<()> {
+fn cleanup_orphan_dirs(root: &Path, desired: &HashSet<String>) -> Result<Vec<String>> {
+    let mut removed = Vec::new();
     for entry in std::fs::read_dir(root)? {
-        let entry = entry?;
-        let name = entry.file_name();
-        let uid = dir_uid(&name)?;
-        remove_if_orphan(&entry.path(), uid, desired)?;
+        if let Some(uid) = remove_orphan_entry(&entry?, desired)? {
+            removed.push(uid);
+        }
     }
-    Ok(())
+    Ok(removed)
 }
 fn is_deleting(pod: &Value) -> bool {
     !pod.at("metadata").at("deletionTimestamp").is_null()
@@ -2534,7 +2547,8 @@ mod tests {
         h3s_certs::private::directory(&root.join("keep")).unwrap();
         h3s_certs::private::directory(&root.join("drop")).unwrap();
         let desired: HashSet<String> = ["keep".into()].into_iter().collect();
-        cleanup_orphan_dirs(&root, &desired).unwrap();
+        let removed = cleanup_orphan_dirs(&root, &desired).expect("cleanup orphans");
+        assert_eq!(removed, vec!["drop".to_owned()]);
         assert!(root.join("keep").exists() && !root.join("drop").exists());
         std::fs::create_dir_all(root.join("BAD NAME")).unwrap();
         assert!(cleanup_orphan_dirs(&root, &desired).is_err());
@@ -2661,6 +2675,49 @@ mod tests {
 
     #[tokio::test]
     /// # Panics
+    async fn sweep_evicts_caches_for_deleted_and_orphan_pods() {
+        let fixture = sweep_fixture().await;
+        let value = std::collections::BTreeMap::from([("k".into(), b"v".to_vec())]);
+        for uid in ["gone", "orphan", "uid", "orphan-dir"] {
+            fixture
+                .agent
+                .store_input(uid, format!("in-{uid}"), value.clone());
+            fixture
+                .agent
+                .store_token(uid, format!("tok-{uid}"), format!("token-{uid}"));
+        }
+        let mut orphan = existing_sandbox("orphan", "youki");
+        orphan.id = "orphan-sandbox-evict".into();
+        fixture
+            .state
+            .lock()
+            .expect("fake cri state")
+            .sandboxes
+            .push(orphan);
+        h3s_certs::private::directory(&fixture.runtime.root.join("orphan-dir")).unwrap();
+        fixture.runtime.sweep(&fixture.agent).await.unwrap();
+        for uid in ["gone", "orphan", "orphan-dir"] {
+            assert!(fixture
+                .agent
+                .cached_input(&format!("in-{uid}"), crate::INPUT_CACHE_TTL)
+                .is_none());
+            assert!(fixture
+                .agent
+                .cached_token(&format!("tok-{uid}"), crate::TOKEN_CACHE_TTL)
+                .is_none());
+        }
+        assert!(fixture
+            .agent
+            .cached_input("in-uid", crate::INPUT_CACHE_TTL)
+            .is_some());
+        assert!(fixture
+            .agent
+            .cached_token("tok-uid", crate::TOKEN_CACHE_TTL)
+            .is_some());
+    }
+
+    #[tokio::test]
+    /// # Panics
     async fn reconcile_watched_updates_and_removes_pod_resources() {
         let fixture = sweep_fixture().await;
         let pod = test_pod("uid", None);
@@ -2671,12 +2728,27 @@ mod tests {
             .unwrap();
         let dir = fixture.runtime.root.join("empty-dir");
         h3s_certs::private::directory(&dir).unwrap();
+        let value = std::collections::BTreeMap::from([("k".into(), b"v".to_vec())]);
+        fixture
+            .agent
+            .store_input("empty-dir", "input".into(), value);
+        fixture
+            .agent
+            .store_token("empty-dir", "token".into(), "issued".into());
         fixture
             .runtime
             .remove_pod_resources(&fixture.cri, &fixture.agent, "empty-dir", Vec::new())
             .await
             .unwrap();
         assert!(!dir.exists());
+        assert!(fixture
+            .agent
+            .cached_input("input", crate::INPUT_CACHE_TTL)
+            .is_none());
+        assert!(fixture
+            .agent
+            .cached_token("token", crate::TOKEN_CACHE_TTL)
+            .is_none());
         assert!(fixture
             .runtime
             .reconcile_watched(&fixture.agent, "uid", None)
@@ -2823,16 +2895,24 @@ mod tests {
         ];
         let fixture = fixture("youki", &["youki"], routes).await;
         for _ in 0..2 {
-            let path = crate::inputs::claim(&fixture.agent, "default", "claim", "scope")
-                .await
-                .unwrap();
+            let path = crate::inputs::claim(
+                &fixture.agent,
+                "default",
+                "claim",
+                crate::inputs::InputScope::new("scope", "uid"),
+            )
+            .await
+            .unwrap();
             assert_eq!(path, "/data/pv");
         }
-        assert!(
-            crate::inputs::claim(&fixture.agent, "bad/ns", "claim", "scope")
-                .await
-                .is_err()
-        );
+        assert!(crate::inputs::claim(
+            &fixture.agent,
+            "bad/ns",
+            "claim",
+            crate::inputs::InputScope::new("scope", "uid"),
+        )
+        .await
+        .is_err());
     }
 
     #[tokio::test]

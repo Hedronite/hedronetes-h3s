@@ -117,13 +117,52 @@ struct Enrollment {
     password: String,
     certificate_pem: Option<String>,
 }
+/// Hard cap on cached ConfigMap/Secret/claim inputs across assigned Pods.
+pub(crate) const MAX_INPUT_CACHE_ENTRIES: usize = 512;
+/// Hard cap on cached bound ServiceAccount tokens across assigned Pods.
+pub(crate) const MAX_TOKEN_CACHE_ENTRIES: usize = 512;
+/// TTL for cached referenced data, projected files, and bound claim paths.
+pub(crate) const INPUT_CACHE_TTL: Duration = Duration::from_secs(300);
+/// TTL for cached bound ServiceAccount tokens.
+pub(crate) const TOKEN_CACHE_TTL: Duration = Duration::from_secs(2400);
 pub(crate) struct CachedInput {
     pub(crate) value: BTreeMap<String, Vec<u8>>,
     pub(crate) at: Instant,
+    pub(crate) pod_uid: String,
 }
 pub(crate) struct CachedToken {
     pub(crate) value: String,
     pub(crate) at: Instant,
+    pub(crate) pod_uid: String,
+}
+trait CachedEntry {
+    fn cached_at(&self) -> Instant;
+}
+impl CachedEntry for CachedInput {
+    fn cached_at(&self) -> Instant {
+        self.at
+    }
+}
+impl CachedEntry for CachedToken {
+    fn cached_at(&self) -> Instant {
+        self.at
+    }
+}
+fn prune_expired_entries<T: CachedEntry>(cache: &mut HashMap<String, T>, ttl: Duration) {
+    cache.retain(|_, entry| fresh(entry.cached_at(), ttl));
+}
+fn oldest_cache_key<T: CachedEntry>(cache: &HashMap<String, T>) -> String {
+    cache
+        .iter()
+        .min_by_key(|(_, entry)| entry.cached_at())
+        .map(|(key, _)| key.clone())
+        .unwrap_or_default()
+}
+fn enforce_cache_capacity<T: CachedEntry>(cache: &mut HashMap<String, T>, max: usize) {
+    while cache.len() > max {
+        let key = oldest_cache_key(cache);
+        cache.remove(&key);
+    }
 }
 pub struct Agent {
     _lock: fs::File,
@@ -793,39 +832,57 @@ impl Agent {
         key: &str,
         ttl: Duration,
     ) -> Option<BTreeMap<String, Vec<u8>>> {
-        let cache = self.input_cache.lock().ok()?;
-        cache
-            .get(key)
-            .filter(|entry| fresh(entry.at, ttl))
-            .map(|entry| entry.value.clone())
+        let mut cache = self.input_cache.lock().ok()?;
+        let entry = cache.get(key)?;
+        if fresh(entry.at, ttl) {
+            return Some(entry.value.clone());
+        }
+        cache.remove(key);
+        None
     }
-    pub(crate) fn store_input(&self, key: String, value: BTreeMap<String, Vec<u8>>) {
+    pub(crate) fn store_input(&self, pod_uid: &str, key: String, value: BTreeMap<String, Vec<u8>>) {
         if let Ok(mut cache) = self.input_cache.lock() {
+            prune_expired_entries(&mut cache, INPUT_CACHE_TTL);
             cache.insert(
                 key,
                 CachedInput {
                     value,
                     at: Instant::now(),
+                    pod_uid: pod_uid.to_owned(),
                 },
             );
+            enforce_cache_capacity(&mut cache, MAX_INPUT_CACHE_ENTRIES);
         }
     }
     pub(crate) fn cached_token(&self, key: &str, ttl: Duration) -> Option<String> {
-        let cache = self.token_cache.lock().ok()?;
-        cache
-            .get(key)
-            .filter(|entry| fresh(entry.at, ttl))
-            .map(|entry| entry.value.clone())
+        let mut cache = self.token_cache.lock().ok()?;
+        let entry = cache.get(key)?;
+        if fresh(entry.at, ttl) {
+            return Some(entry.value.clone());
+        }
+        cache.remove(key);
+        None
     }
-    pub(crate) fn store_token(&self, key: String, value: String) {
+    pub(crate) fn store_token(&self, pod_uid: &str, key: String, value: String) {
         if let Ok(mut cache) = self.token_cache.lock() {
+            prune_expired_entries(&mut cache, TOKEN_CACHE_TTL);
             cache.insert(
                 key,
                 CachedToken {
                     value,
                     at: Instant::now(),
+                    pod_uid: pod_uid.to_owned(),
                 },
             );
+            enforce_cache_capacity(&mut cache, MAX_TOKEN_CACHE_ENTRIES);
+        }
+    }
+    pub(crate) fn evict_pod_caches(&self, pod_uid: &str) {
+        if let Ok(mut cache) = self.input_cache.lock() {
+            cache.retain(|_, entry| entry.pod_uid != pod_uid);
+        }
+        if let Ok(mut cache) = self.token_cache.lock() {
+            cache.retain(|_, entry| entry.pod_uid != pod_uid);
         }
     }
     /// Request a bound ServiceAccount token for a Pod assigned to this node.
@@ -1961,7 +2018,7 @@ printf '{\"nftables\":[]}'
         assert!(agent
             .cached_input("input", Duration::from_secs(300))
             .is_none());
-        agent.store_input("input".into(), value.clone());
+        agent.store_input("uid-a", "input".into(), value.clone());
         assert_eq!(
             agent.cached_input("input", Duration::from_secs(300)),
             Some(value)
@@ -1969,13 +2026,114 @@ printf '{\"nftables\":[]}'
         assert!(agent
             .cached_token("token", Duration::from_secs(300))
             .is_none());
-        agent.store_token("token".into(), "issued".into());
+        agent.store_token("uid-a", "token".into(), "issued".into());
         assert_eq!(
             agent
                 .cached_token("token", Duration::from_secs(300))
                 .as_deref(),
             Some("issued")
         );
+    }
+
+    #[test]
+    /// # Panics
+    fn cache_ttl_expiry_removes_expired_entries_on_access() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let client = client().expect("client");
+        let agent = test_agent(dir.path(), None, client).expect("agent");
+        let value = BTreeMap::from([("key".into(), b"value".to_vec())]);
+        agent.store_input("uid-a", "old-input".into(), value);
+        agent.store_token("uid-a", "old-token".into(), "issued".into());
+        let expired = Instant::now() - TOKEN_CACHE_TTL - Duration::from_secs(1);
+        {
+            let mut inputs = agent.input_cache.lock().expect("inputs");
+            inputs.get_mut("old-input").expect("entry").at = expired;
+        }
+        {
+            let mut tokens = agent.token_cache.lock().expect("tokens");
+            tokens.get_mut("old-token").expect("entry").at = expired;
+        }
+        assert!(agent.cached_input("old-input", INPUT_CACHE_TTL).is_none());
+        assert!(agent.cached_token("old-token", TOKEN_CACHE_TTL).is_none());
+        assert_eq!(agent.input_cache.lock().expect("inputs").len(), 0);
+        assert_eq!(agent.token_cache.lock().expect("tokens").len(), 0);
+    }
+
+    #[test]
+    /// # Panics
+    fn cache_insertion_sweeps_expired_entries() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let client = client().expect("client");
+        let agent = test_agent(dir.path(), None, client).expect("agent");
+        let value = BTreeMap::from([("key".into(), b"value".to_vec())]);
+        agent.store_input("uid-a", "old-input".into(), value.clone());
+        agent.store_token("uid-a", "old-token".into(), "old".into());
+        let expired = Instant::now() - TOKEN_CACHE_TTL - Duration::from_secs(1);
+        {
+            let mut inputs = agent.input_cache.lock().expect("inputs");
+            inputs.get_mut("old-input").expect("entry").at = expired;
+        }
+        {
+            let mut tokens = agent.token_cache.lock().expect("tokens");
+            tokens.get_mut("old-token").expect("entry").at = expired;
+        }
+        agent.store_input("uid-b", "new-input".into(), value);
+        agent.store_token("uid-b", "new-token".into(), "new".into());
+        let inputs = agent.input_cache.lock().expect("inputs");
+        assert_eq!(inputs.len(), 1);
+        assert!(inputs.contains_key("new-input"));
+        let tokens = agent.token_cache.lock().expect("tokens");
+        assert_eq!(tokens.len(), 1);
+        assert!(tokens.contains_key("new-token"));
+    }
+
+    #[test]
+    /// # Panics
+    fn evict_pod_caches_removes_all_entries_for_one_pod_only() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let client = client().expect("client");
+        let agent = test_agent(dir.path(), None, client).expect("agent");
+        let value = BTreeMap::from([("key".into(), b"value".to_vec())]);
+        agent.store_input("pod", "in-1".into(), value.clone());
+        agent.store_input("pod", "in-2".into(), value.clone());
+        agent.store_input("pod-2", "in-3".into(), value);
+        agent.store_token("pod", "tok-1".into(), "one".into());
+        agent.store_token("pod", "tok-2".into(), "two".into());
+        agent.store_token("pod-2", "tok-3".into(), "three".into());
+        agent.evict_pod_caches("pod");
+        let inputs = agent.input_cache.lock().expect("inputs");
+        assert_eq!(inputs.len(), 1);
+        assert!(inputs.contains_key("in-3"));
+        let tokens = agent.token_cache.lock().expect("tokens");
+        assert_eq!(tokens.len(), 1);
+        assert!(tokens.contains_key("tok-3"));
+    }
+
+    #[test]
+    /// # Panics
+    fn cache_capacity_bounds_burst_and_evicts_oldest_entry() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let client = client().expect("client");
+        let agent = test_agent(dir.path(), None, client).expect("agent");
+        for index in 0..(MAX_INPUT_CACHE_ENTRIES + 200) {
+            agent.store_input("uid", format!("in-{index}"), BTreeMap::new());
+        }
+        for index in 0..(MAX_TOKEN_CACHE_ENTRIES + 200) {
+            agent.store_token("uid", format!("tok-{index}"), format!("v-{index}"));
+        }
+        let mut inputs = agent.input_cache.lock().expect("inputs");
+        assert!(inputs.len() <= MAX_INPUT_CACHE_ENTRIES);
+        assert_eq!(inputs.len(), MAX_INPUT_CACHE_ENTRIES);
+        let oldest = format!("in-{}", MAX_INPUT_CACHE_ENTRIES + 199);
+        inputs.get_mut(&oldest).expect("entry").at = Instant::now() - Duration::from_secs(30);
+        drop(inputs);
+        agent.store_input("uid", "newest".into(), BTreeMap::new());
+        let inputs = agent.input_cache.lock().expect("inputs");
+        assert_eq!(inputs.len(), MAX_INPUT_CACHE_ENTRIES);
+        assert!(!inputs.contains_key(&oldest));
+        assert!(inputs.contains_key("newest"));
+        let tokens = agent.token_cache.lock().expect("tokens");
+        assert_eq!(tokens.len(), MAX_TOKEN_CACHE_ENTRIES);
     }
 
     #[tokio::test]
