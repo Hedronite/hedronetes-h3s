@@ -583,8 +583,7 @@ mod tests {
     /// # Panics
     /// Panics when grouped protobuf resources do not round-trip through their group descriptor.
     fn protobuf_grouped_resources_round_trip() {
-        let job = dynamic("k8s.io.api.batch.v1.Job").expect("Job descriptor");
-        let mut job = job;
+        let mut job = dynamic("k8s.io.api.batch.v1.Job").expect("Job descriptor");
         let mut job_spec = dynamic("k8s.io.api.batch.v1.JobSpec").expect("JobSpec descriptor");
         job_spec.set_field_by_name("parallelism", Pb::I32(2));
         job.set_field_by_name("spec", Pb::Message(job_spec));
@@ -593,9 +592,9 @@ mod tests {
             "application/vnd.kubernetes.protobuf",
         )
         .expect("Job decode");
-        assert_eq!(value["apiVersion"], "batch/v1");
-        assert_eq!(value["kind"], "Job");
-        assert_eq!(value["spec"]["parallelism"], 2);
+        assert_eq!(value.pointer("/apiVersion"), Some(&json!("batch/v1")));
+        assert_eq!(value.pointer("/kind"), Some(&json!("Job")));
+        assert_eq!(value.pointer("/spec/parallelism"), Some(&json!(2)));
 
         let mut cron_spec = dynamic("k8s.io.api.batch.v1.CronJobSpec").expect("CronJobSpec");
         cron_spec.set_field_by_name("schedule", Pb::String("*/5 * * * *".into()));
@@ -606,9 +605,9 @@ mod tests {
             "application/vnd.kubernetes.protobuf",
         )
         .expect("CronJob decode");
-        assert_eq!(value["apiVersion"], "batch/v1");
-        assert_eq!(value["kind"], "CronJob");
-        assert_eq!(value["spec"]["schedule"], "*/5 * * * *");
+        assert_eq!(value.pointer("/apiVersion"), Some(&json!("batch/v1")));
+        assert_eq!(value.pointer("/kind"), Some(&json!("CronJob")));
+        assert_eq!(value.pointer("/spec/schedule"), Some(&json!("*/5 * * * *")));
 
         let mut class =
             dynamic("k8s.io.api.storage.v1.StorageClass").expect("StorageClass descriptor");
@@ -618,9 +617,15 @@ mod tests {
             "application/vnd.kubernetes.protobuf",
         )
         .expect("StorageClass decode");
-        assert_eq!(value["apiVersion"], "storage.k8s.io/v1");
-        assert_eq!(value["kind"], "StorageClass");
-        assert_eq!(value["provisioner"], "h3s.io/local-path");
+        assert_eq!(
+            value.pointer("/apiVersion"),
+            Some(&json!("storage.k8s.io/v1"))
+        );
+        assert_eq!(value.pointer("/kind"), Some(&json!("StorageClass")));
+        assert_eq!(
+            value.pointer("/provisioner"),
+            Some(&json!("h3s.io/local-path"))
+        );
 
         let mut ingress_spec =
             dynamic("k8s.io.api.networking.v1.IngressSpec").expect("IngressSpec descriptor");
@@ -632,9 +637,15 @@ mod tests {
             "application/vnd.kubernetes.protobuf",
         )
         .expect("Ingress decode");
-        assert_eq!(value["apiVersion"], "networking.k8s.io/v1");
-        assert_eq!(value["kind"], "Ingress");
-        assert_eq!(value["spec"]["ingressClassName"], "traefik");
+        assert_eq!(
+            value.pointer("/apiVersion"),
+            Some(&json!("networking.k8s.io/v1"))
+        );
+        assert_eq!(value.pointer("/kind"), Some(&json!("Ingress")));
+        assert_eq!(
+            value.pointer("/spec/ingressClassName"),
+            Some(&json!("traefik"))
+        );
 
         let mut policy =
             dynamic("k8s.io.api.networking.v1.NetworkPolicy").expect("NetworkPolicy descriptor");
@@ -646,8 +657,11 @@ mod tests {
             "application/vnd.kubernetes.protobuf",
         )
         .expect("NetworkPolicy decode");
-        assert_eq!(value["apiVersion"], "networking.k8s.io/v1");
-        assert_eq!(value["kind"], "NetworkPolicy");
+        assert_eq!(
+            value.pointer("/apiVersion"),
+            Some(&json!("networking.k8s.io/v1"))
+        );
+        assert_eq!(value.pointer("/kind"), Some(&json!("NetworkPolicy")));
 
         assert!(POOL
             .get_message_by_name("k8s.io.api.certificates.v1.CertificateSigningRequest")
