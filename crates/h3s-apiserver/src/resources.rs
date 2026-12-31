@@ -7,7 +7,7 @@ use k8s_openapi::api::{
         Secret, Service, ServiceAccount,
     },
     discovery::v1::EndpointSlice,
-    networking::v1::{Ingress, NetworkPolicy},
+    networking::v1::{Ingress, IngressClass, NetworkPolicy},
     node::v1::RuntimeClass,
     rbac::v1::{ClusterRole, ClusterRoleBinding, Role, RoleBinding},
     storage::v1::StorageClass,
@@ -246,6 +246,14 @@ pub(crate) const RESOURCES: &[Resource] = &[
         kind: "NetworkPolicy",
         namespaced: true,
         convert: convert::<NetworkPolicy>,
+    },
+    Resource {
+        group: "networking.k8s.io",
+        version: "v1",
+        plural: "ingressclasses",
+        kind: "IngressClass",
+        namespaced: false,
+        convert: convert::<IngressClass>,
     },
 ];
 impl Resource {
