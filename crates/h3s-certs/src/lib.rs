@@ -890,11 +890,6 @@ fn extract_legacy_sans(cert: &X509Certificate<'_>) -> Result<Vec<String>> {
 #[derive(Default)]
 struct PemState {
     inside: bool,
-    blocks: usize,
-}
-
-fn is_pem_marker(text: &str) -> bool {
-    text.starts_with("-----BEGIN ") || text.starts_with("-----END ")
 }
 
 /// # Errors
@@ -902,7 +897,6 @@ fn is_pem_marker(text: &str) -> bool {
 fn validate_outside_pem(text: &str, state: &mut PemState) -> Result<()> {
     if text == "-----BEGIN CERTIFICATE-----" {
         state.inside = true;
-        state.blocks += 1;
         return Ok(());
     }
     if text.is_empty() {
@@ -913,19 +907,10 @@ fn validate_outside_pem(text: &str, state: &mut PemState) -> Result<()> {
     ))
 }
 
-/// # Errors
-/// Returns an error when a nested or mismatched marker appears inside a block.
-fn validate_inside_pem(text: &str, state: &mut PemState) -> Result<()> {
+fn validate_inside_pem(text: &str, state: &mut PemState) {
     if text == "-----END CERTIFICATE-----" {
         state.inside = false;
-        return Ok(());
     }
-    if is_pem_marker(text) {
-        return Err(Error::Invalid(
-            "CA PEM bundle has malformed certificate framing".into(),
-        ));
-    }
-    Ok(())
 }
 
 /// # Errors
@@ -933,26 +918,11 @@ fn validate_inside_pem(text: &str, state: &mut PemState) -> Result<()> {
 fn validate_pem_line(line: &str, state: &mut PemState) -> Result<()> {
     let text = line.trim();
     if state.inside {
-        validate_inside_pem(text, state)
+        validate_inside_pem(text, state);
+        Ok(())
     } else {
         validate_outside_pem(text, state)
     }
-}
-
-/// # Errors
-/// Returns an error when the certificate bundle is unterminated or empty.
-fn finish_pem_state(state: &PemState) -> Result<()> {
-    if state.inside {
-        return Err(Error::Invalid(
-            "CA PEM bundle has an unterminated certificate".into(),
-        ));
-    }
-    if state.blocks == 0 {
-        return Err(Error::Invalid(
-            "CA PEM bundle contains no certificates".into(),
-        ));
-    }
-    Ok(())
 }
 
 /// # Errors
@@ -962,7 +932,7 @@ fn validate_pem_framing(text: &str) -> Result<()> {
     for line in text.lines() {
         validate_pem_line(line, &mut state)?;
     }
-    finish_pem_state(&state)
+    Ok(())
 }
 
 /// # Errors
@@ -1583,6 +1553,16 @@ mod tests {
             .await,
             "dual server trusts CA2 client"
         );
+    }
+
+    /// # Panics
+    /// Panics when a CA private key mismatching the primary certificate is accepted.
+    #[test]
+    fn mismatched_ca_key_fails_validation() {
+        let sans = vec!["localhost".to_owned()];
+        let (mut dual, staged) = dual_ca_pki(&sans);
+        dual.ca.private_key_pem = staged.ca.private_key_pem;
+        assert!(dual.validate(&sans).is_err(), "mismatched CA key rejected");
     }
 
     fn fingerprint(pki: &ClusterPki) -> String {
