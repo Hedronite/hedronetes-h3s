@@ -668,12 +668,16 @@ async fn local_path_claim_binds_provisions_and_mounts() {
     let (code, class) = s
         .json(
             s.admin(),
-            "POST",
-            "/apis/storage.k8s.io/v1/storageclasses",
-            json!({"apiVersion":"storage.k8s.io/v1","kind":"StorageClass","metadata":{"name":"local-path"},"provisioner":"h3s.io/local-path"}),
+            "GET",
+            "/apis/storage.k8s.io/v1/storageclasses/local-path",
+            json!({}),
         )
         .await;
-    assert_eq!(code, 201, "{class}");
+    assert_eq!(code, 200, "{class}");
+    assert_eq!(
+        class.pointer("/metadata/annotations/storageclass.kubernetes.io~1is-default-class"),
+        Some(&json!("true"))
+    );
     let claim = |name: &str| json!({"apiVersion":"v1","kind":"PersistentVolumeClaim","metadata":{"name":name},"spec":{"accessModes":["ReadWriteOnce"],"storageClassName":"local-path","resources":{"requests":{"storage":"1Gi"}}}});
     let (code, bound) = s
         .json(
@@ -756,6 +760,86 @@ async fn local_path_claim_binds_provisions_and_mounts() {
     assert_eq!(code, 201, "{pending}");
     assert_eq!(pending["status"]["phase"], "Pending");
     assert!(pending["spec"]["volumeName"].is_null(), "{pending}");
+}
+
+/// Omitted and null storageClassName resolve to the seeded default local-path.
+///
+/// # Panics
+/// Panics when absent or null claims fail to bind through local-path.
+#[tokio::test]
+async fn default_storage_class_binds_absent_and_null_claims() {
+    let Ok(dir) = tempfile::tempdir() else {
+        return;
+    };
+    let s = Server::start(dir.path()).await;
+    s.namespace("team-default").await;
+    for (name, storage_class) in [("omitted", None), ("null", Some(Value::Null))] {
+        let mut spec =
+            json!({"accessModes":["ReadWriteOnce"],"resources":{"requests":{"storage":"1Gi"}}});
+        if let Some(value) = storage_class {
+            spec = json!({"accessModes":["ReadWriteOnce"],"storageClassName":value,"resources":{"requests":{"storage":"1Gi"}}});
+        }
+        let claim = json!({"apiVersion":"v1","kind":"PersistentVolumeClaim","metadata":{"name":name},"spec":spec});
+        let (code, bound) = s
+            .json(
+                s.admin(),
+                "POST",
+                "/api/v1/namespaces/team-default/persistentvolumeclaims",
+                claim,
+            )
+            .await;
+        assert_eq!(code, 201, "{name}: {bound}");
+        assert_eq!(
+            bound.pointer("/status/phase").and_then(Value::as_str),
+            Some("Bound")
+        );
+        assert_eq!(
+            bound
+                .pointer("/spec/storageClassName")
+                .and_then(Value::as_str),
+            Some("local-path")
+        );
+        assert!(bound
+            .pointer("/spec/volumeName")
+            .and_then(Value::as_str)
+            .is_some());
+    }
+}
+
+/// Explicit empty storageClassName opts out of default local-path resolution.
+///
+/// # Panics
+/// Panics when an empty class falls back to the default StorageClass.
+#[tokio::test]
+async fn empty_storage_class_does_not_bind_default_class() {
+    let Ok(dir) = tempfile::tempdir() else {
+        return;
+    };
+    let s = Server::start(dir.path()).await;
+    s.namespace("team-empty").await;
+    let claim = json!({"apiVersion":"v1","kind":"PersistentVolumeClaim","metadata":{"name":"opted-out"},"spec":{"accessModes":["ReadWriteOnce"],"storageClassName":"","resources":{"requests":{"storage":"1Gi"}}}});
+    let (code, pending) = s
+        .json(
+            s.admin(),
+            "POST",
+            "/api/v1/namespaces/team-empty/persistentvolumeclaims",
+            claim,
+        )
+        .await;
+    assert_eq!(code, 201, "{pending}");
+    assert_eq!(
+        pending.pointer("/status/phase").and_then(Value::as_str),
+        Some("Pending")
+    );
+    assert_eq!(
+        pending
+            .pointer("/spec/storageClassName")
+            .and_then(Value::as_str),
+        Some("")
+    );
+    assert!(pending
+        .pointer("/spec/volumeName")
+        .is_none_or(Value::is_null));
 }
 
 const RC_BASE: &str = "/apis/node.k8s.io/v1/runtimeclasses";

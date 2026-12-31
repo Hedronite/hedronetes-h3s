@@ -3,6 +3,7 @@
 use crate::services::KUBERNETES_SERVICE_IP;
 use crate::Api;
 use h3s_api::network::{NODE_CIDR_CONTROLLER_ID, NODE_CIDR_PATH};
+use h3s_storage::{ListSelect, StoredObject};
 use serde_json::{json, Value};
 use std::net::Ipv4Addr;
 
@@ -106,6 +107,80 @@ fn kubernetes_endpointslice_doc(address: &str, https_port: u16) -> Value {
     })
 }
 
+const DEFAULT_CLASS_ANNOTATION: &str = "storageclass.kubernetes.io/is-default-class";
+const BETA_DEFAULT_CLASS_ANNOTATION: &str = "storageclass.beta.kubernetes.io/is-default-class";
+
+fn is_default_class(value: &Value) -> bool {
+    let annotations = value.pointer("/metadata/annotations");
+    [DEFAULT_CLASS_ANNOTATION, BETA_DEFAULT_CLASS_ANNOTATION]
+        .iter()
+        .any(|key| {
+            annotations
+                .and_then(|labels| labels.get(*key))
+                .and_then(Value::as_str)
+                == Some("true")
+        })
+}
+
+/// # Errors
+/// Returns a storage worker error when a stored StorageClass is not valid JSON.
+fn parse_class(saved: StoredObject) -> std::result::Result<Value, h3s_storage::Error> {
+    serde_json::from_slice(&saved.value)
+        .map_err(|error| h3s_storage::Error::Worker(format!("invalid StorageClass: {error}")))
+}
+
+/// # Errors
+/// Returns storage or decode errors while listing StorageClasses.
+async fn storage_class_values(api: &Api) -> std::result::Result<Vec<Value>, h3s_storage::Error> {
+    let mut values = Vec::new();
+    let mut select = ListSelect::new("/registry/storageclasses/");
+    loop {
+        let page = api.store.list(select.clone()).await?;
+        select.at_revision = Some(page.revision);
+        for saved in page.items {
+            values.push(parse_class(saved)?);
+        }
+        let Some(next) = page.next_after else {
+            return Ok(values);
+        };
+        select.start_after = Some(next);
+    }
+}
+
+fn local_path_class_doc() -> Value {
+    json!({
+        "apiVersion": "storage.k8s.io/v1",
+        "kind": "StorageClass",
+        "metadata": {
+            "name": "local-path",
+            "annotations": {DEFAULT_CLASS_ANNOTATION: "true"}
+        },
+        "provisioner": "h3s.io/local-path",
+        "reclaimPolicy": "Delete",
+        "volumeBindingMode": "Immediate"
+    })
+}
+
+/// Seed `local-path` as the default StorageClass only when none exists.
+///
+/// # Errors
+/// Returns storage or decode errors from the StorageClass list or bootstrap write.
+async fn default_storage_class(api: &Api) -> Result {
+    let classes = storage_class_values(api).await?;
+    let has_default = classes.iter().any(is_default_class);
+    let has_local = classes
+        .iter()
+        .any(|class| class.pointer("/metadata/name").and_then(Value::as_str) == Some("local-path"));
+    if has_default || has_local {
+        return Ok(());
+    }
+    api.bootstrap(
+        "/registry/storageclasses/local-path".into(),
+        local_path_class_doc(),
+    )
+    .await
+}
+
 /// Seed the API server's `default/kubernetes` Service, Endpoints and EndpointSlice.
 /// Existing objects are left untouched so restarts and HA servers are idempotent.
 ///
@@ -140,6 +215,7 @@ pub(crate) async fn kubernetes_service(
 /// Returns the storage error when any namespace or RBAC bootstrap write fails.
 pub(crate) async fn cluster(api: &Api) -> Result {
     namespaces(api).await?;
+    default_storage_class(api).await?;
     cluster_role(
         api,
         "h3s-discovery",
@@ -431,6 +507,108 @@ mod tests {
             Some(&json!("127.0.0.1"))
         );
         assert_eq!(slice.pointer("/ports/0/port"), Some(&json!(6443)));
+    }
+
+    async fn store_with_class(doc: &Value) -> Option<Arc<dyn Storage>> {
+        let store: Arc<dyn Storage> = Arc::new(SqliteStore::open(":memory:").await.ok()?);
+        let name = doc.pointer("/metadata/name").and_then(Value::as_str)?;
+        let key = StoreKey::new(format!("/registry/storageclasses/{name}")).ok()?;
+        let object = h3s_storage::StoredObject {
+            key,
+            value: serde_json::to_vec(doc).ok()?,
+            revision: 0,
+        };
+        store.create(object).await.ok()?;
+        Some(store)
+    }
+
+    /// # Panics
+    /// Panics when the seeded default StorageClass fields differ.
+    #[tokio::test]
+    async fn default_storage_class_is_seeded_with_local_path() {
+        let Some((store, _api)) = seeded_store().await else {
+            return;
+        };
+        let class = seed_json(&store, "/registry/storageclasses/local-path")
+            .await
+            .expect("default StorageClass present");
+        assert_eq!(
+            class.pointer("/metadata/annotations/storageclass.kubernetes.io~1is-default-class"),
+            Some(&json!("true"))
+        );
+        assert_eq!(
+            class.pointer("/provisioner"),
+            Some(&json!("h3s.io/local-path"))
+        );
+        assert_eq!(class.pointer("/reclaimPolicy"), Some(&json!("Delete")));
+        assert_eq!(
+            class.pointer("/volumeBindingMode"),
+            Some(&json!("Immediate"))
+        );
+    }
+
+    /// # Panics
+    /// Panics when local-path is seeded beside an operator default class.
+    #[tokio::test]
+    async fn existing_default_class_prevents_local_path_seed() {
+        let operator = json!({
+            "apiVersion": "storage.k8s.io/v1",
+            "kind": "StorageClass",
+            "metadata": {
+                "name": "operator-default",
+                "annotations": {"storageclass.kubernetes.io/is-default-class": "true"}
+            },
+            "provisioner": "example.invalid/operator"
+        });
+        let Some(store) = store_with_class(&operator).await else {
+            return;
+        };
+        let api = Api::new_with_kubernetes_endpoint(Arc::clone(&store), Ipv4Addr::LOCALHOST, 6443)
+            .await
+            .expect("api seeds");
+        drop(api);
+        assert!(seed_json(&store, "/registry/storageclasses/local-path")
+            .await
+            .is_none());
+        let list = store
+            .list(ListSelect::new("/registry/storageclasses/"))
+            .await
+            .expect("list classes");
+        assert_eq!(list.items.len(), 1, "no second default class");
+    }
+
+    /// # Panics
+    /// Panics when an operator-edited local-path class is reseeded.
+    #[tokio::test]
+    async fn existing_local_path_without_default_is_preserved() {
+        let local = json!({
+            "apiVersion": "storage.k8s.io/v1",
+            "kind": "StorageClass",
+            "metadata": {
+                "name": "local-path",
+                "annotations": {"storageclass.kubernetes.io/is-default-class": "false"}
+            },
+            "provisioner": "h3s.io/local-path"
+        });
+        let Some(store) = store_with_class(&local).await else {
+            return;
+        };
+        let api = Api::new_with_kubernetes_endpoint(Arc::clone(&store), Ipv4Addr::LOCALHOST, 6443)
+            .await
+            .expect("api seeds");
+        drop(api);
+        let class = seed_json(&store, "/registry/storageclasses/local-path")
+            .await
+            .expect("local-path preserved");
+        assert_eq!(
+            class.pointer("/metadata/annotations/storageclass.kubernetes.io~1is-default-class"),
+            Some(&json!("false"))
+        );
+        let list = store
+            .list(ListSelect::new("/registry/storageclasses/"))
+            .await
+            .expect("list classes");
+        assert_eq!(list.items.len(), 1, "operator edits not clobbered");
     }
 
     /// # Panics
