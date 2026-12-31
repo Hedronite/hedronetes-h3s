@@ -3,6 +3,72 @@
 All notable changes to h3s are recorded here. The version is the git tag,
 the Cargo workspace version, and `h3s --version`.
 
+## [0.18.0] - 2026-12-31
+
+Conformance honesty, manual root CA rollover CLI, runtime/HA hardening, and the
+live 50-node HA Postgres `TLSv1.3` soak. **Not CNCF Certified Kubernetes;**
+official Kubernetes `v1.34.0` `[Conformance]` baseline is **24 / 424 passed**
+(`KP-41` remains pending). **Not `v1.0.0`.**
+
+### Added
+
+- **G0 — out-of-box defaults (#121, #122, #123):** seeded
+  `default/kubernetes` Service (`10.43.0.1:443`) with Endpoints/EndpointSlice;
+  default `local-path` StorageClass when no operator default exists (omitted
+  `storageClassName` resolves to it); `KUBERNETES_SERVICE_HOST`/
+  `KUBERNETES_SERVICE_PORT` injection under `enableServiceLinks: false`; and
+  `/run/systemd/resolve/resolv.conf` fallback on `systemd-resolved` hosts.
+- **G1 — manual CA rollover and trust (#124, #125, #126):** multi-PEM CA trust
+  bundle parsing across TLS/join consumers; three-phase `ClusterPki` rollover
+  state machine; and offline `h3s certs rotate-ca --phase stage|cutover|finalize
+  --confirm` CLI with atomic exports. Rolling restarts and join-token refresh
+  remain **operator-driven**, not automatic root CA rotation.
+- **G2 — 50-node-height hardening (#127, #128, #129):** bounded/evicting
+  kubelet Pod input and token caches; storage tombstone compaction on both
+  registry tables plus Postgres pool `8` with watch headroom `2048`; RBAC cache
+  copy-on-write/typed parsing and API `WATCH_HUB_CAPACITY=4096`.
+- **G3 — conformance blocker fixes (#130, #131):** Namespace admission accepts
+  and validates all six standard `pod-security.kubernetes.io/*` labels while
+  enforcing only `enforce` and leaving `restricted-v1` unchanged; Node field
+  selectors treat absent `spec.unschedulable` as `false`; protobuf zero-default
+  non-pointer scalar fields are omitted in dynamic JSON conversion while
+  explicit pointer booleans, non-zero numbers, maps, repeated elements, and
+  empty messages are preserved.
+- **Conformance evidence (`docs/conformance.md`):** official upstream
+  `v1.34.0` artifact/SHA, exact direct unproxied reproduction commands, CoreDNS
+  `/coredns` `cap_net_bind_service=ep` image-xattr disclosure, before/after
+  scorecard (`b47b688c` `0/424` → `6cb2b017` `24/424`; 20 non-serial + 4
+  serial), and the full `400`-failure breakdown: `221` `restricted-v1`
+  boundary refusals, `58` out-of-scope optional APIs, `121` remaining safe
+  API/kubelet gaps. `KP-41` stays pending; not CNCF Certified.
+- **50-node soak evidence (`KP-42`):** live 3-server + 50-agent
+  (`node-01`..`node-50`) PostgreSQL 16.16 `TLSv1.3` `verify-full` soak:
+  `POOL_SIZE=8` → 27 connections; 50/50 Ready in 21.648 s; 13,650 mutating API
+  ops (1,283 Pods, 87 Jobs, 2,715 Services) with 0 errors/0 crashes; bounded
+  post-settle RSS slopes (`-118.5 KiB/min` aggregate, `0.0 KiB/min` per-agent
+  median); tombstone purge `110 -> 0` in both tables; live `kill -9` failover
+  in 14.563 s with 50/50 Ready in all 53 samples.
+
+### Changed
+
+- Workspace and internal `h3s-*` Cargo pins bumped from `0.17.0` to `0.18.0`
+  (external dependency versions unchanged); `h3s --version` reports
+  `h3s 0.18.0`.
+- Updated `README.md`, `SPEC.md` §16, `docs/security-foundation.md`, and
+  `docs/ha-control-plane.md` with the shipped `0.18.0` boundaries, manual
+  three-phase `rotate-ca` procedure, 50-node soak results, and honest
+  conformance baseline. Hero section preserved; no CNCF badge and no `v1.0.0`
+  claim.
+
+### Known Boundaries
+
+- `KP-41` remains pending and `h3s` is not CNCF Certified Kubernetes; the
+  400 failures remain explicit (`221` restricted-v1 security refusals, `58`
+  out-of-scope APIs, `121` safe gaps).
+- Root CA rotation is manual/operator-driven; automatic CA rotation, IPv6
+  `NetworkPolicy`, Firecracker, `libkrun`, macOS `h3s agent`, and `v1.0.0`
+  remain unshipped.
+
 ## [0.17.0] - 2026-12-27
 
 Workloads (`DaemonSet`, `StatefulSet`, `Job`, `CronJob`), IPv4 `NetworkPolicy`

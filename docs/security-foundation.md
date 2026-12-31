@@ -80,3 +80,48 @@ running servers or agents:
 - **Scope & host prerequisite:** IPv4 only (IPv6 `NetworkPolicy` is not
   shipped). On Linux hosts using a CNI bridge, same-node pod-to-pod enforcement
   requires `br_netfilter` and `net.bridge.bridge-nf-call-iptables=1`.
+
+## Manual three-phase root CA rollover (`0.18.0`)
+
+`h3s certs rotate-ca` provides an **offline, operator-driven** three-phase
+rollover of the cluster root CA against the shared PKI directory. It is
+explicitly **not automatic root CA rotation**: there is no timer and no
+background CA rotation loop, and the operator must distribute exports,
+rolling-restart `h3s server` and `h3s agent` processes, and refresh join
+tokens between phases.
+
+```bash
+h3s certs rotate-ca --phase stage    --data-dir /var/lib/hedronetes
+h3s certs rotate-ca --phase cutover  --data-dir /var/lib/hedronetes
+h3s certs rotate-ca --phase finalize --data-dir /var/lib/hedronetes --confirm
+```
+
+- **`stage`:** generates a new root CA and appends it to the persisted
+  multi-PEM CA trust bundle without reissuing serving/client leaves. The active
+  CA remains the original CA until cutover. The CLI atomically updates present
+  `server/ca.crt` and `server/tls/ca.crt` exports, an existing admin kubeconfig
+  (`--write-kubeconfig`, or the default data-dir kubeconfig target), and
+  existing `K10...` join-token files with the new CA hash. Distribute updated
+  `ca.crt`/kubeconfig and rolling-restart servers and agents before cutover;
+  refresh external/printed join tokens with `h3s token rotate` (formatted
+  `K10<new-ca-hash>::<secret>`).
+- **`cutover`:** promotes the staged CA to active, keeps the previous CA in the
+  trust bundle, and reissues the server and bootstrap admin leaves under the
+  new CA (`--tls-san` overrides the reissued serving SANs when supplied).
+  Rolling-restart servers and agents so all serving/client certificates are
+  signed by the new CA, and verify all Nodes are `Ready` under the new CA
+  before finalizing.
+- **`finalize --confirm`:** requires `--confirm` as an operator attestation;
+  retires the previous CA from the trust bundle, leaving only the active new
+  CA. Rolling-restart servers and agents to drop trust in the old CA. Calling
+  `finalize` without `--confirm`, repeating `stage`/`finalize`, or applying
+  phases out of order fails closed without mutating the bundle.
+
+**Multi-PEM CA trust bundles:** CA trust input accepts single- or multi-PEM
+bundles (multiple `CERTIFICATE` blocks in one PEM, bounded and validated) for
+TLS in `h3s-certs`, join CA fetch/hash validation, node client identity, and
+admin kubeconfig trust. This allows the overlap window where old and new root
+CAs are both trusted. During staged/cutover overlap, old-CA client leaves are
+still trusted by servers until `finalize` retires the old CA; new leaves are
+issued only under the new CA. The root CA private key never leaves the PKI
+bundle, and bundle writes retain private permissions via atomic persistence.
