@@ -55,19 +55,21 @@ fn group_for_version(version: &str) -> Option<&'static str> {
         _ => group_for_version_extended(version),
     }
 }
+const EXTENDED_PROTOBUF_GROUPS: &[(&str, &str)] = &[
+    ("coordination.k8s.io/v1", "coordination"),
+    // `kubectl create token` speaks its request type in protobuf; it is a
+    // request object, not a registry kind.
+    ("authentication.k8s.io/v1", "authentication"),
+    ("node.k8s.io/v1", "node"),
+    ("batch/v1", "batch"),
+    ("storage.k8s.io/v1", "storage"),
+    ("networking.k8s.io/v1", "networking"),
+    ("certificates.k8s.io/v1", "certificates"),
+];
 fn group_for_version_extended(version: &str) -> Option<&'static str> {
-    match version {
-        "coordination.k8s.io/v1" => Some("coordination"),
-        // `kubectl create token` speaks its request type in protobuf; it is a
-        // request object, not a registry kind.
-        "authentication.k8s.io/v1" => Some("authentication"),
-        "node.k8s.io/v1" => Some("node"),
-        "batch/v1" => Some("batch"),
-        "storage.k8s.io/v1" => Some("storage"),
-        "networking.k8s.io/v1" => Some("networking"),
-        "certificates.k8s.io/v1" => Some("certificates"),
-        _ => None,
-    }
+    EXTENDED_PROTOBUF_GROUPS
+        .iter()
+        .find_map(|(api_version, group)| (*api_version == version).then_some(*group))
 }
 fn media_type(content_type: &str) -> &str {
     content_type.split(';').next().unwrap_or("").trim()
@@ -579,71 +581,70 @@ mod tests {
         wire
     }
 
-    #[test]
     /// # Panics
-    /// Panics when grouped protobuf resources do not round-trip through their group descriptor.
-    fn protobuf_grouped_resources_round_trip() {
-        let mut job = dynamic("k8s.io.api.batch.v1.Job").expect("Job descriptor");
-        let mut job_spec = dynamic("k8s.io.api.batch.v1.JobSpec").expect("JobSpec descriptor");
-        job_spec.set_field_by_name("parallelism", Pb::I32(2));
-        job.set_field_by_name("spec", Pb::Message(job_spec));
-        let value = decode(
-            &envelope("batch/v1", "Job", &job),
+    /// Panics when a grouped protobuf resource cannot be decoded.
+    fn decode_grouped(api_version: &str, kind: &str, object: &DynamicMessage) -> Value {
+        decode(
+            &envelope(api_version, kind, object),
             "application/vnd.kubernetes.protobuf",
         )
-        .expect("Job decode");
-        assert_eq!(value.pointer("/apiVersion"), Some(&json!("batch/v1")));
-        assert_eq!(value.pointer("/kind"), Some(&json!("Job")));
-        assert_eq!(value.pointer("/spec/parallelism"), Some(&json!(2)));
+        .expect("grouped resource decode")
+    }
+
+    #[test]
+    /// # Panics
+    /// Panics when batch or storage protobuf resources fail to round-trip.
+    fn protobuf_batch_and_storage_resources_round_trip() {
+        let mut job_spec = dynamic("k8s.io.api.batch.v1.JobSpec").expect("JobSpec descriptor");
+        job_spec.set_field_by_name("parallelism", Pb::I32(2));
+        let mut job = dynamic("k8s.io.api.batch.v1.Job").expect("Job descriptor");
+        job.set_field_by_name("spec", Pb::Message(job_spec));
+        let job = decode_grouped("batch/v1", "Job", &job);
+        assert_eq!(job.pointer("/apiVersion"), Some(&json!("batch/v1")));
+        assert_eq!(job.pointer("/kind"), Some(&json!("Job")));
+        assert_eq!(job.pointer("/spec/parallelism"), Some(&json!(2)));
 
         let mut cron_spec = dynamic("k8s.io.api.batch.v1.CronJobSpec").expect("CronJobSpec");
         cron_spec.set_field_by_name("schedule", Pb::String("*/5 * * * *".into()));
         let mut cron = dynamic("k8s.io.api.batch.v1.CronJob").expect("CronJob descriptor");
         cron.set_field_by_name("spec", Pb::Message(cron_spec));
-        let value = decode(
-            &envelope("batch/v1", "CronJob", &cron),
-            "application/vnd.kubernetes.protobuf",
-        )
-        .expect("CronJob decode");
-        assert_eq!(value.pointer("/apiVersion"), Some(&json!("batch/v1")));
-        assert_eq!(value.pointer("/kind"), Some(&json!("CronJob")));
-        assert_eq!(value.pointer("/spec/schedule"), Some(&json!("*/5 * * * *")));
+        let cron = decode_grouped("batch/v1", "CronJob", &cron);
+        assert_eq!(cron.pointer("/apiVersion"), Some(&json!("batch/v1")));
+        assert_eq!(cron.pointer("/kind"), Some(&json!("CronJob")));
+        assert_eq!(cron.pointer("/spec/schedule"), Some(&json!("*/5 * * * *")));
 
         let mut class =
             dynamic("k8s.io.api.storage.v1.StorageClass").expect("StorageClass descriptor");
         class.set_field_by_name("provisioner", Pb::String("h3s.io/local-path".into()));
-        let value = decode(
-            &envelope("storage.k8s.io/v1", "StorageClass", &class),
-            "application/vnd.kubernetes.protobuf",
-        )
-        .expect("StorageClass decode");
+        let class = decode_grouped("storage.k8s.io/v1", "StorageClass", &class);
         assert_eq!(
-            value.pointer("/apiVersion"),
+            class.pointer("/apiVersion"),
             Some(&json!("storage.k8s.io/v1"))
         );
-        assert_eq!(value.pointer("/kind"), Some(&json!("StorageClass")));
+        assert_eq!(class.pointer("/kind"), Some(&json!("StorageClass")));
         assert_eq!(
-            value.pointer("/provisioner"),
+            class.pointer("/provisioner"),
             Some(&json!("h3s.io/local-path"))
         );
+    }
 
+    #[test]
+    /// # Panics
+    /// Panics when networking or certificate protobuf descriptors fail to round-trip.
+    fn protobuf_networking_and_certificate_resources_round_trip() {
         let mut ingress_spec =
             dynamic("k8s.io.api.networking.v1.IngressSpec").expect("IngressSpec descriptor");
         ingress_spec.set_field_by_name("ingressClassName", Pb::String("traefik".into()));
         let mut ingress = dynamic("k8s.io.api.networking.v1.Ingress").expect("Ingress descriptor");
         ingress.set_field_by_name("spec", Pb::Message(ingress_spec));
-        let value = decode(
-            &envelope("networking.k8s.io/v1", "Ingress", &ingress),
-            "application/vnd.kubernetes.protobuf",
-        )
-        .expect("Ingress decode");
+        let ingress = decode_grouped("networking.k8s.io/v1", "Ingress", &ingress);
         assert_eq!(
-            value.pointer("/apiVersion"),
+            ingress.pointer("/apiVersion"),
             Some(&json!("networking.k8s.io/v1"))
         );
-        assert_eq!(value.pointer("/kind"), Some(&json!("Ingress")));
+        assert_eq!(ingress.pointer("/kind"), Some(&json!("Ingress")));
         assert_eq!(
-            value.pointer("/spec/ingressClassName"),
+            ingress.pointer("/spec/ingressClassName"),
             Some(&json!("traefik"))
         );
 
@@ -652,16 +653,12 @@ mod tests {
         let policy_spec =
             dynamic("k8s.io.api.networking.v1.NetworkPolicySpec").expect("NetworkPolicySpec");
         policy.set_field_by_name("spec", Pb::Message(policy_spec));
-        let value = decode(
-            &envelope("networking.k8s.io/v1", "NetworkPolicy", &policy),
-            "application/vnd.kubernetes.protobuf",
-        )
-        .expect("NetworkPolicy decode");
+        let policy = decode_grouped("networking.k8s.io/v1", "NetworkPolicy", &policy);
         assert_eq!(
-            value.pointer("/apiVersion"),
+            policy.pointer("/apiVersion"),
             Some(&json!("networking.k8s.io/v1"))
         );
-        assert_eq!(value.pointer("/kind"), Some(&json!("NetworkPolicy")));
+        assert_eq!(policy.pointer("/kind"), Some(&json!("NetworkPolicy")));
 
         assert!(POOL
             .get_message_by_name("k8s.io.api.certificates.v1.CertificateSigningRequest")
