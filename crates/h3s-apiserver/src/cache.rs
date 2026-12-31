@@ -10,6 +10,8 @@ use serde_json::Value;
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 
+pub(crate) const WATCH_HUB_CAPACITY: usize = 4096;
+
 pub(crate) struct Caches {
     pub(crate) rbac: authz::RbacCache,
     pub(crate) sa_uids: token::ServiceAccountCache,
@@ -23,7 +25,7 @@ impl Caches {
             rbac: authz::RbacCache::empty(),
             sa_uids: token::ServiceAccountCache::default(),
             pod_refs: nodes::PodRefIndex::empty(),
-            hub: WatchHub::new(2048),
+            hub: WatchHub::new(WATCH_HUB_CAPACITY),
         }
     }
 
@@ -35,7 +37,7 @@ impl Caches {
         let cache = authz::RbacCache::empty();
         cache.replace(rbac);
         let pod_refs = nodes::load_pods_at(store, Some(head)).await?;
-        let hub = WatchHub::new(2048);
+        let hub = WatchHub::new(WATCH_HUB_CAPACITY);
         hub.notify_revision(head).await;
         Ok(Self {
             rbac: cache,
@@ -494,6 +496,13 @@ mod tests {
         task.event(&caches, bookmark).await;
         assert_eq!(task.cursor, 9);
         assert!(caches.hub.current_revision().await >= 9);
+    }
+
+    /// # Panics
+    /// Panics when the API watch hub capacity drifts from the 50-node headroom contract.
+    #[test]
+    fn watch_hub_capacity_matches_50_node_headroom() {
+        assert_eq!(WATCH_HUB_CAPACITY, 4096);
     }
 
     /// # Panics

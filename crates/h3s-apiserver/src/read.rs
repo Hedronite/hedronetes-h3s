@@ -1319,6 +1319,165 @@ mod tests {
         assert!(page.stop.is_some());
     }
     /// # Panics
+    /// Panics when the Pod target resource is absent from the resource table.
+    fn pod_target() -> Target {
+        Target {
+            resource: *RESOURCES.iter().find(|r| r.kind == "Pod").unwrap(),
+            namespace: None,
+            name: None,
+            subresource: None,
+        }
+    }
+
+    /// # Panics
+    /// Panics when a node-scoped watch selection or watch body cannot be created.
+    fn spawn_node_watcher(
+        api: &Api,
+        base: ResourceVersion,
+        index: usize,
+    ) -> tokio::task::JoinHandle<Vec<Bytes>> {
+        let api = api.clone();
+        let target = pod_target();
+        let fields = format!("spec.nodeName=node-{index:02}");
+        let selection = crate::selectors::Selection::parse("", &fields, "Pod").unwrap();
+        let options = WatchOptions {
+            initial: None,
+            requested: None,
+            timeout: Duration::from_secs(5),
+            bookmarks: false,
+        };
+        let anchor = WatchAnchor {
+            cursor: base,
+            snapshot: None,
+            initial_pending: false,
+        };
+        tokio::spawn(async move {
+            let mut body = WatchBody::new(&api, &target, selection, None, &options, &anchor);
+            let mut lines = Vec::new();
+            while lines.is_empty() {
+                let batch = body.next_step().await;
+                lines.extend(batch.lines);
+                if let Some(stop) = batch.stop {
+                    lines.push(stop);
+                    break;
+                }
+                if batch.done {
+                    break;
+                }
+            }
+            lines
+        })
+    }
+
+    /// # Panics
+    /// Panics when a synthetic pod event revision overflows or publishing fails.
+    async fn publish_node_events(api: &Api, base: ResourceVersion) {
+        for index in 0..50 {
+            let offset = u64::try_from(index).unwrap() + 1;
+            let revision = base + offset;
+            let node = format!("node-{index:02}");
+            let name = format!("pod-{index:02}");
+            let value = json!({
+                "apiVersion": "v1",
+                "kind": "Pod",
+                "metadata": {
+                    "name": name,
+                    "namespace": "default",
+                    "resourceVersion": revision.to_string()
+                },
+                "spec": {"nodeName": node}
+            });
+            let key = StoreKey::new(format!("/registry/pods/default/pod-{index:02}")).unwrap();
+            let event = WatchEvent {
+                previous: None,
+                kind: EventKind::Added,
+                revision,
+                object: Some(StoredObject {
+                    key,
+                    value: serde_json::to_vec(&value).unwrap(),
+                    revision,
+                }),
+            };
+            assert!(api.caches.hub.publish(event).await, "publish {revision}");
+        }
+    }
+
+    /// # Panics
+    /// Panics when any of 50 node watchers drops, duplicates, or cross-delivers events.
+    #[tokio::test]
+    async fn fifty_node_watchers_receive_only_own_pod_events_without_drops() {
+        let store: Arc<dyn Storage> = Arc::new(SqliteStore::open(":memory:").await.unwrap());
+        let api = Api::new(store).await.unwrap();
+        let base = api.caches.hub.current_revision().await;
+        let tasks: Vec<_> = (0..50)
+            .map(|index| spawn_node_watcher(&api, base, index))
+            .collect();
+        publish_node_events(&api, base).await;
+        let results = tokio::time::timeout(
+            Duration::from_secs(5),
+            futures_util::future::join_all(tasks),
+        )
+        .await
+        .expect("fanout timeout");
+        for (index, result) in results.into_iter().enumerate() {
+            let lines = result.unwrap();
+            assert_eq!(lines.len(), 1, "node-{index:02} event count");
+            let line = lines.first().unwrap();
+            let value: serde_json::Value = serde_json::from_slice(line.as_ref()).unwrap();
+            assert_eq!(value.get("type"), Some(&json!("ADDED")));
+            let node = format!("node-{index:02}");
+            assert_eq!(value.pointer("/object/spec/nodeName"), Some(&json!(node)));
+            let pod = format!("pod-{index:02}");
+            assert_eq!(value.pointer("/object/metadata/name"), Some(&json!(pod)));
+        }
+        assert_eq!(crate::cache::WATCH_HUB_CAPACITY, 4096);
+    }
+
+    /// # Panics
+    /// Panics when a compacted watch cursor does not receive an explicit 410 Expired error.
+    #[tokio::test]
+    async fn stale_watch_receives_410_expired_after_compaction() {
+        let store: Arc<dyn Storage> = Arc::new(SqliteStore::open(":memory:").await.unwrap());
+        let api = Api::new(Arc::clone(&store)).await.unwrap();
+        let old_cursor = current_revision(&store, "/registry/").await.unwrap();
+        store
+            .create(StoredObject {
+                key: StoreKey::new("/registry/configmaps/default/a").unwrap(),
+                value: serde_json::to_vec(&json!({"metadata":{"name":"a","namespace":"default"}}))
+                    .unwrap(),
+                revision: 0,
+            })
+            .await
+            .unwrap();
+        let floor = current_revision(&store, "/registry/").await.unwrap();
+        assert!(floor > old_cursor);
+        store.compact(floor).await.unwrap();
+        api.caches.hub.set_floor(floor).await;
+        let target = pod_target();
+        let selection = crate::selectors::Selection::parse("", "", "Pod").unwrap();
+        let options = WatchOptions {
+            initial: None,
+            requested: None,
+            timeout: Duration::from_secs(1),
+            bookmarks: false,
+        };
+        let anchor = WatchAnchor {
+            cursor: old_cursor,
+            snapshot: None,
+            initial_pending: false,
+        };
+        let mut body = WatchBody::new(&api, &target, selection, None, &options, &anchor);
+        let batch = body.poll_hub().await;
+        assert!(batch.lines.is_empty());
+        let line = batch.stop.expect("410 stop line");
+        let value: serde_json::Value = serde_json::from_slice(line.as_ref()).unwrap();
+        assert_eq!(value.get("type"), Some(&json!("ERROR")));
+        assert_eq!(value.pointer("/object/code"), Some(&json!(410)));
+        assert_eq!(value.pointer("/object/reason"), Some(&json!("Expired")));
+        assert_eq!(value.pointer("/object/status"), Some(&json!("Failure")));
+    }
+
+    /// # Panics
     /// Panics when watch body fallback, snapshot or wait paths misbehave.
     #[tokio::test]
     async fn watch_body_covers_snapshot_and_guard_failures() {
