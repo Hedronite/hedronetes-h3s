@@ -986,6 +986,7 @@ dependencies = [
  "http",
  "k8s-openapi",
  "kube",
+ "rcgen",
  "rustls",
  "serde_json",
  "tempfile",
@@ -997,6 +998,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "uuid",
+ "x509-parser",
 ]
 
 [[package]]
