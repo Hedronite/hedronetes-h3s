@@ -140,6 +140,9 @@ fn prepare_status(value: &mut Value, old: Option<&Value>, kind: &str) -> Result<
 /// # Errors
 /// Returns an error when the operation or validation fails.
 fn prepare_kind(resource: Resource, value: &mut Value, old: Option<&Value>) -> Result<()> {
+    if resource.kind == "Event" {
+        return prepare_event(value);
+    }
     if matches!(
         resource.kind,
         "Pod" | "Deployment" | "ReplicaSet" | "DaemonSet" | "StatefulSet" | "Job" | "CronJob"
@@ -153,6 +156,23 @@ fn prepare_kind(resource: Resource, value: &mut Value, old: Option<&Value>) -> R
         return prepare_network(resource.kind, value);
     }
     prepare_storage(resource.kind, value, old)
+}
+
+/// # Errors
+/// Returns 422 when a namespaced Event targets a different namespace.
+fn prepare_event(value: &Value) -> Result<()> {
+    let namespace = crate::json_at(value, &["metadata", "namespace"])
+        .as_str()
+        .unwrap_or("");
+    let involved = crate::json_at(value, &["involvedObject", "namespace"])
+        .as_str()
+        .unwrap_or("");
+    if !involved.is_empty() && involved != namespace {
+        return Err(invalid(
+            "Event involvedObject.namespace must match metadata.namespace",
+        ));
+    }
+    Ok(())
 }
 
 /// # Errors
@@ -1986,5 +2006,26 @@ mod tests {
         let null_peer = json!([{"from": [{"ipBlock": null}]}]);
         assert!(validate_policy_peers(&null_peer, "from").is_ok());
         assert!(prepare_network("NetworkPolicy", &mut json!({})).is_err());
+    }
+    /// # Panics
+    /// Panics when Event namespace validation accepts a mismatched involved object.
+    #[test]
+    fn event_preparation_rejects_mismatched_involved_namespace() {
+        let matching = json!({
+            "metadata": {"namespace": "team-a"},
+            "involvedObject": {"namespace": "team-a"}
+        });
+        assert!(prepare_event(&matching).is_ok());
+        let cluster_scoped = json!({
+            "metadata": {"namespace": "team-a"},
+            "involvedObject": {}
+        });
+        assert!(prepare_event(&cluster_scoped).is_ok());
+        let mismatched = json!({
+            "metadata": {"namespace": "team-a"},
+            "involvedObject": {"namespace": "team-b"}
+        });
+        let err = prepare_event(&mismatched).expect_err("namespace mismatch");
+        assert_eq!(err.code, 422);
     }
 }

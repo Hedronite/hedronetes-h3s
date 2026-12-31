@@ -149,7 +149,7 @@ async fn get_with_accept(s: &Server, path: &str, accept: &str) -> (u16, Value) {
     )
 }
 
-fn expected_short_names() -> [(&'static str, &'static [&'static str]); 26] {
+fn expected_short_names() -> [(&'static str, &'static [&'static str]); 27] {
     [
         ("Namespace", &["ns"]),
         ("ConfigMap", &["cm"]),
@@ -177,6 +177,7 @@ fn expected_short_names() -> [(&'static str, &'static [&'static str]); 26] {
         ("ClusterRole", &[]),
         ("ClusterRoleBinding", &[]),
         ("RuntimeClass", &[]),
+        ("Event", &["ev"]),
     ]
 }
 
@@ -260,6 +261,7 @@ fn other_table_fixtures() -> Vec<(&'static str, Value)> {
     let rc = json!({"apiVersion":"node.k8s.io/v1","kind":"RuntimeClass","metadata":{"name":"rc1"},"handler":"runc"});
     let lease = json!({"apiVersion":"coordination.k8s.io/v1","kind":"Lease","metadata":{"name":"n1"},"spec":{"holderIdentity":"n1"}});
     let role = json!({"apiVersion":"rbac.authorization.k8s.io/v1","kind":"Role","metadata":{"name":"r1"},"rules":[{"verbs":["get"],"apiGroups":[""],"resources":["pods"]}]});
+    let event = json!({"apiVersion":"v1","kind":"Event","metadata":{"name":"ev1"},"involvedObject":{"kind":"Pod","name":"pod1","uid":"u1"},"reason":"Scheduled","type":"Normal","message":"assigned to n1"});
     vec![
         ("/api/v1/nodes", node),
         ("/api/v1/namespaces/default/configmaps", cm),
@@ -274,6 +276,7 @@ fn other_table_fixtures() -> Vec<(&'static str, Value)> {
             "/apis/rbac.authorization.k8s.io/v1/namespaces/default/roles",
             role,
         ),
+        ("/api/v1/namespaces/default/events", event),
     ]
 }
 
@@ -365,6 +368,11 @@ const TABLE_CASES: &[(&str, &str, &[&str])] = &[
         "/apis/rbac.authorization.k8s.io/v1/namespaces/default/roles",
         "/apis/rbac.authorization.k8s.io/v1/namespaces/default/roles/r1",
         &["NAME", "AGE"],
+    ),
+    (
+        "/api/v1/namespaces/default/events",
+        "/api/v1/namespaces/default/events/ev1",
+        &["LAST SEEN", "TYPE", "REASON", "OBJECT", "MESSAGE"],
     ),
 ];
 

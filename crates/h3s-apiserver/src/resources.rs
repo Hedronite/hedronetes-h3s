@@ -3,7 +3,7 @@ use k8s_openapi::api::{
     batch::v1::{CronJob, Job},
     coordination::v1::Lease,
     core::v1::{
-        ConfigMap, Endpoints, Namespace, Node, PersistentVolume, PersistentVolumeClaim, Pod,
+        ConfigMap, Endpoints, Event, Namespace, Node, PersistentVolume, PersistentVolumeClaim, Pod,
         Secret, Service, ServiceAccount,
     },
     discovery::v1::EndpointSlice,
@@ -126,6 +126,14 @@ pub(crate) const RESOURCES: &[Resource] = &[
         kind: "Lease",
         namespaced: true,
         convert: convert::<Lease>,
+    },
+    Resource {
+        group: "",
+        version: "v1",
+        plural: "events",
+        kind: "Event",
+        namespaced: true,
+        convert: convert::<Event>,
     },
     Resource {
         group: "rbac.authorization.k8s.io",

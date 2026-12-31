@@ -630,6 +630,36 @@ mod tests {
 
     #[test]
     /// # Panics
+    /// Panics when a core/v1 Event protobuf envelope fails to round-trip.
+    fn protobuf_event_round_trip() {
+        let mut involved =
+            dynamic("k8s.io.api.core.v1.ObjectReference").expect("ObjectReference descriptor");
+        involved.set_field_by_name("kind", Pb::String("Pod".into()));
+        involved.set_field_by_name("name", Pb::String("web".into()));
+        involved.set_field_by_name("namespace", Pb::String("team-a".into()));
+        involved.set_field_by_name("uid", Pb::String("uid-1".into()));
+        let mut event = dynamic("k8s.io.api.core.v1.Event").expect("Event descriptor");
+        event.set_field_by_name("involvedObject", Pb::Message(involved));
+        event.set_field_by_name("reason", Pb::String("Scheduled".into()));
+        event.set_field_by_name("type", Pb::String("Normal".into()));
+        event.set_field_by_name("message", Pb::String("assigned".into()));
+        let value = decode_grouped("v1", "Event", &event);
+        assert_eq!(value.pointer("/apiVersion"), Some(&json!("v1")));
+        assert_eq!(value.pointer("/kind"), Some(&json!("Event")));
+        assert_eq!(value.pointer("/involvedObject/kind"), Some(&json!("Pod")));
+        assert_eq!(value.pointer("/involvedObject/name"), Some(&json!("web")));
+        assert_eq!(
+            value.pointer("/involvedObject/namespace"),
+            Some(&json!("team-a"))
+        );
+        assert_eq!(value.pointer("/involvedObject/uid"), Some(&json!("uid-1")));
+        assert_eq!(value.pointer("/reason"), Some(&json!("Scheduled")));
+        assert_eq!(value.pointer("/type"), Some(&json!("Normal")));
+        assert_eq!(value.pointer("/message"), Some(&json!("assigned")));
+    }
+
+    #[test]
+    /// # Panics
     /// Panics when networking or certificate protobuf descriptors fail to round-trip.
     fn protobuf_networking_and_certificate_resources_round_trip() {
         let mut ingress_spec =
