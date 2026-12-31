@@ -16,6 +16,9 @@ pub fn node_allows(
         return false;
     };
     let read = matches!(request.verb, "get" | "list" | "watch");
+    if node_event_allows(request) {
+        return true;
+    }
     if let Some(allowed) = node_allowlisted_read_or_token(request, read, related) {
         return allowed;
     }
@@ -45,6 +48,14 @@ fn node_pod_allows(
         ("", "pods", Some("status")) => matches!(r.verb, "update" | "patch") && related,
         _ => false,
     }
+}
+
+fn is_node_event(r: &ResourceRequest<'_>) -> bool {
+    matches!((r.group, r.resource, r.subresource), ("", "events", None)) && r.namespace.is_some()
+}
+
+fn node_event_allows(r: &ResourceRequest<'_>) -> bool {
+    is_node_event(r) && matches!(r.verb, "create" | "patch" | "update")
 }
 
 fn is_allowlisted_node_read(r: &ResourceRequest<'_>) -> bool {

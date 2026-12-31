@@ -256,6 +256,7 @@ async fn scheduler_and_network_roles(api: &Api) -> Result {
                 {"apiGroups":[""],"resources":["nodes","pods"],"verbs":["get","list","watch"]},
                 {"apiGroups":[""],"resources":["pods/binding"],"verbs":["create"]},
                 {"apiGroups":[""],"resources":["pods/status"],"verbs":["update"]},
+                {"apiGroups":[""],"resources":["events"],"verbs":["create","patch","update"]},
                 {"apiGroups":["coordination.k8s.io"],"resources":["leases"],"verbs":["list","watch"]}
             ]),
         ),
@@ -522,6 +523,31 @@ mod tests {
         let key = StoreKey::new(path.to_owned()).ok()?;
         let saved = store.get(&key).await.ok()??;
         serde_json::from_slice::<Value>(&saved.value).ok()
+    }
+
+    /// # Panics
+    /// Panics when the scheduler role lacks the Event write grant.
+    #[tokio::test]
+    async fn scheduler_role_seeds_event_write_grant() {
+        let Some((store, _api)) = seeded_store().await else {
+            return;
+        };
+        let role = seed_json(&store, "/registry/clusterroles/h3s-scheduler")
+            .await
+            .expect("scheduler role seeded");
+        let rule = role
+            .get("rules")
+            .and_then(Value::as_array)
+            .and_then(|rules| {
+                rules
+                    .iter()
+                    .find(|rule| rule.pointer("/resources") == Some(&json!(["events"])))
+            });
+        assert_eq!(
+            rule.and_then(|value| value.pointer("/verbs")),
+            Some(&json!(["create", "patch", "update"])),
+            "scheduler event verbs"
+        );
     }
 
     /// # Panics

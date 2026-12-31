@@ -722,6 +722,43 @@ async fn seeded_controller_clusterroles_cover_new_workloads_and_netpol() {
     }
 }
 
+/// # Panics
+/// Panics when the seeded scheduler role lacks or widens Event write verbs.
+#[tokio::test]
+async fn seeded_scheduler_role_grants_event_writes_only() {
+    let Ok(dir) = tempfile::tempdir() else {
+        return;
+    };
+    let s = Server::start(dir.path()).await;
+    let (code, role) = s
+        .json(
+            s.admin(),
+            "GET",
+            "/apis/rbac.authorization.k8s.io/v1/clusterroles/h3s-scheduler",
+            json!({}),
+        )
+        .await;
+    assert_eq!(code, 200, "{role}");
+    let rule = role
+        .get("rules")
+        .and_then(Value::as_array)
+        .and_then(|rules| {
+            rules
+                .iter()
+                .find(|rule| rule.pointer("/resources") == Some(&json!(["events"])))
+        });
+    assert_eq!(
+        rule.and_then(|value| value.pointer("/apiGroups")),
+        Some(&json!([""])),
+        "core events group"
+    );
+    assert_eq!(
+        rule.and_then(|value| value.pointer("/verbs")),
+        Some(&json!(["create", "patch", "update"])),
+        "event write verbs only"
+    );
+}
+
 /// Verifies auto-allocated ClusterIPs skip `10.43.0.10` while explicit reservation succeeds.
 ///
 /// # Panics

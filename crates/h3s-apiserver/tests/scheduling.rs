@@ -267,3 +267,133 @@ async fn event_driven_scheduler_binds_created_pods_under_100ms_p50() {
     run.abort();
     drop(run.await);
 }
+
+fn matching_event(list: &Value, reason: &str) -> Option<Value> {
+    list.get("items")?
+        .as_array()?
+        .iter()
+        .find(|event| event.pointer("/reason") == Some(&json!(reason)))
+        .cloned()
+}
+
+/// # Panics
+/// Panics when the expected scheduler Event is not observed before the deadline.
+async fn wait_event(s: &Server, pod_name: &str, reason: &str) -> Value {
+    let path =
+        format!("/api/v1/namespaces/default/events?fieldSelector=involvedObject.name%3D{pod_name}");
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+    loop {
+        let (code, list) = s.json(s.admin(), "GET", &path, json!({})).await;
+        assert_eq!(code, 200, "{list}");
+        if let Some(event) = matching_event(&list, reason) {
+            return event;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "event {reason} for {pod_name} not observed: {list}"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+}
+
+/// # Panics
+/// Panics when a scheduler Event envelope diverges from the contract.
+fn assert_scheduler_envelope(event: &Value, event_type: &str, reason: &str, message_part: &str) {
+    assert_eq!(
+        event.pointer("/apiVersion"),
+        Some(&json!("v1")),
+        "apiVersion"
+    );
+    assert_eq!(event.pointer("/kind"), Some(&json!("Event")), "kind");
+    assert_eq!(event.pointer("/type"), Some(&json!(event_type)), "type");
+    assert_eq!(event.pointer("/reason"), Some(&json!(reason)), "reason");
+    let reporting = event.pointer("/reportingComponent");
+    assert_eq!(
+        reporting,
+        Some(&json!("h3s-scheduler")),
+        "reportingComponent"
+    );
+    let source = event.pointer("/source/component");
+    assert_eq!(source, Some(&json!("h3s-scheduler")), "source.component");
+    let first = event.pointer("/firstTimestamp").and_then(Value::as_str);
+    assert!(
+        first.is_some_and(|v| !v.is_empty()),
+        "firstTimestamp populated"
+    );
+    let last = event.pointer("/lastTimestamp").and_then(Value::as_str);
+    assert!(
+        last.is_some_and(|v| !v.is_empty()),
+        "lastTimestamp populated"
+    );
+    let message = event
+        .pointer("/message")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    assert!(message.contains(message_part), "message {message:?}");
+}
+
+/// # Panics
+/// Panics when a scheduler Event involvedObject diverges from the contract.
+fn assert_scheduler_involved(event: &Value, name: &str, uid: &Value) {
+    let api_version = event.pointer("/involvedObject/apiVersion");
+    assert_eq!(api_version, Some(&json!("v1")), "involved apiVersion");
+    let kind = event.pointer("/involvedObject/kind");
+    assert_eq!(kind, Some(&json!("Pod")), "involved kind");
+    let involved_name = event.pointer("/involvedObject/name");
+    assert_eq!(involved_name, Some(&json!(name)), "involved name");
+    let namespace = event.pointer("/involvedObject/namespace");
+    assert_eq!(namespace, Some(&json!("default")), "involved namespace");
+    let involved_uid = event.pointer("/involvedObject/uid");
+    assert_eq!(involved_uid, Some(uid), "involved uid");
+}
+
+/// # Panics
+/// Panics when the fixture server or Scheduled event assertion fails.
+#[tokio::test]
+async fn scheduler_emits_scheduled_event_for_bound_pod() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = Server::start(dir.path()).await;
+    node(&s).await;
+    let created = pod(&s, "event-bound", json!({"nodeSelector":{"zone":"a"}})).await;
+    let c = client(&s).await;
+    assert_eq!(
+        h3s_scheduler::reconcile_once(c).await.unwrap(),
+        1,
+        "one pod bound"
+    );
+    let event = wait_event(&s, "event-bound", "Scheduled").await;
+    let uid = created
+        .pointer("/metadata/uid")
+        .cloned()
+        .unwrap_or(Value::Null);
+    assert_scheduler_envelope(&event, "Normal", "Scheduled", "Successfully assigned");
+    assert_scheduler_involved(&event, "event-bound", &uid);
+}
+
+/// # Panics
+/// Panics when the fixture server or FailedScheduling event assertion fails.
+#[tokio::test]
+async fn scheduler_emits_failed_scheduling_event_for_unschedulable_pod() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = Server::start(dir.path()).await;
+    node(&s).await;
+    let created = pod(
+        &s,
+        "event-unschedulable",
+        json!({"nodeSelector":{"zone":"missing"}}),
+    )
+    .await;
+    let c = client(&s).await;
+    assert_eq!(
+        h3s_scheduler::reconcile_once(c).await.unwrap(),
+        0,
+        "no pod bound"
+    );
+    let event = wait_event(&s, "event-unschedulable", "FailedScheduling").await;
+    let uid = created
+        .pointer("/metadata/uid")
+        .cloned()
+        .unwrap_or(Value::Null);
+    assert_scheduler_envelope(&event, "Warning", "FailedScheduling", "Unschedulable");
+    assert_scheduler_involved(&event, "event-unschedulable", &uid);
+}

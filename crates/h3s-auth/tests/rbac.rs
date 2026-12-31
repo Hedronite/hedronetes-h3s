@@ -380,6 +380,79 @@ fn node_authorizer_tokens_are_create_only() {
 }
 
 #[test]
+/// Namespaced node Event writes are allowed; reads and deletes stay denied.
+///
+/// # Panics
+/// Panics when a node Event verb decision differs from the allowlist.
+fn node_authorizer_events_allow_only_namespaced_writes() {
+    let node = node_user("worker");
+    for verb in ["create", "patch", "update"] {
+        let request = ResourceRequest {
+            verb,
+            group: "",
+            resource: "events",
+            subresource: None,
+            namespace: Some("default"),
+            name: None,
+        };
+        assert!(node_allows(&node, &request, None, false), "allowed {verb}");
+    }
+    for verb in ["get", "list", "watch", "delete", "deletecollection"] {
+        let request = ResourceRequest {
+            verb,
+            group: "",
+            resource: "events",
+            subresource: None,
+            namespace: Some("default"),
+            name: Some("ev"),
+        };
+        assert!(!node_allows(&node, &request, None, false), "denied {verb}");
+    }
+}
+
+#[test]
+/// Event allowlist stays default-deny for foreign groups, subresources, scopes, and users.
+///
+/// # Panics
+/// Panics when a foreign Event shape or non-node identity is allowed.
+fn node_authorizer_events_reject_foreign_shapes_and_non_nodes() {
+    let node = node_user("worker");
+    let create = ResourceRequest {
+        verb: "create",
+        group: "",
+        resource: "events",
+        subresource: None,
+        namespace: Some("default"),
+        name: None,
+    };
+    assert!(node_allows(&node, &create, None, false), "node event write");
+    assert!(
+        !node_allows(&user(), &create, None, false),
+        "non-node user denied"
+    );
+    for (verb, group, resource, subresource, namespace) in [
+        ("create", "events.k8s.io", "events", None, Some("default")),
+        ("create", "", "events", Some("status"), Some("default")),
+        ("create", "", "events", None, None),
+        ("create", "", "configmaps", None, Some("default")),
+        ("list", "", "events", None, Some("default")),
+    ] {
+        let request = ResourceRequest {
+            verb,
+            group,
+            resource,
+            subresource,
+            namespace,
+            name: None,
+        };
+        assert!(
+            !node_allows(&node, &request, None, false),
+            "denied {verb} {group} {resource} {subresource:?} {namespace:?}"
+        );
+    }
+}
+
+#[test]
 /// Named lease operations stay in kube-node-lease and never widen to other scopes.
 ///
 /// # Panics
