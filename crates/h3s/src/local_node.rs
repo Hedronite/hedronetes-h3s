@@ -1,6 +1,6 @@
 //! Local node name and reachable interface IP resolution for embedded server agents.
 
-use std::net::{IpAddr, UdpSocket};
+use std::net::{IpAddr, Ipv4Addr, UdpSocket};
 
 /// # Errors
 fn host_node_name() -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
@@ -65,6 +65,29 @@ fn resolve_node_ip(
     validate_node_ip(select_node_ip(explicit, bind_address)?)
 }
 
+fn advertise_ipv4_with(bind: IpAddr, node_ip: Option<IpAddr>, route: Option<IpAddr>) -> Ipv4Addr {
+    if let Some(IpAddr::V4(ip)) = node_ip.filter(|ip| !ip.is_unspecified()) {
+        return ip;
+    }
+    if let IpAddr::V4(ip) = bind {
+        if !ip.is_unspecified() {
+            return ip;
+        }
+    }
+    match route {
+        Some(IpAddr::V4(ip)) if !ip.is_unspecified() => ip,
+        _ => Ipv4Addr::LOCALHOST,
+    }
+}
+
+/// Select the IPv4 address published for the server HTTPS endpoint.
+///
+/// A concrete node IP or non-wildcard bind address wins; otherwise use the
+/// route-selected IPv4 and fall back to loopback when no route is available.
+pub(crate) fn advertise_ipv4(bind: IpAddr, node_ip: Option<IpAddr>) -> Ipv4Addr {
+    advertise_ipv4_with(bind, node_ip, route_source_ip().ok())
+}
+
 /// Resolve the embedded agent's `(node_name, node_ip)` or `None` when disabled.
 ///
 /// # Errors
@@ -87,6 +110,62 @@ pub(crate) fn resolve(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// # Panics
+    /// Panics when the advertised reachable IPv4 choice differs.
+    #[test]
+    fn advertise_ipv4_with_selects_node_bind_route_and_fallback() {
+        let unspecified = Ipv4Addr::UNSPECIFIED.into();
+        let route = Some(Ipv4Addr::new(192, 0, 2, 9).into());
+        let node = Some(Ipv4Addr::new(192, 0, 2, 5).into());
+        let bind = Ipv4Addr::new(192, 0, 2, 7).into();
+        assert_eq!(
+            advertise_ipv4_with(unspecified, node, route),
+            Ipv4Addr::new(192, 0, 2, 5)
+        );
+        assert_eq!(
+            advertise_ipv4_with(bind, None, route),
+            Ipv4Addr::new(192, 0, 2, 7)
+        );
+        assert_eq!(
+            advertise_ipv4_with(unspecified, None, route),
+            Ipv4Addr::new(192, 0, 2, 9)
+        );
+        assert_eq!(
+            advertise_ipv4_with(unspecified, None, Some(Ipv4Addr::UNSPECIFIED.into())),
+            Ipv4Addr::LOCALHOST
+        );
+        assert_eq!(
+            advertise_ipv4_with(unspecified, None, None),
+            Ipv4Addr::LOCALHOST
+        );
+        assert_eq!(
+            advertise_ipv4_with(unspecified, Some(Ipv4Addr::UNSPECIFIED.into()), route),
+            Ipv4Addr::new(192, 0, 2, 9)
+        );
+    }
+
+    /// # Panics
+    /// Panics when the live advertise lookup falls back unexpectedly.
+    #[test]
+    fn advertise_ipv4_prefers_concrete_inputs() {
+        assert_eq!(
+            advertise_ipv4(
+                Ipv4Addr::UNSPECIFIED.into(),
+                Some(Ipv4Addr::new(192, 0, 2, 5).into())
+            ),
+            Ipv4Addr::new(192, 0, 2, 5)
+        );
+        assert_eq!(
+            advertise_ipv4(Ipv4Addr::new(192, 0, 2, 7).into(), None),
+            Ipv4Addr::new(192, 0, 2, 7)
+        );
+        assert_eq!(
+            advertise_ipv4(Ipv4Addr::LOCALHOST.into(), None),
+            Ipv4Addr::LOCALHOST
+        );
+        assert!(!advertise_ipv4(Ipv4Addr::UNSPECIFIED.into(), None).is_unspecified());
+    }
 
     /// # Panics
     /// Panics when host_node_name disagrees with the OS hostname.

@@ -1,8 +1,10 @@
 //! Namespaces and RBAC objects the control plane needs before it serves.
 //! Every object is created once; an existing object is left untouched.
+use crate::services::KUBERNETES_SERVICE_IP;
 use crate::Api;
 use h3s_api::network::{NODE_CIDR_CONTROLLER_ID, NODE_CIDR_PATH};
 use serde_json::{json, Value};
+use std::net::Ipv4Addr;
 
 type Result = std::result::Result<(), h3s_storage::Error>;
 
@@ -42,6 +44,94 @@ async fn namespaces(api: &Api) -> Result {
         api.bootstrap(format!("/registry/namespaces/{namespace}"),json!({"apiVersion":"v1","kind":"Namespace","metadata":{"name":namespace},"status":{"phase":"Active"}})).await?;
     }
     Ok(())
+}
+
+fn kubernetes_service_doc(https_port: u16) -> Value {
+    json!({
+        "apiVersion": "v1",
+        "kind": "Service",
+        "metadata": {
+            "name": "kubernetes",
+            "namespace": "default",
+            "labels": {"component": "apiserver", "provider": "kubernetes"}
+        },
+        "spec": {
+            "clusterIP": KUBERNETES_SERVICE_IP,
+            "clusterIPs": [KUBERNETES_SERVICE_IP],
+            "ipFamilies": ["IPv4"],
+            "ipFamilyPolicy": "SingleStack",
+            "type": "ClusterIP",
+            "sessionAffinity": "None",
+            "ports": [{
+                "name": "https",
+                "protocol": "TCP",
+                "port": 443,
+                "targetPort": https_port
+            }]
+        }
+    })
+}
+
+fn kubernetes_endpoints_doc(address: &str, https_port: u16) -> Value {
+    json!({
+        "apiVersion": "v1",
+        "kind": "Endpoints",
+        "metadata": {
+            "name": "kubernetes",
+            "namespace": "default",
+            "labels": {"component": "apiserver", "provider": "kubernetes"}
+        },
+        "subsets": [{
+            "addresses": [{"ip": address}],
+            "ports": [{"name": "https", "port": https_port, "protocol": "TCP"}]
+        }]
+    })
+}
+
+fn kubernetes_endpointslice_doc(address: &str, https_port: u16) -> Value {
+    json!({
+        "apiVersion": "discovery.k8s.io/v1",
+        "kind": "EndpointSlice",
+        "metadata": {
+            "name": "kubernetes",
+            "namespace": "default",
+            "labels": {"kubernetes.io/service-name": "kubernetes"}
+        },
+        "addressType": "IPv4",
+        "ports": [{"name": "https", "port": https_port, "protocol": "TCP"}],
+        "endpoints": [{
+            "addresses": [address],
+            "conditions": {"ready": true, "serving": true, "terminating": false}
+        }]
+    })
+}
+
+/// Seed the API server's `default/kubernetes` Service, Endpoints and EndpointSlice.
+/// Existing objects are left untouched so restarts and HA servers are idempotent.
+///
+/// # Errors
+/// Returns the storage error when any bootstrap write fails.
+pub(crate) async fn kubernetes_service(
+    api: &Api,
+    advertise_ip: Ipv4Addr,
+    https_port: u16,
+) -> Result {
+    let address = advertise_ip.to_string();
+    api.bootstrap(
+        "/registry/services/default/kubernetes".into(),
+        kubernetes_service_doc(https_port),
+    )
+    .await?;
+    api.bootstrap(
+        "/registry/endpoints/default/kubernetes".into(),
+        kubernetes_endpoints_doc(&address, https_port),
+    )
+    .await?;
+    api.bootstrap(
+        "/registry/endpointslices/default/kubernetes".into(),
+        kubernetes_endpointslice_doc(&address, https_port),
+    )
+    .await
 }
 
 /// System namespaces plus the discovery, controller and scheduler grants.
@@ -253,4 +343,118 @@ pub(crate) async fn node_cidrs(api: &Api) -> Result {
         cluster_role(api, name, rules, subject).await?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use h3s_storage::{ListSelect, SqliteStore, Storage, StoreKey};
+    use std::sync::Arc;
+
+    async fn seeded_store() -> Option<(Arc<dyn Storage>, Api)> {
+        let store = SqliteStore::open(":memory:").await.ok()?;
+        let store: Arc<dyn Storage> = Arc::new(store);
+        let api = Api::new_with_kubernetes_endpoint(
+            Arc::clone(&store),
+            Ipv4Addr::new(127, 0, 0, 1),
+            6443,
+        )
+        .await
+        .ok()?;
+        Some((store, api))
+    }
+    async fn seed_json(store: &Arc<dyn Storage>, path: &str) -> Option<Value> {
+        let key = StoreKey::new(path.to_owned()).ok()?;
+        let saved = store.get(&key).await.ok()??;
+        serde_json::from_slice::<Value>(&saved.value).ok()
+    }
+
+    /// # Panics
+    /// Panics when the seeded Service fields differ from the API contract.
+    #[tokio::test]
+    async fn kubernetes_service_seeded_service_matches_contract() {
+        let Some((store, _api)) = seeded_store().await else {
+            return;
+        };
+        let service = seed_json(&store, "/registry/services/default/kubernetes")
+            .await
+            .expect("seeded Service present");
+        assert_eq!(
+            service.pointer("/spec/clusterIP"),
+            Some(&json!(KUBERNETES_SERVICE_IP))
+        );
+        assert_eq!(service.pointer("/spec/ports/0/port"), Some(&json!(443)));
+        assert_eq!(
+            service.pointer("/spec/ports/0/targetPort"),
+            Some(&json!(6443))
+        );
+        assert_eq!(service.pointer("/spec/type"), Some(&json!("ClusterIP")));
+    }
+
+    /// # Panics
+    /// Panics when the seeded Endpoints fields differ from the API contract.
+    #[tokio::test]
+    async fn kubernetes_service_seeded_endpoints_match_contract() {
+        let Some((store, _api)) = seeded_store().await else {
+            return;
+        };
+        let endpoints = seed_json(&store, "/registry/endpoints/default/kubernetes")
+            .await
+            .expect("seeded Endpoints present");
+        assert_eq!(
+            endpoints.pointer("/subsets/0/addresses/0/ip"),
+            Some(&json!("127.0.0.1"))
+        );
+        assert_eq!(
+            endpoints.pointer("/subsets/0/ports/0/port"),
+            Some(&json!(6443))
+        );
+    }
+
+    /// # Panics
+    /// Panics when the seeded EndpointSlice fields differ from the API contract.
+    #[tokio::test]
+    async fn kubernetes_service_seeded_endpointslice_matches_contract() {
+        let Some((store, _api)) = seeded_store().await else {
+            return;
+        };
+        let slice = seed_json(&store, "/registry/endpointslices/default/kubernetes")
+            .await
+            .expect("seeded EndpointSlice present");
+        assert_eq!(slice.pointer("/addressType"), Some(&json!("IPv4")));
+        assert_eq!(
+            slice.pointer("/metadata/labels/kubernetes.io~1service-name"),
+            Some(&json!("kubernetes"))
+        );
+        assert_eq!(
+            slice.pointer("/endpoints/0/addresses/0"),
+            Some(&json!("127.0.0.1"))
+        );
+        assert_eq!(slice.pointer("/ports/0/port"), Some(&json!(6443)));
+    }
+
+    /// # Panics
+    /// Panics when reseeding clobbers the Service or duplicates the slice.
+    #[tokio::test]
+    async fn kubernetes_service_reseed_is_idempotent() {
+        let Some((store, api)) = seeded_store().await else {
+            return;
+        };
+        let service = seed_json(&store, "/registry/services/default/kubernetes")
+            .await
+            .expect("seeded Service present");
+        let uid = service.pointer("/metadata/uid").cloned();
+        kubernetes_service(&api, Ipv4Addr::new(10, 0, 0, 5), 9443)
+            .await
+            .expect("idempotent reseed");
+        let again = seed_json(&store, "/registry/services/default/kubernetes")
+            .await
+            .expect("service again");
+        assert_eq!(again.pointer("/metadata/uid").cloned(), uid);
+        let list = store
+            .list(ListSelect::new("/registry/endpointslices/default/"))
+            .await
+            .expect("list slices");
+        assert_eq!(list.items.len(), 1, "no duplicate EndpointSlice");
+    }
 }

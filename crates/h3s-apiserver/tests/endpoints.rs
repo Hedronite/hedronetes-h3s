@@ -39,10 +39,17 @@ async fn pod(s: &Server, name: &str, ip: &str, port: u16, ready: bool) -> Value 
     request(s, "PUT", &format!("{PODS}/{name}/status"), p).await
 }
 async fn slices(s: &Server) -> Vec<Value> {
-    request(s, "GET", SLICES, json!({})).await["items"]
-        .as_array()
-        .unwrap()
-        .clone()
+    request(s, "GET", SLICES, json!({}))
+        .await
+        .pointer("/items")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter(|slice| {
+            slice.pointer("/metadata/name").and_then(Value::as_str) != Some("kubernetes")
+        })
+        .cloned()
+        .collect()
 }
 async fn managed(s: &Server) -> Vec<Value> {
     slices(s)

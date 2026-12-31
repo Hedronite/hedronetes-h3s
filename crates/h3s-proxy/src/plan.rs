@@ -1068,6 +1068,37 @@ mod tests {
         );
         assert!(p.render("\";flush ruleset;").is_err());
     }
+    /// # Panics
+    /// Panics if the seeded Kubernetes Service does not render its DNAT rule.
+    #[test]
+    fn seeded_kubernetes_service_dnats_443_to_the_apiserver_https_port() {
+        let svc = json!({
+            "metadata": {"name": "kubernetes", "namespace": "default", "uid": "kubernetes-uid"},
+            "spec": {
+                "clusterIP": "10.43.0.1",
+                "type": "ClusterIP",
+                "sessionAffinity": "None",
+                "ports": [{"name": "https", "port": 443, "protocol": "TCP", "targetPort": 6443}]
+            }
+        });
+        let slice = json!({
+            "metadata": {
+                "name": "kubernetes",
+                "namespace": "default",
+                "labels": {"kubernetes.io/service-name": "kubernetes"}
+            },
+            "addressType": "IPv4",
+            "ports": [{"name": "https", "port": 6443, "protocol": "TCP"}],
+            "endpoints": [{"addresses": ["10.42.0.2"], "conditions": {"ready": true}}]
+        });
+        let rules = plan(&[svc], &[slice], &nodes(), "server")
+            .unwrap()
+            .render(&"a".repeat(64))
+            .unwrap();
+        assert!(rules.contains("ip daddr 10.43.0.1 tcp dport 443 counter jump svc_"));
+        assert!(rules.contains("dnat to 10.42.0.2:6443"));
+    }
+
     #[test]
     fn node_port_frontends_use_the_local_address_and_require_it() {
         let mut slice = slice();

@@ -3,8 +3,8 @@ use k8s_openapi::api::{
     batch::v1::{CronJob, Job},
     coordination::v1::Lease,
     core::v1::{
-        ConfigMap, Namespace, Node, PersistentVolume, PersistentVolumeClaim, Pod, Secret, Service,
-        ServiceAccount,
+        ConfigMap, Endpoints, Namespace, Node, PersistentVolume, PersistentVolumeClaim, Pod,
+        Secret, Service, ServiceAccount,
     },
     discovery::v1::EndpointSlice,
     networking::v1::{Ingress, NetworkPolicy},
@@ -102,6 +102,14 @@ pub(crate) const RESOURCES: &[Resource] = &[
         kind: "ReplicaSet",
         namespaced: true,
         convert: convert::<ReplicaSet>,
+    },
+    Resource {
+        group: "",
+        version: "v1",
+        plural: "endpoints",
+        kind: "Endpoints",
+        namespaced: true,
+        convert: convert::<Endpoints>,
     },
     Resource {
         group: "discovery.k8s.io",

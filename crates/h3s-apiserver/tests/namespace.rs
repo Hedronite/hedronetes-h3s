@@ -149,13 +149,14 @@ async fn get_with_accept(s: &Server, path: &str, accept: &str) -> (u16, Value) {
     )
 }
 
-fn expected_short_names() -> [(&'static str, &'static [&'static str]); 25] {
+fn expected_short_names() -> [(&'static str, &'static [&'static str]); 26] {
     [
         ("Namespace", &["ns"]),
         ("ConfigMap", &["cm"]),
         ("Pod", &["po"]),
         ("Node", &["no"]),
         ("Service", &["svc"]),
+        ("Endpoints", &["ep"]),
         ("ServiceAccount", &["sa"]),
         ("Deployment", &["deploy"]),
         ("ReplicaSet", &["rs"]),
@@ -751,6 +752,154 @@ async fn cluster_ip_allocator_skips_dns_ip_and_allows_explicit_kube_dns() {
         .json(s.admin(), "POST", "/api/v1/namespaces/dns-ns/services", dns)
         .await;
     assert_eq!(code, 422, "duplicate 10.43.0.10 must fail: {dup}");
+}
+
+const KUBE_SVC: &str = "/api/v1/namespaces/default/services/kubernetes";
+const KUBE_EP: &str = "/api/v1/namespaces/default/endpoints/kubernetes";
+const KUBE_SLICE: &str = "/apis/discovery.k8s.io/v1/namespaces/default/endpointslices/kubernetes";
+
+fn at<'a>(value: &'a Value, path: &str) -> &'a Value {
+    value.pointer(path).unwrap_or(&Value::Null)
+}
+/// # Panics
+/// Panics when GET does not return 200.
+async fn get_ok(s: &Server, path: &str) -> Value {
+    let (code, body) = s.json(s.admin(), "GET", path, json!({})).await;
+    assert_eq!(code, 200, "{path}: {body}");
+    body
+}
+/// # Panics
+/// Panics when the seeded Service fields differ from the API contract.
+#[tokio::test]
+async fn default_kubernetes_service_is_seeded() {
+    let Ok(dir) = tempfile::tempdir() else {
+        return;
+    };
+    let s = Server::start(dir.path()).await;
+    let port: u64 = s
+        .endpoint()
+        .rsplit(':')
+        .next()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0);
+    let svc = get_ok(&s, KUBE_SVC).await;
+    assert_eq!(at(&svc, "/spec/clusterIP"), &json!("10.43.0.1"));
+    assert_eq!(at(&svc, "/spec/clusterIPs"), &json!(["10.43.0.1"]));
+    assert_eq!(at(&svc, "/spec/type"), &json!("ClusterIP"));
+    assert_eq!(at(&svc, "/spec/sessionAffinity"), &json!("None"));
+    assert_eq!(at(&svc, "/spec/ports/0/name"), &json!("https"));
+    assert_eq!(at(&svc, "/spec/ports/0/port"), &json!(443));
+    assert_eq!(at(&svc, "/spec/ports/0/targetPort"), &json!(port));
+    assert_eq!(at(&svc, "/metadata/labels/component"), &json!("apiserver"));
+    assert_eq!(at(&svc, "/metadata/labels/provider"), &json!("kubernetes"));
+}
+/// # Panics
+/// Panics when seeded Endpoints or EndpointSlice fields differ.
+#[tokio::test]
+async fn default_kubernetes_endpoints_and_slice_are_seeded() {
+    let Ok(dir) = tempfile::tempdir() else {
+        return;
+    };
+    let s = Server::start(dir.path()).await;
+    let port: u64 = s
+        .endpoint()
+        .rsplit(':')
+        .next()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0);
+    let endpoints = get_ok(&s, KUBE_EP).await;
+    assert_eq!(
+        at(&endpoints, "/subsets/0/addresses/0/ip"),
+        &json!("127.0.0.1")
+    );
+    assert_eq!(at(&endpoints, "/subsets/0/ports/0/port"), &json!(port));
+    let slice = get_ok(&s, KUBE_SLICE).await;
+    assert_eq!(at(&slice, "/addressType"), &json!("IPv4"));
+    assert_eq!(
+        at(&slice, "/metadata/labels/kubernetes.io~1service-name"),
+        &json!("kubernetes")
+    );
+    assert_eq!(at(&slice, "/ports/0/port"), &json!(port));
+    assert_eq!(at(&slice, "/endpoints/0/addresses/0"), &json!("127.0.0.1"));
+}
+/// # Panics
+/// Panics when the reserved address is assignable to another Service.
+#[tokio::test]
+async fn default_kubernetes_ip_is_restricted_to_that_service() {
+    let Ok(dir) = tempfile::tempdir() else {
+        return;
+    };
+    let s = Server::start(dir.path()).await;
+    let other = json!({"apiVersion":"v1","kind":"Service","metadata":{"name":"other"},"spec":{"clusterIP":"10.43.0.1","ports":[{"port":80}]}});
+    let (code, _) = s
+        .json(
+            s.admin(),
+            "POST",
+            "/api/v1/namespaces/default/services",
+            other,
+        )
+        .await;
+    assert_eq!(code, 422, "default/other must not take 10.43.0.1");
+    let kube_system = json!({"apiVersion":"v1","kind":"Service","metadata":{"name":"kubernetes"},"spec":{"clusterIP":"10.43.0.1","ports":[{"port":80}]}});
+    let (code, _) = s
+        .json(
+            s.admin(),
+            "POST",
+            "/api/v1/namespaces/kube-system/services",
+            kube_system,
+        )
+        .await;
+    assert_eq!(code, 422, "kube-system/kubernetes must not take 10.43.0.1");
+    let plain = json!({"apiVersion":"v1","kind":"Service","metadata":{"name":"plain"},"spec":{"ports":[{"port":80}]}});
+    let (code, allocated) = s
+        .json(
+            s.admin(),
+            "POST",
+            "/api/v1/namespaces/default/services",
+            plain,
+        )
+        .await;
+    assert_eq!(code, 201, "{allocated}");
+    assert_eq!(at(&allocated, "/spec/clusterIP"), &json!("10.43.0.2"));
+}
+/// # Panics
+/// Panics when restarting replaces the seeded Service or duplicates slices.
+#[tokio::test]
+async fn default_kubernetes_seed_survives_restart_without_duplicates() {
+    let Ok(dir) = tempfile::tempdir() else {
+        return;
+    };
+    let s = Server::start(dir.path()).await;
+    let svc = get_ok(&s, KUBE_SVC).await;
+    let uid = at(&svc, "/metadata/uid").clone();
+    let s = s.restart(dir.path()).await;
+    let again = get_ok(&s, KUBE_SVC).await;
+    assert_eq!(
+        at(&again, "/metadata/uid"),
+        &uid,
+        "restart keeps Service uid"
+    );
+    let (code, list) = s
+        .json(
+            s.admin(),
+            "GET",
+            "/apis/discovery.k8s.io/v1/namespaces/default/endpointslices",
+            json!({}),
+        )
+        .await;
+    assert_eq!(code, 200, "{list}");
+    let seeded = list
+        .pointer("/items")
+        .and_then(Value::as_array)
+        .map_or(0, |items| {
+            items
+                .iter()
+                .filter(|item| {
+                    item.pointer("/metadata/name").and_then(Value::as_str) == Some("kubernetes")
+                })
+                .count()
+        });
+    assert_eq!(seeded, 1, "no duplicate EndpointSlice: {list}");
 }
 
 /// Checks that apps/v1 discovery advertises `/scale` and seeds a StatefulSet.

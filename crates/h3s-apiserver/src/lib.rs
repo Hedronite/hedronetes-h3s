@@ -244,6 +244,17 @@ impl Api {
     /// # Errors
     /// Returns an error when the operation or validation fails.
     pub async fn new(store: Arc<dyn Storage>) -> std::result::Result<Self, h3s_storage::Error> {
+        Self::new_with_kubernetes_endpoint(store, std::net::Ipv4Addr::LOCALHOST, 6443).await
+    }
+    /// Create the API with the server HTTPS endpoint seeded for `default/kubernetes`.
+    ///
+    /// # Errors
+    /// Returns an error when the operation or validation fails.
+    pub async fn new_with_kubernetes_endpoint(
+        store: Arc<dyn Storage>,
+        advertise_ip: std::net::Ipv4Addr,
+        https_port: u16,
+    ) -> std::result::Result<Self, h3s_storage::Error> {
         let mut api = Self {
             store,
             caches: Arc::new(cache::Caches::empty()),
@@ -255,6 +266,7 @@ impl Api {
             watches: Arc::new(AtomicU64::new(0)),
         };
         seed::cluster(&api).await?;
+        seed::kubernetes_service(&api, advertise_ip, https_port).await?;
         let caches = Arc::new(
             cache::Caches::load(&api.store)
                 .await

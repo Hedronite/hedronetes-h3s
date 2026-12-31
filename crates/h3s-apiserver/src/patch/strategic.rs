@@ -762,6 +762,7 @@ mod tests {
                     | "PersistentVolumeClaim"
                     | "StorageClass"
                     | "Ingress"
+                    | "Endpoints"
                     | "DaemonSet"
                     | "StatefulSet"
                     | "Job"

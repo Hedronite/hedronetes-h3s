@@ -303,13 +303,19 @@ async fn build_api(
     args: &ServerArgs,
     pki: &Arc<h3s_certs::ClusterPki>,
     token: &str,
+    advertise_ip: Ipv4Addr,
+    https_port: u16,
 ) -> Result<h3s_apiserver::Api, Box<dyn std::error::Error + Send + Sync>> {
-    let api = h3s_apiserver::Api::new(Arc::clone(store))
-        .await?
-        .with_max_nodes(usize::from(args.max_nodes))
-        .with_node_cidrs(&args.cluster_cidr, args.node_cidr_mask_size)
-        .await?
-        .with_bootstrap(Arc::clone(pki), token)?;
+    let api = h3s_apiserver::Api::new_with_kubernetes_endpoint(
+        Arc::clone(store),
+        advertise_ip,
+        https_port,
+    )
+    .await?
+    .with_max_nodes(usize::from(args.max_nodes))
+    .with_node_cidrs(&args.cluster_cidr, args.node_cidr_mask_size)
+    .await?
+    .with_bootstrap(Arc::clone(pki), token)?;
     Ok(api)
 }
 
@@ -458,11 +464,20 @@ async fn prepare_serving(
     pki_state: &ServerPkiState,
     store: &Arc<dyn h3s_storage::Storage>,
 ) -> Result<PreparedServer, Box<dyn std::error::Error + Send + Sync>> {
-    let api = build_api(store, args, &pki_state.pki, &pki_state.token).await?;
     let (listener, local, observe_listener, observe_local) = bind_listeners(
         args.bind_address,
         args.https_listen_port,
         args.observability_port,
+    )
+    .await?;
+    let advertise_ip = local_node::advertise_ipv4(args.bind_address, args.node_ip);
+    let api = build_api(
+        store,
+        args,
+        &pki_state.pki,
+        &pki_state.token,
+        advertise_ip,
+        local.port(),
     )
     .await?;
     let endpoint = format!(

@@ -20,6 +20,9 @@ use std::{
 const NODE_PORTS: RangeInclusive<u16> = 30000..=32767;
 const SERVICE_IPV4_BASE: u32 = 0x0a2b_0000;
 const RESERVED_CLUSTER_DNS_IP: Ipv4Addr = Ipv4Addr::new(10, 43, 0, 10);
+/// The API server Service address; reserved for `default/kubernetes` only.
+pub(crate) const KUBERNETES_SERVICE_IP: &str = "10.43.0.1";
+const KUBERNETES_SERVICE_ADDR: Ipv4Addr = Ipv4Addr::new(10, 43, 0, 1);
 const LEDGER_KEY: &str = "/registry/h3s-service-allocations/ledger";
 const ALLOCATION_RETRIES: usize = 32;
 
@@ -392,16 +395,27 @@ fn next_cluster_ip(used: &BTreeSet<Ipv4Addr>) -> Result<String> {
         .ok_or_else(|| Failure::new(503, "ServiceUnavailable", "Service CIDR exhausted"))
 }
 
+/// Whether an explicit ClusterIP is allocatable for the Service identity.
+fn allocatable_cluster_ip(ip: Ipv4Addr, kubernetes_service: bool) -> bool {
+    if ip == KUBERNETES_SERVICE_ADDR {
+        return kubernetes_service;
+    }
+    (SERVICE_IPV4_BASE + 2..SERVICE_IPV4_BASE + 65535).contains(&u32::from(ip))
+}
+
 /// Validate an explicitly requested ClusterIP against range and usage.
 ///
 /// # Errors
 /// Returns a validation failure for an invalid, out-of-range or allocated address.
-fn requested_cluster_ip(requested: &str, used: &BTreeSet<Ipv4Addr>) -> Result<String> {
+fn requested_cluster_ip(
+    requested: &str,
+    used: &BTreeSet<Ipv4Addr>,
+    kubernetes_service: bool,
+) -> Result<String> {
     let ip = requested
         .parse::<Ipv4Addr>()
         .map_err(|err| invalid(&format!("invalid ClusterIP: {err}")))?;
-    let number = u32::from(ip);
-    if !(SERVICE_IPV4_BASE + 2..SERVICE_IPV4_BASE + 65535).contains(&number) {
+    if !allocatable_cluster_ip(ip, kubernetes_service) {
         return Err(invalid("ClusterIP outside allocatable 10.43.0.0/16 range"));
     }
     if used.contains(&ip) {
@@ -410,16 +424,29 @@ fn requested_cluster_ip(requested: &str, used: &BTreeSet<Ipv4Addr>) -> Result<St
     Ok(requested.to_owned())
 }
 
+fn default_kubernetes_service(value: &Value) -> bool {
+    let metadata = value.get("metadata");
+    metadata
+        .and_then(|m| m.get("namespace"))
+        .and_then(Value::as_str)
+        == Some("default")
+        && metadata.and_then(|m| m.get("name")).and_then(Value::as_str) == Some("kubernetes")
+}
+
 /// Resolve the requested, headless or automatic ClusterIP choice.
 ///
 /// # Errors
 /// Returns a validation or exhaustion failure from the chosen allocator.
-fn select_cluster_ip(spec: &Value, used: &BTreeSet<Ipv4Addr>) -> Result<String> {
+fn select_cluster_ip(
+    spec: &Value,
+    used: &BTreeSet<Ipv4Addr>,
+    kubernetes_service: bool,
+) -> Result<String> {
     let requested = spec.get("clusterIP").and_then(Value::as_str).unwrap_or("");
     match requested {
         "None" => Ok("None".to_owned()),
         "" => next_cluster_ip(used),
-        _ => requested_cluster_ip(requested, used),
+        _ => requested_cluster_ip(requested, used, kubernetes_service),
     }
 }
 
@@ -449,9 +476,13 @@ fn fill_cluster_ip(spec: &mut Value, selected: &str) -> Result<()> {
 ///
 /// # Errors
 /// Returns a validation or exhaustion failure from validation or selection.
-fn allocate_cluster_ip(spec: &mut Value, used: &BTreeSet<Ipv4Addr>) -> Result<()> {
+fn allocate_cluster_ip(
+    spec: &mut Value,
+    used: &BTreeSet<Ipv4Addr>,
+    kubernetes_service: bool,
+) -> Result<()> {
     validate_family(spec)?;
-    let selected = select_cluster_ip(spec, used)?;
+    let selected = select_cluster_ip(spec, used, kubernetes_service)?;
     fill_cluster_ip(spec, &selected)
 }
 
@@ -509,12 +540,13 @@ fn plan_create(
     spec: &mut Value,
     used_ips: &BTreeSet<Ipv4Addr>,
     used_ports: &mut BTreeSet<u16>,
+    kubernetes_service: bool,
 ) -> Result<Reservation> {
     if service_kind(spec) == "ExternalName" {
         return external_name_plan(spec);
     }
     let node_port = service_kind(spec) == "NodePort";
-    allocate_cluster_ip(spec, used_ips)?;
+    allocate_cluster_ip(spec, used_ips, kubernetes_service)?;
     let ports = node_ports_for(spec, node_port, used_ports)?;
     Ok(reservation_for_spec(spec, ports))
 }
@@ -581,6 +613,7 @@ fn plan(
     old: Option<&Value>,
     used_ips: &BTreeSet<Ipv4Addr>,
     used_ports: &mut BTreeSet<u16>,
+    kubernetes_service: bool,
 ) -> Result<Reservation> {
     match old {
         Some(old) => {
@@ -589,7 +622,7 @@ fn plan(
                 .ok_or_else(|| invalid("stored Service spec is missing"))?;
             plan_update(spec, old_spec, used_ports)
         }
-        None => plan_create(spec, used_ips, used_ports),
+        None => plan_create(spec, used_ips, used_ports, kubernetes_service),
     }
 }
 
@@ -653,11 +686,18 @@ async fn try_assign_once(
     uid: &str,
 ) -> Result<bool> {
     let mut snap = load_service_snapshot(store, uid).await?;
+    let kubernetes_service = default_kubernetes_service(value);
     let mut candidate = value.clone();
     let spec = candidate
         .get_mut("spec")
         .ok_or_else(|| invalid("Service spec must be an object"))?;
-    let reservation = plan(spec, old, &snap.used_ips, &mut snap.used_ports)?;
+    let reservation = plan(
+        spec,
+        old,
+        &snap.used_ips,
+        &mut snap.used_ports,
+        kubernetes_service,
+    )?;
     if !commit_reservation(store, snap, uid, reservation).await? {
         return Ok(false);
     }
@@ -924,10 +964,41 @@ mod tests {
         }
         assert_eq!(next_cluster_ip(&used).ok(), Some("10.43.0.11".to_owned()));
         assert_eq!(
-            select_cluster_ip(&json!({"clusterIP": "10.43.0.10"}), &used).ok(),
+            next_cluster_ip(&BTreeSet::new()).ok(),
+            Some("10.43.0.2".to_owned())
+        );
+        assert_eq!(
+            select_cluster_ip(&json!({"clusterIP": "10.43.0.10"}), &used, false).ok(),
             Some("10.43.0.10".to_owned())
         );
         used.insert(RESERVED_CLUSTER_DNS_IP);
-        assert!(select_cluster_ip(&json!({"clusterIP": "10.43.0.10"}), &used).is_err());
+        assert!(select_cluster_ip(&json!({"clusterIP": "10.43.0.10"}), &used, false).is_err());
+    }
+
+    /// # Panics
+    /// Panics if the API server address allowlist or identity fails.
+    #[test]
+    fn kubernetes_service_ip_requires_default_kubernetes_identity() {
+        let used = BTreeSet::new();
+        let spec = json!({"clusterIP": "10.43.0.1"});
+        assert_eq!(
+            select_cluster_ip(&spec, &used, true).ok(),
+            Some("10.43.0.1".to_owned())
+        );
+        assert!(select_cluster_ip(&spec, &used, false).is_err());
+        let taken = BTreeSet::from([KUBERNETES_SERVICE_ADDR]);
+        assert!(select_cluster_ip(&spec, &taken, true).is_err());
+        assert!(default_kubernetes_service(
+            &json!({"metadata":{"namespace":"default","name":"kubernetes"}})
+        ));
+        assert!(!default_kubernetes_service(
+            &json!({"metadata":{"namespace":"default","name":"other"}})
+        ));
+        assert!(!default_kubernetes_service(
+            &json!({"metadata":{"namespace":"kube-system","name":"kubernetes"}})
+        ));
+        assert!(!default_kubernetes_service(
+            &json!({"metadata":{"namespace":"team-a","name":"kubernetes"}})
+        ));
     }
 }

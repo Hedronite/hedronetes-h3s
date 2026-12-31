@@ -48,7 +48,21 @@ async fn node_discovery_is_read_only_and_survives_api_restart() {
             let tls = || s.pki.client_config(Some(&identity)).unwrap();
             let (code, list) = s.json(tls(), "GET", collection, json!({})).await;
             assert_eq!(code, 200);
-            assert_eq!(list["items"].as_array().unwrap().len(), 1);
+            let items = list
+                .pointer("/items")
+                .and_then(Value::as_array)
+                .expect("list items array");
+            assert_eq!(items.len(), 2, "seeded kubernetes and web objects");
+            let expected = obj
+                .pointer("/metadata/name")
+                .and_then(Value::as_str)
+                .expect("object metadata.name");
+            assert!(
+                items.iter().any(|item| {
+                    item.pointer("/metadata/name").and_then(Value::as_str) == Some(expected)
+                }),
+                "{list}"
+            );
             assert_eq!(s.json(tls(), "GET", named, json!({})).await.0, 200);
             let watch = s
                 .raw(

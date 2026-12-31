@@ -111,20 +111,23 @@ impl Server {
         node_cidrs: Option<(String, u8)>,
         controllers: bool,
     ) -> Self {
-        let api = Api::new(store)
+        let bind =
+            address.unwrap_or_else(|| "127.0.0.1:0".parse().expect("fixture bind address parses"));
+        let listener = TcpListener::bind(bind)
             .await
-            .unwrap()
-            .with_bootstrap(pki.clone(), JOIN_TOKEN)
-            .unwrap();
+            .expect("fixture listener binds");
+        let address = listener.local_addr().expect("fixture listener address");
+        let api =
+            Api::new_with_kubernetes_endpoint(store, std::net::Ipv4Addr::LOCALHOST, address.port())
+                .await
+                .expect("fixture API initializes")
+                .with_bootstrap(pki.clone(), JOIN_TOKEN)
+                .expect("fixture API bootstrap");
         let api = match &node_cidrs {
             Some((pool, prefix)) => api.with_node_cidrs(pool, *prefix).await.unwrap(),
             None => api,
         };
         let supervisor = api.supervisor();
-        let listener = TcpListener::bind(address.unwrap_or_else(|| "127.0.0.1:0".parse().unwrap()))
-            .await
-            .unwrap();
-        let address = listener.local_addr().unwrap();
         let task = tokio::spawn(h3s_apiserver::serve(
             listener,
             pki.server_config().unwrap(),
