@@ -62,6 +62,10 @@ fn group_for_version_extended(version: &str) -> Option<&'static str> {
         // request object, not a registry kind.
         "authentication.k8s.io/v1" => Some("authentication"),
         "node.k8s.io/v1" => Some("node"),
+        "batch/v1" => Some("batch"),
+        "storage.k8s.io/v1" => Some("storage"),
+        "networking.k8s.io/v1" => Some("networking"),
+        "certificates.k8s.io/v1" => Some("certificates"),
         _ => None,
     }
 }
@@ -551,11 +555,139 @@ mod tests {
             ("coordination.k8s.io/v1", Some("coordination")),
             ("authentication.k8s.io/v1", Some("authentication")),
             ("node.k8s.io/v1", Some("node")),
+            ("batch/v1", Some("batch")),
+            ("storage.k8s.io/v1", Some("storage")),
+            ("networking.k8s.io/v1", Some("networking")),
+            ("certificates.k8s.io/v1", Some("certificates")),
             ("example.com/v1", None),
         ] {
             assert_eq!(group_for_version(version), group, "{version}");
         }
     }
+    /// # Panics
+    /// Panics when the pinned runtime protobuf descriptor is unavailable.
+    fn envelope(api_version: &str, kind: &str, object: &DynamicMessage) -> Vec<u8> {
+        let mut meta = dynamic("k8s.io.apimachinery.pkg.runtime.TypeMeta").expect("type meta");
+        meta.set_field_by_name("apiVersion", Pb::String(api_version.into()));
+        meta.set_field_by_name("kind", Pb::String(kind.into()));
+        let mut envelope =
+            dynamic("k8s.io.apimachinery.pkg.runtime.Unknown").expect("runtime envelope");
+        envelope.set_field_by_name("typeMeta", Pb::Message(meta));
+        envelope.set_field_by_name("raw", Pb::Bytes(object.encode_to_vec().into()));
+        let mut wire = b"k8s\0".to_vec();
+        wire.extend(envelope.encode_to_vec());
+        wire
+    }
+
+    #[test]
+    /// # Panics
+    /// Panics when grouped protobuf resources do not round-trip through their group descriptor.
+    fn protobuf_grouped_resources_round_trip() {
+        let job = dynamic("k8s.io.api.batch.v1.Job").expect("Job descriptor");
+        let mut job = job;
+        let mut job_spec = dynamic("k8s.io.api.batch.v1.JobSpec").expect("JobSpec descriptor");
+        job_spec.set_field_by_name("parallelism", Pb::I32(2));
+        job.set_field_by_name("spec", Pb::Message(job_spec));
+        let value = decode(
+            &envelope("batch/v1", "Job", &job),
+            "application/vnd.kubernetes.protobuf",
+        )
+        .expect("Job decode");
+        assert_eq!(value["apiVersion"], "batch/v1");
+        assert_eq!(value["kind"], "Job");
+        assert_eq!(value["spec"]["parallelism"], 2);
+
+        let mut cron_spec = dynamic("k8s.io.api.batch.v1.CronJobSpec").expect("CronJobSpec");
+        cron_spec.set_field_by_name("schedule", Pb::String("*/5 * * * *".into()));
+        let mut cron = dynamic("k8s.io.api.batch.v1.CronJob").expect("CronJob descriptor");
+        cron.set_field_by_name("spec", Pb::Message(cron_spec));
+        let value = decode(
+            &envelope("batch/v1", "CronJob", &cron),
+            "application/vnd.kubernetes.protobuf",
+        )
+        .expect("CronJob decode");
+        assert_eq!(value["apiVersion"], "batch/v1");
+        assert_eq!(value["kind"], "CronJob");
+        assert_eq!(value["spec"]["schedule"], "*/5 * * * *");
+
+        let mut class =
+            dynamic("k8s.io.api.storage.v1.StorageClass").expect("StorageClass descriptor");
+        class.set_field_by_name("provisioner", Pb::String("h3s.io/local-path".into()));
+        let value = decode(
+            &envelope("storage.k8s.io/v1", "StorageClass", &class),
+            "application/vnd.kubernetes.protobuf",
+        )
+        .expect("StorageClass decode");
+        assert_eq!(value["apiVersion"], "storage.k8s.io/v1");
+        assert_eq!(value["kind"], "StorageClass");
+        assert_eq!(value["provisioner"], "h3s.io/local-path");
+
+        let mut ingress_spec =
+            dynamic("k8s.io.api.networking.v1.IngressSpec").expect("IngressSpec descriptor");
+        ingress_spec.set_field_by_name("ingressClassName", Pb::String("traefik".into()));
+        let mut ingress = dynamic("k8s.io.api.networking.v1.Ingress").expect("Ingress descriptor");
+        ingress.set_field_by_name("spec", Pb::Message(ingress_spec));
+        let value = decode(
+            &envelope("networking.k8s.io/v1", "Ingress", &ingress),
+            "application/vnd.kubernetes.protobuf",
+        )
+        .expect("Ingress decode");
+        assert_eq!(value["apiVersion"], "networking.k8s.io/v1");
+        assert_eq!(value["kind"], "Ingress");
+        assert_eq!(value["spec"]["ingressClassName"], "traefik");
+
+        let mut policy =
+            dynamic("k8s.io.api.networking.v1.NetworkPolicy").expect("NetworkPolicy descriptor");
+        let policy_spec =
+            dynamic("k8s.io.api.networking.v1.NetworkPolicySpec").expect("NetworkPolicySpec");
+        policy.set_field_by_name("spec", Pb::Message(policy_spec));
+        let value = decode(
+            &envelope("networking.k8s.io/v1", "NetworkPolicy", &policy),
+            "application/vnd.kubernetes.protobuf",
+        )
+        .expect("NetworkPolicy decode");
+        assert_eq!(value["apiVersion"], "networking.k8s.io/v1");
+        assert_eq!(value["kind"], "NetworkPolicy");
+
+        assert!(POOL
+            .get_message_by_name("k8s.io.api.certificates.v1.CertificateSigningRequest")
+            .is_some());
+        assert_eq!(
+            group_for_version("certificates.k8s.io/v1"),
+            Some("certificates")
+        );
+        assert!(!supported_message(
+            "CertificateSigningRequest",
+            "certificates.k8s.io/v1"
+        ));
+    }
+
+    #[test]
+    /// # Panics
+    /// Panics when unsupported protobuf groups or unregistered kinds are accepted.
+    fn protobuf_rejects_unsupported_groups_and_unregistered_kinds() {
+        let object = dynamic("k8s.io.api.core.v1.ConfigMap").expect("ConfigMap descriptor");
+        let unsupported_group = decode(
+            &envelope("example.com/v1", "ConfigMap", &object),
+            "application/vnd.kubernetes.protobuf",
+        )
+        .expect_err("unsupported group rejected");
+        assert_eq!(unsupported_group.code, 400);
+        assert_eq!(
+            unsupported_group.message,
+            "unsupported protobuf API version"
+        );
+        let csr = dynamic("k8s.io.api.certificates.v1.CertificateSigningRequest")
+            .expect("CertificateSigningRequest descriptor");
+        let unregistered = decode(
+            &envelope("certificates.k8s.io/v1", "CertificateSigningRequest", &csr),
+            "application/vnd.kubernetes.protobuf",
+        )
+        .expect_err("unregistered CSR kind rejected");
+        assert_eq!(unregistered.code, 400);
+        assert_eq!(unregistered.message, "unsupported protobuf kind");
+    }
+
     #[test]
     /// # Panics
     /// Panics when a RuntimeClass protobuf envelope does not decode via node/v1.
