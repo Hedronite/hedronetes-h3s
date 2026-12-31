@@ -35,18 +35,26 @@ pub(crate) async fn execute(
     query: &Query,
     request: Request<Body>,
 ) -> Result<Response> {
-    // dryRun only means something to a mutation; reads ignore it like upstream.
-    if query.has("dryRun") {
-        return Err(bad("dryRun is not yet implemented"));
-    }
+    let dry_run = parse_dry_run(query)?;
     let (content_type, bytes) = http::body(request).await?;
     let write = Write {
         api,
         user,
         target,
         verb,
+        dry_run,
     };
     dispatch_write(&write, &content_type, &bytes, query).await
+}
+
+/// # Errors
+/// Returns 400 BadRequest when dryRun is neither empty nor All.
+fn parse_dry_run(query: &Query) -> Result<bool> {
+    match query.get("dryRun") {
+        None | Some("") => Ok(false),
+        Some("All") => Ok(true),
+        Some(_) => Err(bad("dryRun must be All")),
+    }
 }
 
 /// # Errors
@@ -62,7 +70,19 @@ fn ensure_bind_actor(write: &Write<'_>) -> Result<()> {
 /// Returns an error when the operation or validation fails.
 async fn binding_write(write: &Write<'_>, content_type: &str, bytes: &[u8]) -> Result<Response> {
     ensure_bind_actor(write)?;
-    bind(write.api, write.target, wire::decode(bytes, content_type)?).await
+    let value = wire::decode(bytes, content_type)?;
+    if write.dry_run {
+        return dry_bind(write.api, write.target, value).await;
+    }
+    bind(write.api, write.target, value).await
+}
+
+/// # Errors
+/// Returns binding validation failures without writing the Pod.
+async fn dry_bind(api: &Api, target: &Target, value: Value) -> Result<Response> {
+    let (binding, node) = parse_binding(target, value)?;
+    let _loaded = load_bindable_pod(api, target, &binding, &node).await?;
+    Ok(success(201))
 }
 
 /// # Errors
@@ -202,6 +222,9 @@ async fn scale_write(write: &Write<'_>, content_type: &str, bytes: &[u8]) -> Res
     let mut parent = object(current.clone())?;
     let current_rv = current.revision.to_string();
     apply_scale_update(write.verb, content_type, bytes, &current_rv, &mut parent)?;
+    if write.dry_run {
+        return Ok(Json(crate::read::scale_view(&parent)).into_response());
+    }
     persist_scale(write.api, k, current.revision, &parent).await
 }
 
@@ -300,6 +323,7 @@ async fn delete_collection_write(write: &Write<'_>, query: &Query) -> Result<Res
             user: write.user,
             target: &target,
             verb: "delete",
+            dry_run: write.dry_run,
         };
         let _response = single.delete(json!({})).await?;
         items.push(value);
@@ -335,6 +359,7 @@ struct Write<'a> {
     user: &'a User,
     target: &'a Target,
     verb: &'a str,
+    dry_run: bool,
 }
 struct Decoded {
     value: Value,
@@ -842,10 +867,16 @@ impl Write<'_> {
         old: Option<&Value>,
         namespace: Option<&Value>,
     ) -> Result<()> {
-        if self.target.resource.kind == "PersistentVolumeClaim" && old.is_none() {
+        if let ("PersistentVolumeClaim", true, false) =
+            (self.target.resource.kind, old.is_none(), self.dry_run)
+        {
             pvc::bind(&self.api.store, value).await?;
         }
-        admit_kind_body(self.api, self.target, value, old, namespace).await?;
+        if let ("Service", true) = (self.target.resource.kind, self.dry_run) {
+            services::validate_dry_run(&self.api.store, value, old).await?;
+        } else {
+            admit_kind_body(self.api, self.target, value, old, namespace).await?;
+        }
         runtime_class::admit_template(self.api, self.target, value).await
     }
 
@@ -867,6 +898,9 @@ impl Write<'_> {
         if old.is_none() && self.api.store.get(k).await?.is_some() {
             return Err(Failure::new(409, "AlreadyExists", "Node already exists"));
         }
+        if self.dry_run {
+            return node_cidrs::validate_dry_run(value, old);
+        }
         node_cidrs::admit(&self.api.store, configured, value, old).await
     }
     /// # Errors
@@ -874,17 +908,15 @@ impl Write<'_> {
     /// Compare-and-set commit. A namespace whose last finalizer just cleared
     /// is removed in the same request.
     async fn persist(&self, k: StoreKey, value: Value, expected: Option<u64>) -> Result<Response> {
+        if self.dry_run {
+            return Ok((persist_code(expected), Json(value)).into_response());
+        }
         let obj = stored(k.clone(), &value)?;
         let result = self.commit_storage(obj, &value, expected).await?;
         if self.finalize_namespace(&k, &result).await? {
             return Ok(success(200));
         }
-        let code = if expected.is_some() {
-            StatusCode::OK
-        } else {
-            StatusCode::CREATED
-        };
-        finish_persist(self.api, &k, &value, code, result)
+        finish_persist(self.api, &k, &value, persist_code(expected), result)
     }
 
     /// # Errors
@@ -941,6 +973,9 @@ impl Write<'_> {
         let (k, current, obj, uid) = self.prepare_delete(&options).await?;
         let _admission_guard = self.api.admission_writes.lock().await;
         nodes::admit(self.user, self.target, self.verb, &obj, Some(&obj))?;
+        if self.dry_run {
+            return Ok(success(200));
+        }
         self.commit_delete(k, current, obj, &uid).await
     }
 
@@ -1165,6 +1200,14 @@ async fn delete_namespace(
 /// Returns an error when the operation or validation fails.
 /// `pods/{name}/binding`: the scheduler's one-shot assignment of a Pod to a
 /// Node. The Pod must be unbound, alive, and match any stated preconditions.
+fn persist_code(expected: Option<u64>) -> StatusCode {
+    if expected.is_some() {
+        StatusCode::OK
+    } else {
+        StatusCode::CREATED
+    }
+}
+
 fn finish_persist(
     api: &Api,
     k: &StoreKey,
@@ -1500,6 +1543,7 @@ mod tests {
             user: &node,
             target: &configmap,
             verb: "create",
+            dry_run: false,
         };
         assert_eq!(ensure_bind_actor(&write).unwrap_err().code, 403);
         let human = h3s_auth::User {

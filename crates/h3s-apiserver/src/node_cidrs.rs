@@ -189,6 +189,12 @@ fn requested_cidr<'a>(value: &'a Value, old: Option<&Value>) -> Result<Option<&'
     Ok(cidr)
 }
 
+/// # Errors
+/// Returns a validation failure without writing the CIDR ledger.
+pub(crate) fn validate_dry_run(value: &Value, old: Option<&Value>) -> Result<()> {
+    requested_cidr(value, old).map(drop)
+}
+
 /// Commit one ledger update, reporting a CAS conflict as retryable.
 ///
 /// # Errors

@@ -43,66 +43,304 @@ fn assert_canonical(value: &Value) {
     assert!(found.is_empty(), "null members {found:?} in {value}");
 }
 
+/// # Panics
+/// Panics when the fixture create request fails.
+async fn create_ok(s: &Server, path: &str, body: Value) -> Value {
+    let (code, created) = s.json(s.admin(), "POST", path, body).await;
+    assert_eq!(code, 201, "{created}");
+    created
+}
+
+fn configmap(name: &str, value: &str) -> Value {
+    json!({
+        "apiVersion": "v1",
+        "kind": "ConfigMap",
+        "metadata": {"name": name},
+        "data": {"value": value}
+    })
+}
+
+/// # Panics
+/// Panics when the collection GET fails or lacks a resourceVersion.
+async fn list_revision(s: &Server, path: &str) -> Value {
+    let (code, body) = s.json(s.admin(), "GET", path, json!({})).await;
+    assert_eq!(code, 200, "{body}");
+    body.pointer("/metadata/resourceVersion")
+        .cloned()
+        .unwrap_or(Value::Null)
+}
+
+/// # Panics
+/// Panics when dry-run create changes persisted state.
 #[tokio::test]
-async fn dry_run_is_rejected_on_writes_only() {
+async fn dry_run_create_leaves_store_unchanged() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = Server::start(dir.path()).await;
+    s.namespace("team-a").await;
+    let list = "/api/v1/namespaces/team-a/configmaps";
+    let before = list_revision(&s, list).await;
+    let (code, created) = s
+        .json(
+            s.admin(),
+            "POST",
+            &format!("{list}?dryRun=All"),
+            configmap("other", "x"),
+        )
+        .await;
+    assert_eq!(code, 201, "{created}");
+    assert_eq!(
+        created.pointer("/metadata/name"),
+        Some(&json!("other")),
+        "create name"
+    );
+    assert_eq!(
+        created.pointer("/data/value"),
+        Some(&json!("x")),
+        "create data"
+    );
+    let (code, missing) = s
+        .json(s.admin(), "GET", &format!("{list}/other"), json!({}))
+        .await;
+    assert_eq!(code, 404, "{missing}");
+    assert_eq!(list_revision(&s, list).await, before, "revision unchanged");
+}
+
+/// # Panics
+/// Panics when dry-run update or patch changes persisted state.
+#[tokio::test]
+async fn dry_run_update_and_patch_leave_store_unchanged() {
     let dir = tempfile::tempdir().unwrap();
     let s = Server::start(dir.path()).await;
     s.namespace("team-a").await;
     let original = s.configmap("settings", "one").await;
     let list = "/api/v1/namespaces/team-a/configmaps";
     let path = "/api/v1/namespaces/team-a/configmaps/settings";
-    // Reads ignore dryRun, as upstream does.
-    let (code, page) = s
-        .json(s.admin(), "GET", &format!("{list}?dryRun=All"), json!({}))
-        .await;
-    assert_eq!(code, 200, "{page}");
-    assert_eq!(page["items"].as_array().unwrap().len(), 1);
-    let (code, got) = s
-        .json(s.admin(), "GET", &format!("{path}?dryRun=All"), json!({}))
-        .await;
-    assert_eq!(code, 200, "{got}");
-    assert_eq!(got, original);
-    let watch = s
-        .raw(
-            s.admin(),
-            "GET",
-            &format!("{list}?watch=true&dryRun=All&timeoutSeconds=1"),
-            json!({}),
-            &[],
-        )
-        .await;
-    assert_eq!(watch.status(), 200);
-    drop(watch);
-    // Every mutation is refused before it can touch the registry.
-    let create = json!({"apiVersion":"v1","kind":"ConfigMap","metadata":{"name":"other"},"data":{"value":"x"}});
-    let update = json!({"apiVersion":"v1","kind":"ConfigMap","metadata":{"name":"settings","resourceVersion":original["metadata"]["resourceVersion"]},"data":{"value":"two"}});
-    for (method, target, body) in [
-        ("POST", list, create),
-        ("PUT", path, update),
-        ("DELETE", path, json!({})),
-    ] {
-        let (code, failure) = s
-            .json(s.admin(), method, &format!("{target}?dryRun=All"), body)
-            .await;
-        assert_eq!(code, 400, "{method}: {failure}");
-        assert_eq!(failure["reason"], "BadRequest", "{failure}");
+    let before = list_revision(&s, list).await;
+    let mut update = original.clone();
+    if let Some(value) = update.pointer_mut("/data/value") {
+        *value = json!("two");
     }
-    let (code, failure) = s
+    let (code, updated) = s
+        .json(s.admin(), "PUT", &format!("{path}?dryRun=All"), update)
+        .await;
+    assert_eq!(code, 200, "{updated}");
+    assert_eq!(
+        updated.pointer("/data/value"),
+        Some(&json!("two")),
+        "update data"
+    );
+    let (code, patched) = s
         .patch(
             s.admin(),
             &format!("{path}?dryRun=All"),
             "application/merge-patch+json",
-            json!({"data":{"value":"two"}}),
+            json!({"data":{"value":"three"}}),
+        )
+        .await;
+    assert_eq!(code, 200, "{patched}");
+    assert_eq!(
+        patched.pointer("/data/value"),
+        Some(&json!("three")),
+        "patch data"
+    );
+    assert_eq!(list_revision(&s, list).await, before, "revision unchanged");
+    let (_, stored) = s.json(s.admin(), "GET", path, json!({})).await;
+    assert_eq!(stored, original, "stored object unchanged");
+}
+
+/// # Panics
+/// Panics when dry-run named delete mutates persisted objects.
+#[tokio::test]
+async fn dry_run_delete_leaves_store_unchanged() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = Server::start(dir.path()).await;
+    s.namespace("team-a").await;
+    let list = "/api/v1/namespaces/team-a/configmaps";
+    let body =
+        json!({"apiVersion":"v1","kind":"ConfigMap","metadata":{"name":"a"},"data":{"value":"v"}});
+    let _created = create_ok(&s, list, body).await;
+    let before = list_revision(&s, list).await;
+    let path = format!("{list}/a");
+    let (code, deleted) = s
+        .json(
+            s.admin(),
+            "DELETE",
+            &format!("{path}?dryRun=All"),
+            json!({}),
+        )
+        .await;
+    assert_eq!(code, 200, "{deleted}");
+    assert_eq!(
+        deleted.pointer("/kind"),
+        Some(&json!("Status")),
+        "status kind"
+    );
+    let (code, kept) = s.json(s.admin(), "GET", &path, json!({})).await;
+    assert_eq!(code, 200, "{kept}");
+    assert_eq!(list_revision(&s, list).await, before, "revision unchanged");
+}
+
+/// # Panics
+/// Panics when dry-run deletecollection mutates persisted objects.
+#[tokio::test]
+async fn dry_run_deletecollection_leaves_store_unchanged() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = Server::start(dir.path()).await;
+    s.namespace("team-a").await;
+    let list = "/api/v1/namespaces/team-a/configmaps";
+    for (name, group) in [("a", "drop"), ("b", "drop"), ("c", "keep")] {
+        let body = json!({"apiVersion":"v1","kind":"ConfigMap","metadata":{"name":name,"labels":{"group":group}},"data":{"value":"v"}});
+        let _created = create_ok(&s, list, body).await;
+    }
+    let before = list_revision(&s, list).await;
+    let collection = format!("{list}?labelSelector=group%3Ddrop&dryRun=All");
+    let (code, deleted) = s.json(s.admin(), "DELETE", &collection, json!({})).await;
+    assert_eq!(code, 200, "{deleted}");
+    assert_eq!(
+        deleted.pointer("/kind"),
+        Some(&json!("ConfigMapList")),
+        "list kind"
+    );
+    let names: Vec<_> = deleted
+        .get("items")
+        .and_then(Value::as_array)
+        .map_or(&[][..], Vec::as_slice)
+        .iter()
+        .filter_map(|item| item.pointer("/metadata/name")?.as_str())
+        .collect();
+    assert_eq!(names, vec!["a", "b"], "collection items");
+    for name in ["a", "b", "c"] {
+        let item = format!("{list}/{name}");
+        let (code, kept) = s.json(s.admin(), "GET", &item, json!({})).await;
+        assert_eq!(code, 200, "{name}: {kept}");
+    }
+    assert_eq!(list_revision(&s, list).await, before, "revision unchanged");
+}
+
+/// # Panics
+/// Panics when dry-run Service create consumes or corrupts the ClusterIP ledger.
+#[tokio::test]
+async fn dry_run_service_create_does_not_reserve_cluster_ip() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = Server::start(dir.path()).await;
+    s.namespace("team-a").await;
+    let services = "/api/v1/namespaces/team-a/services";
+    let dry = json!({"apiVersion":"v1","kind":"Service","metadata":{"name":"dry"},"spec":{"ports":[{"port":80}]}});
+    let (code, created) = s
+        .json(s.admin(), "POST", &format!("{services}?dryRun=All"), dry)
+        .await;
+    assert_eq!(code, 201, "{created}");
+    let ip = created
+        .pointer("/spec/clusterIP")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    assert!(!ip.is_empty(), "would-be clusterIP assigned: {created}");
+    let (_, page) = s.json(s.admin(), "GET", services, json!({})).await;
+    let count = page
+        .get("items")
+        .and_then(Value::as_array)
+        .map_or(0, Vec::len);
+    assert_eq!(count, 0, "no Service persisted: {page}");
+    let real = json!({"apiVersion":"v1","kind":"Service","metadata":{"name":"real"},"spec":{"ports":[{"port":80}]}});
+    let (code, stored) = s.json(s.admin(), "POST", services, real).await;
+    assert_eq!(code, 201, "{stored}");
+    assert_eq!(
+        stored.pointer("/spec/clusterIP").and_then(Value::as_str),
+        Some(ip),
+        "ledger did not reserve dry-run IP"
+    );
+}
+
+/// # Panics
+/// Panics when invalid dryRun values or invalid objects are accepted.
+#[tokio::test]
+async fn dry_run_rejects_invalid_value_and_invalid_objects() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = Server::start(dir.path()).await;
+    s.namespace("team-a").await;
+    let list = "/api/v1/namespaces/team-a/configmaps";
+    let before = list_revision(&s, list).await;
+    let (code, failure) = s
+        .json(
+            s.admin(),
+            "POST",
+            &format!("{list}?dryRun=Invalid"),
+            configmap("valid", "x"),
         )
         .await;
     assert_eq!(code, 400, "{failure}");
-    assert_eq!(s.json(s.admin(), "GET", path, json!({})).await.1, original);
     assert_eq!(
-        s.json(s.admin(), "GET", &format!("{list}/other"), json!({}))
+        failure.pointer("/reason"),
+        Some(&json!("BadRequest")),
+        "reason"
+    );
+    let invalid = json!({"apiVersion":"v1","kind":"ConfigMap","metadata":{"name":"Bad"},"data":{"value":"x"}});
+    let (code, failure) = s
+        .json(s.admin(), "POST", &format!("{list}?dryRun=All"), invalid)
+        .await;
+    assert!(code == 400 || code == 422, "{failure}");
+    assert_eq!(
+        s.json(s.admin(), "GET", &format!("{list}/valid"), json!({}))
             .await
             .0,
-        404
+        404,
+        "invalid option did not write"
     );
+    assert_eq!(list_revision(&s, list).await, before, "revision unchanged");
+}
+
+/// # Panics
+/// Panics when an empty dryRun value is rejected.
+#[tokio::test]
+async fn dry_run_accepts_empty_value() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = Server::start(dir.path()).await;
+    s.namespace("team-a").await;
+    let list = "/api/v1/namespaces/team-a/configmaps";
+    let (code, created) = s
+        .json(
+            s.admin(),
+            "POST",
+            &format!("{list}?dryRun="),
+            configmap("empty", "x"),
+        )
+        .await;
+    assert_eq!(code, 201, "{created}");
+    let (code, stored) = s
+        .json(s.admin(), "GET", &format!("{list}/empty"), json!({}))
+        .await;
+    assert_eq!(code, 200, "{stored}");
+}
+
+/// # Panics
+/// Panics when dry-run status patch mutates the stored Service.
+#[tokio::test]
+async fn dry_run_status_patch_leaves_store_unchanged() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = Server::start(dir.path()).await;
+    s.namespace("team-a").await;
+    let base = "/api/v1/namespaces/team-a/services";
+    let service = json!({"apiVersion":"v1","kind":"Service","metadata":{"name":"svc"},"spec":{"ports":[{"port":80}]}});
+    let original = create_ok(&s, base, service).await;
+    let path = format!("{base}/svc/status?dryRun=All");
+    let (code, patched) = s
+        .patch(
+            s.admin(),
+            &path,
+            "application/merge-patch+json",
+            json!({"status":{"loadBalancer":{"ingress":[{"ip":"203.0.113.9"}]}}}),
+        )
+        .await;
+    assert_eq!(code, 200, "{patched}");
+    assert_eq!(
+        patched.pointer("/status/loadBalancer/ingress/0/ip"),
+        Some(&json!("203.0.113.9")),
+        "status would-be value"
+    );
+    let (_, stored) = s
+        .json(s.admin(), "GET", &format!("{base}/svc"), json!({}))
+        .await;
+    assert_eq!(stored, original, "stored Service unchanged");
 }
 
 #[tokio::test]
@@ -249,4 +487,97 @@ async fn objects_are_normalized_once_and_stored_without_nulls() {
     assert_eq!(code, 200, "{ns}");
     assert_canonical(&ns);
     assert!(ns.get("spec").is_none(), "{ns}");
+}
+
+/// # Panics
+/// Panics when dry-run binding mutates the Pod or returns the wrong status.
+#[tokio::test]
+async fn dry_run_binding_leaves_pod_unbound() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = Server::start(dir.path()).await;
+    let _node = create_ok(
+        &s,
+        "/api/v1/nodes",
+        json!({"apiVersion":"v1","kind":"Node","metadata":{"name":"worker"}}),
+    )
+    .await;
+    let pod = json!({"apiVersion":"v1","kind":"Pod","metadata":{"name":"web"},"spec":{"automountServiceAccountToken":false,"securityContext":{"runAsNonRoot":true,"runAsUser":65534,"seccompProfile":{"type":"RuntimeDefault"}},"containers":[{"name":"web","image":"example.invalid/web:v1","securityContext":{"allowPrivilegeEscalation":false,"capabilities":{"drop":["ALL"]}}}]}});
+    let _created = create_ok(&s, "/api/v1/namespaces/default/pods", pod).await;
+    let binding = json!({"apiVersion":"v1","kind":"Binding","metadata":{"name":"web"},"target":{"apiVersion":"v1","kind":"Node","name":"worker"}});
+    let path = "/api/v1/namespaces/default/pods/web/binding?dryRun=All";
+    let (code, response) = s.json(s.admin(), "POST", path, binding).await;
+    assert_eq!(code, 201, "{response}");
+    let (_, read) = s
+        .json(
+            s.admin(),
+            "GET",
+            "/api/v1/namespaces/default/pods/web",
+            json!({}),
+        )
+        .await;
+    assert!(
+        read.pointer("/spec/nodeName").is_none_or(Value::is_null),
+        "pod remains unbound: {read}"
+    );
+}
+
+/// # Panics
+/// Panics when dry-run Node CIDR validation or ledger suppression fails.
+#[tokio::test]
+async fn dry_run_node_cidr_validates_without_writing_ledger() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = Server::start_with_node_cidrs(dir.path(), "10.42.0.0/16", 24).await;
+    let invalid = json!({"apiVersion":"v1","kind":"Node","metadata":{"name":"bad-node"},"spec":{"podCIDR":"10.42.0.0/24","podCIDRs":["10.42.1.0/24"]}});
+    let (code, failure) = s
+        .json(s.admin(), "POST", "/api/v1/nodes?dryRun=All", invalid)
+        .await;
+    assert_eq!(code, 422, "{failure}");
+    let (code, missing) = s
+        .json(s.admin(), "GET", "/api/v1/nodes/bad-node", json!({}))
+        .await;
+    assert_eq!(code, 404, "{missing}");
+    let valid = json!({"apiVersion":"v1","kind":"Node","metadata":{"name":"good-node"},"spec":{"podCIDR":"10.42.0.0/24","podCIDRs":["10.42.0.0/24"]}});
+    let (code, dry) = s
+        .json(s.admin(), "POST", "/api/v1/nodes?dryRun=All", valid.clone())
+        .await;
+    assert_eq!(code, 201, "{dry}");
+    let (code, real) = s.json(s.admin(), "POST", "/api/v1/nodes", valid).await;
+    assert_eq!(code, 201, "{real}");
+    let dup = json!({"apiVersion":"v1","kind":"Node","metadata":{"name":"dup-node"},"spec":{"podCIDR":"10.42.0.0/24","podCIDRs":["10.42.0.0/24"]}});
+    let (code, duplicate) = s.json(s.admin(), "POST", "/api/v1/nodes", dup).await;
+    assert_eq!(code, 422, "{duplicate}");
+}
+
+/// # Panics
+/// Panics when a dry-run scale update changes the stored workload.
+#[tokio::test]
+async fn dry_run_scale_patch_leaves_store_unchanged() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = Server::start(dir.path()).await;
+    s.namespace("team-a").await;
+    let collection = "/apis/apps/v1/namespaces/team-a/statefulsets";
+    let sts = json!({"apiVersion":"apps/v1","kind":"StatefulSet","metadata":{"name":"db"},"spec":{"serviceName":"db","replicas":1,"selector":{"matchLabels":{"app":"db"}},"template":{"metadata":{"labels":{"app":"db"}},"spec":{"securityContext":{"runAsNonRoot":true,"runAsUser":65534,"seccompProfile":{"type":"RuntimeDefault"}},"containers":[{"name":"db","image":"example.invalid/db:v1","securityContext":{"allowPrivilegeEscalation":false,"capabilities":{"drop":["ALL"]}}}]}}}});
+    let _created = create_ok(&s, collection, sts).await;
+    let scale = "/apis/apps/v1/namespaces/team-a/statefulsets/db/scale";
+    let (code, patched) = s
+        .patch(
+            s.admin(),
+            &format!("{scale}?dryRun=All"),
+            "application/merge-patch+json",
+            json!({"spec":{"replicas":3}}),
+        )
+        .await;
+    assert_eq!(code, 200, "{patched}");
+    assert_eq!(
+        patched.pointer("/spec/replicas"),
+        Some(&json!(3)),
+        "would-be replicas"
+    );
+    let (code, stored) = s.json(s.admin(), "GET", scale, json!({})).await;
+    assert_eq!(code, 200, "{stored}");
+    assert_eq!(
+        stored.pointer("/spec/replicas"),
+        Some(&json!(1)),
+        "stored replicas unchanged"
+    );
 }
