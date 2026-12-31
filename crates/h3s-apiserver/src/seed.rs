@@ -124,7 +124,7 @@ fn is_default_class(value: &Value) -> bool {
 
 /// # Errors
 /// Returns a storage worker error when a stored StorageClass is not valid JSON.
-fn parse_class(saved: StoredObject) -> std::result::Result<Value, h3s_storage::Error> {
+fn parse_class(saved: &StoredObject) -> std::result::Result<Value, h3s_storage::Error> {
     serde_json::from_slice(&saved.value)
         .map_err(|error| h3s_storage::Error::Worker(format!("invalid StorageClass: {error}")))
 }
@@ -138,7 +138,7 @@ async fn storage_class_values(api: &Api) -> std::result::Result<Vec<Value>, h3s_
         let page = api.store.list(select.clone()).await?;
         select.at_revision = Some(page.revision);
         for saved in page.items {
-            values.push(parse_class(saved)?);
+            values.push(parse_class(&saved)?);
         }
         let Some(next) = page.next_after else {
             return Ok(values);

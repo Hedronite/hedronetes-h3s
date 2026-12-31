@@ -398,7 +398,10 @@ mod tests {
         let plain = json!({"metadata":{"name":"plain"}});
         let first = json!({"metadata":{"name":"a","annotations":{"storageclass.kubernetes.io/is-default-class":"true"}}});
         let second = json!({"metadata":{"name":"b","annotations":{"storageclass.kubernetes.io/is-default-class":"true"}}});
-        assert_eq!(default_storage_class_name(&[plain.clone()]), None);
+        assert_eq!(
+            default_storage_class_name(std::slice::from_ref(&plain)),
+            None
+        );
         assert_eq!(default_storage_class_name(&[plain, first, second]), None);
     }
 
