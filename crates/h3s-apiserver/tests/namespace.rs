@@ -149,7 +149,7 @@ async fn get_with_accept(s: &Server, path: &str, accept: &str) -> (u16, Value) {
     )
 }
 
-fn expected_short_names() -> [(&'static str, &'static [&'static str]); 27] {
+fn expected_short_names() -> [(&'static str, &'static [&'static str]); 28] {
     [
         ("Namespace", &["ns"]),
         ("ConfigMap", &["cm"]),
@@ -178,6 +178,7 @@ fn expected_short_names() -> [(&'static str, &'static [&'static str]); 27] {
         ("ClusterRoleBinding", &[]),
         ("RuntimeClass", &[]),
         ("Event", &["ev"]),
+        ("IngressClass", &[]),
     ]
 }
 
@@ -262,6 +263,7 @@ fn other_table_fixtures() -> Vec<(&'static str, Value)> {
     let lease = json!({"apiVersion":"coordination.k8s.io/v1","kind":"Lease","metadata":{"name":"n1"},"spec":{"holderIdentity":"n1"}});
     let role = json!({"apiVersion":"rbac.authorization.k8s.io/v1","kind":"Role","metadata":{"name":"r1"},"rules":[{"verbs":["get"],"apiGroups":[""],"resources":["pods"]}]});
     let event = json!({"apiVersion":"v1","kind":"Event","metadata":{"name":"ev1"},"involvedObject":{"kind":"Pod","name":"pod1","uid":"u1"},"reason":"Scheduled","type":"Normal","message":"assigned to n1"});
+    let ic = json!({"apiVersion":"networking.k8s.io/v1","kind":"IngressClass","metadata":{"name":"ic1"},"spec":{"controller":"k8s.io/ingress-nginx","parameters":{"apiGroup":"k8s.example.com","kind":"IngressParameters","name":"external-lb"}}});
     vec![
         ("/api/v1/nodes", node),
         ("/api/v1/namespaces/default/configmaps", cm),
@@ -277,6 +279,7 @@ fn other_table_fixtures() -> Vec<(&'static str, Value)> {
             role,
         ),
         ("/api/v1/namespaces/default/events", event),
+        ("/apis/networking.k8s.io/v1/ingressclasses", ic),
     ]
 }
 
@@ -373,6 +376,11 @@ const TABLE_CASES: &[(&str, &str, &[&str])] = &[
         "/api/v1/namespaces/default/events",
         "/api/v1/namespaces/default/events/ev1",
         &["LAST SEEN", "TYPE", "REASON", "OBJECT", "MESSAGE"],
+    ),
+    (
+        "/apis/networking.k8s.io/v1/ingressclasses",
+        "/apis/networking.k8s.io/v1/ingressclasses/ic1",
+        &["NAME", "CONTROLLER", "PARAMETERS", "AGE"],
     ),
 ];
 

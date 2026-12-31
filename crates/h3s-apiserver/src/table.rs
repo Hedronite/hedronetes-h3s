@@ -188,6 +188,17 @@ const SA_COLS: &[ColDef] = &[
     col("SECRETS", "integer", 0, "Number of referenced secrets"),
     col("AGE", "string", 0, "Time since creation"),
 ];
+const IC_COLS: &[ColDef] = &[
+    col("NAME", "string", 0, "Name of the ingressclass"),
+    col(
+        "CONTROLLER",
+        "string",
+        0,
+        "Controller that handles this class",
+    ),
+    col("PARAMETERS", "string", 0, "Additional parameters reference"),
+    col("AGE", "string", 0, "Time since creation"),
+];
 const ING_COLS: &[ColDef] = &[
     col("NAME", "string", 0, "Name of the ingress"),
     col("CLASS", "string", 0, "Ingress class name"),
@@ -272,6 +283,7 @@ const KIND_COLUMNS: &[(&str, &[ColDef])] = &[
     ("Secret", SECRET_COLS),
     ("ServiceAccount", SA_COLS),
     ("Ingress", ING_COLS),
+    ("IngressClass", IC_COLS),
     ("PersistentVolume", PV_COLS),
     ("PersistentVolumeClaim", PVC_COLS),
     ("StorageClass", SC_COLS),
@@ -626,6 +638,7 @@ const KIND_CELLS: &[(&str, CellFn)] = &[
     ("Service", service_cells),
     ("EndpointSlice", endpointslice_cells),
     ("Ingress", ingress_cells),
+    ("IngressClass", ingressclass_cells),
     ("PersistentVolume", pv_cells),
     ("PersistentVolumeClaim", pvc_cells),
     ("StorageClass", sc_cells),
@@ -1057,6 +1070,27 @@ fn ingress_cells(item: &Value) -> Vec<Value> {
         }),
         json!(addrs.join(",")),
         json!(ports),
+        age_cell(item),
+    ]
+}
+
+fn ingressclass_parameters(item: &Value) -> String {
+    let parameters = json_at(item, &["spec", "parameters"]);
+    let Some(parameters) = parameters.as_object() else {
+        return "<none>".to_owned();
+    };
+    let kind = parameters.get("kind").and_then(Value::as_str).unwrap_or("");
+    let name = parameters.get("name").and_then(Value::as_str).unwrap_or("");
+    match parameters.get("apiGroup").and_then(Value::as_str) {
+        Some(group) => format!("{kind}.{group}/{name}"),
+        None => format!("{kind}/{name}"),
+    }
+}
+fn ingressclass_cells(item: &Value) -> Vec<Value> {
+    vec![
+        str_or(item, &["metadata", "name"], ""),
+        str_or(item, &["spec", "controller"], ""),
+        json!(ingressclass_parameters(item)),
         age_cell(item),
     ]
 }
@@ -1714,6 +1748,60 @@ mod tests {
             columns_for("Event").len(),
             EVENT_COLS.len(),
             "event columns"
+        );
+    }
+    /// # Panics
+    /// Panics when IngressClass table cells drift from column format.
+    #[test]
+    fn ingressclass_cells_format_controller_parameters_and_age() {
+        let with_group = json!({
+            "metadata": {"name": "nginx", "creationTimestamp": "2023-11-14T22:13:20Z"},
+            "spec": {
+                "controller": "k8s.io/ingress-nginx",
+                "parameters": {
+                    "apiGroup": "k8s.example.com",
+                    "kind": "IngressParameters",
+                    "name": "external-lb"
+                }
+            }
+        });
+        let cells = ingressclass_cells(&with_group);
+        assert_eq!(cells.get(0), Some(&json!("nginx")), "name");
+        assert_eq!(
+            cells.get(1),
+            Some(&json!("k8s.io/ingress-nginx")),
+            "controller"
+        );
+        assert_eq!(
+            cells.get(2),
+            Some(&json!("IngressParameters.k8s.example.com/external-lb")),
+            "qualified parameters"
+        );
+        assert!(cells.get(3).and_then(Value::as_str).is_some(), "age");
+        assert_eq!(columns_for("IngressClass").len(), IC_COLS.len(), "columns");
+    }
+
+    /// # Panics
+    /// Panics when IngressClass parameters formatting drifts.
+    #[test]
+    fn ingressclass_parameters_format_core_missing_and_absent() {
+        let core = json!({
+            "spec": {"parameters": {"kind": "IngressParameters", "name": "local"}}
+        });
+        assert_eq!(
+            ingressclass_parameters(&core),
+            "IngressParameters/local",
+            "core parameters"
+        );
+        assert_eq!(
+            ingressclass_parameters(&json!({"spec": {"parameters": {"name": "local"}}})),
+            "/local",
+            "missing kind"
+        );
+        assert_eq!(
+            ingressclass_parameters(&json!({"spec": {}})),
+            "<none>",
+            "no parameters"
         );
     }
 }

@@ -143,6 +143,9 @@ fn prepare_kind(resource: Resource, value: &mut Value, old: Option<&Value>) -> R
     if resource.kind == "Event" {
         return prepare_event(value);
     }
+    if resource.kind == "IngressClass" {
+        return prepare_ingress_class(value, old);
+    }
     if matches!(
         resource.kind,
         "Pod" | "Deployment" | "ReplicaSet" | "DaemonSet" | "StatefulSet" | "Job" | "CronJob"
@@ -173,6 +176,38 @@ fn prepare_event(value: &Value) -> Result<()> {
         ));
     }
     Ok(())
+}
+
+/// # Errors
+/// Returns 422 when IngressClass spec.controller is invalid or changes on update.
+fn prepare_ingress_class(value: &Value, old: Option<&Value>) -> Result<()> {
+    let controller = crate::json_at(value, &["spec", "controller"])
+        .as_str()
+        .unwrap_or("");
+    if !valid_ingress_controller(controller) {
+        return Err(invalid(
+            "IngressClass spec.controller must be a domain-prefixed path",
+        ));
+    }
+    if let Some(old) = old {
+        let previous = crate::json_at(old, &["spec", "controller"])
+            .as_str()
+            .unwrap_or("");
+        if previous != controller {
+            return Err(invalid("IngressClass spec.controller is immutable"));
+        }
+    }
+    Ok(())
+}
+
+fn valid_ingress_controller(controller: &str) -> bool {
+    let Some((domain, path)) = controller.split_once('/') else {
+        return false;
+    };
+    if controller.as_bytes().get(250).is_some() {
+        return false;
+    }
+    !domain.is_empty() && !path.is_empty() && super::resources::valid_name(domain)
 }
 
 /// # Errors
@@ -2027,5 +2062,38 @@ mod tests {
         });
         let err = prepare_event(&mismatched).expect_err("namespace mismatch");
         assert_eq!(err.code, 422);
+    }
+    /// # Panics
+    /// Panics when IngressClass controller validation or immutability drifts.
+    #[test]
+    fn ingress_class_validates_controller_and_rejects_updates() {
+        let valid = json!({"spec": {"controller": "k8s.io/ingress-nginx"}});
+        assert!(
+            prepare_ingress_class(&valid, None).is_ok(),
+            "valid controller accepted"
+        );
+        for controller in ["", "no-slash", "/path", "k8s.io/", "bad_domain/foo"] {
+            let bad = json!({"spec": {"controller": controller}});
+            let err = prepare_ingress_class(&bad, None).expect_err("invalid controller");
+            assert_eq!(err.code, 422, "controller={controller}");
+        }
+        let long = format!("k8s.io/{}", "a".repeat(244));
+        assert!(
+            prepare_ingress_class(&json!({"spec": {"controller": long}}), None).is_err(),
+            "overlong controller rejected"
+        );
+        let changed = json!({"spec": {"controller": "k8s.io/other"}});
+        let err = prepare_ingress_class(&changed, Some(&valid)).expect_err("immutable update");
+        assert_eq!(err.code, 422, "immutable controller update");
+        let same = json!({
+            "spec": {
+                "controller": "k8s.io/ingress-nginx",
+                "parameters": {"kind": "IngressParameters", "name": "p"}
+            }
+        });
+        assert!(
+            prepare_ingress_class(&same, Some(&valid)).is_ok(),
+            "same controller with parameters accepted"
+        );
     }
 }

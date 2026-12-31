@@ -2,6 +2,8 @@ mod common;
 use common::Server;
 use h3s_storage::SqliteStore;
 use http_body_util::BodyExt;
+use prost::Message;
+use prost_reflect::{DescriptorPool, DynamicMessage, Value as Pb};
 use serde_json::{json, Value};
 
 #[tokio::test]
@@ -1036,4 +1038,145 @@ async fn event_field_selectors_filter_by_involved_and_event_fields() {
             .collect();
         assert_eq!(names, vec!["ev-b"], "{selector}");
     }
+}
+
+/// # Panics
+/// Panics when IngressClass CRUD or update semantics drift.
+#[tokio::test]
+async fn ingressclass_crud_and_parameters_update() {
+    let Ok(dir) = tempfile::tempdir() else { return };
+    let s = Server::start(dir.path()).await;
+    let base = "/apis/networking.k8s.io/v1/ingressclasses";
+    let body = json!({"apiVersion":"networking.k8s.io/v1","kind":"IngressClass","metadata":{"name":"nginx"},"spec":{"controller":"k8s.io/ingress-nginx"}});
+    let (code, created) = s.json(s.admin(), "POST", base, body).await;
+    assert_eq!(code, 201, "{created}");
+    assert_eq!(
+        created.pointer("/apiVersion"),
+        Some(&json!("networking.k8s.io/v1")),
+        "apiVersion"
+    );
+    assert_eq!(
+        created.pointer("/kind"),
+        Some(&json!("IngressClass")),
+        "kind"
+    );
+    assert_eq!(
+        created.pointer("/spec/controller"),
+        Some(&json!("k8s.io/ingress-nginx")),
+        "controller"
+    );
+    let item = format!("{base}/nginx");
+    let (code, read) = s.json(s.admin(), "GET", &item, json!({})).await;
+    assert_eq!(code, 200, "{read}");
+    let mut same = read;
+    if let Some(spec) = same.get_mut("spec").and_then(Value::as_object_mut) {
+        spec.insert(
+            "parameters".to_owned(),
+            json!({"apiGroup":"k8s.example.com","kind":"IngressParameters","name":"external-lb"}),
+        );
+    }
+    let (code, updated) = s.json(s.admin(), "PUT", &item, same).await;
+    assert_eq!(code, 200, "{updated}");
+    assert_eq!(
+        updated.pointer("/spec/parameters/name"),
+        Some(&json!("external-lb")),
+        "parameters updated"
+    );
+}
+
+/// # Panics
+/// Panics when IngressClass controller validation or immutability drifts.
+#[tokio::test]
+async fn ingressclass_controller_validation_and_immutability() {
+    let Ok(dir) = tempfile::tempdir() else { return };
+    let s = Server::start(dir.path()).await;
+    let base = "/apis/networking.k8s.io/v1/ingressclasses";
+    let body = json!({"apiVersion":"networking.k8s.io/v1","kind":"IngressClass","metadata":{"name":"nginx"},"spec":{"controller":"k8s.io/ingress-nginx"}});
+    let (code, created) = s.json(s.admin(), "POST", base, body).await;
+    assert_eq!(code, 201, "{created}");
+    for controller in ["", "no-slash", "k8s.io/"] {
+        let invalid = json!({"apiVersion":"networking.k8s.io/v1","kind":"IngressClass","metadata":{"name":"bad"},"spec":{"controller":controller}});
+        let (code, rejected) = s.json(s.admin(), "POST", base, invalid).await;
+        assert_eq!(code, 422, "{controller}: {rejected}");
+    }
+    let item = format!("{base}/nginx");
+    let mut changed = created;
+    if let Some(controller) = changed.pointer_mut("/spec/controller") {
+        *controller = json!("k8s.io/other");
+    }
+    let (code, rejected) = s.json(s.admin(), "PUT", &item, changed).await;
+    assert_eq!(code, 422, "{rejected}");
+    let (code, deleted) = s.json(s.admin(), "DELETE", &item, json!({})).await;
+    assert_eq!(code, 200, "{deleted}");
+    let (code, missing) = s.json(s.admin(), "GET", &item, json!({})).await;
+    assert_eq!(code, 404, "{missing}");
+}
+
+fn protobuf_ingressclass() -> Option<Vec<u8>> {
+    let pool =
+        DescriptorPool::decode(include_bytes!("../proto/kubernetes-v1.34.bin").as_ref()).ok()?;
+    let mut metadata = DynamicMessage::new(
+        pool.get_message_by_name("k8s.io.apimachinery.pkg.apis.meta.v1.ObjectMeta")?,
+    );
+    metadata.set_field_by_name("name", Pb::String("protobuf-class".into()));
+    let mut spec =
+        DynamicMessage::new(pool.get_message_by_name("k8s.io.api.networking.v1.IngressClassSpec")?);
+    spec.set_field_by_name("controller", Pb::String("k8s.io/ingress-nginx".into()));
+    let mut object =
+        DynamicMessage::new(pool.get_message_by_name("k8s.io.api.networking.v1.IngressClass")?);
+    object.set_field_by_name("spec", Pb::Message(spec));
+    object.set_field_by_name("metadata", Pb::Message(metadata));
+    let mut type_meta =
+        DynamicMessage::new(pool.get_message_by_name("k8s.io.apimachinery.pkg.runtime.TypeMeta")?);
+    type_meta.set_field_by_name("apiVersion", Pb::String("networking.k8s.io/v1".into()));
+    type_meta.set_field_by_name("kind", Pb::String("IngressClass".into()));
+    let mut envelope =
+        DynamicMessage::new(pool.get_message_by_name("k8s.io.apimachinery.pkg.runtime.Unknown")?);
+    envelope.set_field_by_name("typeMeta", Pb::Message(type_meta));
+    envelope.set_field_by_name("raw", Pb::Bytes(object.encode_to_vec().into()));
+    let mut wire = b"k8s\0".to_vec();
+    wire.extend(envelope.encode_to_vec());
+    Some(wire)
+}
+
+/// # Panics
+/// Panics when an IngressClass protobuf request does not decode through networking/v1.
+#[tokio::test]
+async fn ingressclass_protobuf_request_decodes_through_networking_group() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = Server::start(dir.path()).await;
+    let wire = protobuf_ingressclass().unwrap();
+    let response = s
+        .raw_bytes(
+            s.admin(),
+            "POST",
+            "/apis/networking.k8s.io/v1/ingressclasses",
+            wire,
+            &[("Content-Type", "application/vnd.kubernetes.protobuf")],
+        )
+        .await;
+    let code = response.status().as_u16();
+    let bytes = response.into_body().collect().await.unwrap().to_bytes();
+    let created: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(code, 201, "{created}");
+    assert_eq!(
+        created.pointer("/apiVersion"),
+        Some(&json!("networking.k8s.io/v1")),
+        "apiVersion"
+    );
+    assert_eq!(
+        created.pointer("/kind"),
+        Some(&json!("IngressClass")),
+        "kind"
+    );
+    assert_eq!(
+        created.pointer("/spec/controller"),
+        Some(&json!("k8s.io/ingress-nginx")),
+        "controller"
+    );
+    assert_eq!(
+        created.pointer("/metadata/name"),
+        Some(&json!("protobuf-class")),
+        "name"
+    );
 }

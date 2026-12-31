@@ -660,6 +660,45 @@ mod tests {
 
     #[test]
     /// # Panics
+    /// Panics when a networking/v1 IngressClass envelope fails to round-trip.
+    fn protobuf_ingressclass_round_trip() {
+        let mut parameters = dynamic("k8s.io.api.networking.v1.IngressClassParametersReference")
+            .expect("IngressClassParametersReference descriptor");
+        parameters.set_field_by_name("kind", Pb::String("IngressParameters".into()));
+        parameters.set_field_by_name("name", Pb::String("external-lb".into()));
+        let mut spec = dynamic("k8s.io.api.networking.v1.IngressClassSpec")
+            .expect("IngressClassSpec descriptor");
+        spec.set_field_by_name("controller", Pb::String("k8s.io/ingress-nginx".into()));
+        spec.set_field_by_name("parameters", Pb::Message(parameters));
+        let mut class =
+            dynamic("k8s.io.api.networking.v1.IngressClass").expect("IngressClass descriptor");
+        class.set_field_by_name("spec", Pb::Message(spec));
+        let value = decode_grouped("networking.k8s.io/v1", "IngressClass", &class);
+        assert_eq!(
+            value.pointer("/apiVersion"),
+            Some(&json!("networking.k8s.io/v1")),
+            "apiVersion"
+        );
+        assert_eq!(value.pointer("/kind"), Some(&json!("IngressClass")), "kind");
+        assert_eq!(
+            value.pointer("/spec/controller"),
+            Some(&json!("k8s.io/ingress-nginx")),
+            "controller"
+        );
+        assert_eq!(
+            value.pointer("/spec/parameters/kind"),
+            Some(&json!("IngressParameters")),
+            "parameters kind"
+        );
+        assert_eq!(
+            value.pointer("/spec/parameters/name"),
+            Some(&json!("external-lb")),
+            "parameters name"
+        );
+    }
+
+    #[test]
+    /// # Panics
     /// Panics when networking or certificate protobuf descriptors fail to round-trip.
     fn protobuf_networking_and_certificate_resources_round_trip() {
         let mut ingress_spec =

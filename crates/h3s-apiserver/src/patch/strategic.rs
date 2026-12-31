@@ -769,6 +769,7 @@ mod tests {
                     | "CronJob"
                     | "NetworkPolicy"
                     | "Event"
+                    | "IngressClass"
             ) {
                 assert!(schemas()["roots"][resource.kind].is_null());
             } else {
