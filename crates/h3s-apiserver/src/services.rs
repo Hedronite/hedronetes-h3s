@@ -997,6 +997,9 @@ mod tests {
             &json!({"metadata":{"namespace":"default","name":"other"}})
         ));
         assert!(!default_kubernetes_service(
+            &json!({"metadata":{"namespace":"kube-system","name":"kubernetes"}})
+        ));
+        assert!(!default_kubernetes_service(
             &json!({"metadata":{"namespace":"team-a","name":"kubernetes"}})
         ));
     }

@@ -754,12 +754,24 @@ async fn cluster_ip_allocator_skips_dns_ip_and_allows_explicit_kube_dns() {
     assert_eq!(code, 422, "duplicate 10.43.0.10 must fail: {dup}");
 }
 
-/// Verifies default/kubernetes Service, Endpoints and EndpointSlice are seeded idempotently.
-///
+const KUBE_SVC: &str = "/api/v1/namespaces/default/services/kubernetes";
+const KUBE_EP: &str = "/api/v1/namespaces/default/endpoints/kubernetes";
+const KUBE_SLICE: &str = "/apis/discovery.k8s.io/v1/namespaces/default/endpointslices/kubernetes";
+
+fn at<'a>(value: &'a Value, path: &str) -> &'a Value {
+    value.pointer(path).unwrap_or(&Value::Null)
+}
 /// # Panics
-/// Panics if seeded fields, allocation rules, or idempotent restart differ.
+/// Panics when GET does not return 200.
+async fn get_ok(s: &Server, path: &str) -> Value {
+    let (code, body) = s.json(s.admin(), "GET", path, json!({})).await;
+    assert_eq!(code, 200, "{path}: {body}");
+    body
+}
+/// # Panics
+/// Panics when the seeded Service fields differ from the API contract.
 #[tokio::test]
-async fn default_kubernetes_service_endpoints_and_endpointslice_are_seeded_idempotently() {
+async fn default_kubernetes_service_is_seeded() {
     let Ok(dir) = tempfile::tempdir() else {
         return;
     };
@@ -768,102 +780,104 @@ async fn default_kubernetes_service_endpoints_and_endpointslice_are_seeded_idemp
         .endpoint()
         .rsplit(':')
         .next()
-        .and_then(|value| value.parse().ok())
+        .and_then(|v| v.parse().ok())
         .unwrap_or(0);
-    let (code, svc) = s
-        .json(
-            s.admin(),
-            "GET",
-            "/api/v1/namespaces/default/services/kubernetes",
-            json!({}),
-        )
-        .await;
-    assert_eq!(code, 200, "{svc}");
-    assert_eq!(svc["spec"]["clusterIP"], "10.43.0.1");
-    assert_eq!(svc["spec"]["clusterIPs"], json!(["10.43.0.1"]));
-    assert_eq!(svc["spec"]["type"], "ClusterIP");
-    assert_eq!(svc["spec"]["sessionAffinity"], "None");
-    assert_eq!(svc["spec"]["ports"][0]["name"], "https");
-    assert_eq!(svc["spec"]["ports"][0]["port"], 443);
-    assert_eq!(svc["spec"]["ports"][0]["targetPort"], port);
-    assert_eq!(svc["metadata"]["labels"]["component"], "apiserver");
-    assert_eq!(svc["metadata"]["labels"]["provider"], "kubernetes");
-    let (code, endpoints) = s
-        .json(
-            s.admin(),
-            "GET",
-            "/api/v1/namespaces/default/endpoints/kubernetes",
-            json!({}),
-        )
-        .await;
-    assert_eq!(code, 200, "{endpoints}");
-    assert_eq!(endpoints["subsets"][0]["addresses"][0]["ip"], "127.0.0.1");
-    assert_eq!(endpoints["subsets"][0]["ports"][0]["port"], port);
-    let (code, slice) = s
-        .json(
-            s.admin(),
-            "GET",
-            "/apis/discovery.k8s.io/v1/namespaces/default/endpointslices/kubernetes",
-            json!({}),
-        )
-        .await;
-    assert_eq!(code, 200, "{slice}");
-    assert_eq!(slice["addressType"], "IPv4");
+    let svc = get_ok(&s, KUBE_SVC).await;
+    assert_eq!(at(&svc, "/spec/clusterIP"), &json!("10.43.0.1"));
+    assert_eq!(at(&svc, "/spec/clusterIPs"), &json!(["10.43.0.1"]));
+    assert_eq!(at(&svc, "/spec/type"), &json!("ClusterIP"));
+    assert_eq!(at(&svc, "/spec/sessionAffinity"), &json!("None"));
+    assert_eq!(at(&svc, "/spec/ports/0/name"), &json!("https"));
+    assert_eq!(at(&svc, "/spec/ports/0/port"), &json!(443));
+    assert_eq!(at(&svc, "/spec/ports/0/targetPort"), &json!(port));
+    assert_eq!(at(&svc, "/metadata/labels/component"), &json!("apiserver"));
+    assert_eq!(at(&svc, "/metadata/labels/provider"), &json!("kubernetes"));
+}
+/// # Panics
+/// Panics when seeded Endpoints or EndpointSlice fields differ.
+#[tokio::test]
+async fn default_kubernetes_endpoints_and_slice_are_seeded() {
+    let Ok(dir) = tempfile::tempdir() else {
+        return;
+    };
+    let s = Server::start(dir.path()).await;
+    let port: u64 = s
+        .endpoint()
+        .rsplit(':')
+        .next()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0);
+    let endpoints = get_ok(&s, KUBE_EP).await;
     assert_eq!(
-        slice["metadata"]["labels"]["kubernetes.io/service-name"],
-        "kubernetes"
+        at(&endpoints, "/subsets/0/addresses/0/ip"),
+        &json!("127.0.0.1")
     );
-    assert_eq!(slice["ports"][0]["port"], port);
-    assert_eq!(slice["endpoints"][0]["addresses"][0], "127.0.0.1");
-    let uid = svc["metadata"]["uid"].clone();
-    let mut forbidden = json!({"apiVersion":"v1","kind":"Service","metadata":{"name":"other"},"spec":{"clusterIP":"10.43.0.1","ports":[{"port":80}]}});
+    assert_eq!(at(&endpoints, "/subsets/0/ports/0/port"), &json!(port));
+    let slice = get_ok(&s, KUBE_SLICE).await;
+    assert_eq!(at(&slice, "/addressType"), &json!("IPv4"));
     assert_eq!(
-        s.json(
+        at(&slice, "/metadata/labels/kubernetes.io~1service-name"),
+        &json!("kubernetes")
+    );
+    assert_eq!(at(&slice, "/ports/0/port"), &json!(port));
+    assert_eq!(at(&slice, "/endpoints/0/addresses/0"), &json!("127.0.0.1"));
+}
+/// # Panics
+/// Panics when the reserved address is assignable to another Service.
+#[tokio::test]
+async fn default_kubernetes_ip_is_restricted_to_that_service() {
+    let Ok(dir) = tempfile::tempdir() else {
+        return;
+    };
+    let s = Server::start(dir.path()).await;
+    let other = json!({"apiVersion":"v1","kind":"Service","metadata":{"name":"other"},"spec":{"clusterIP":"10.43.0.1","ports":[{"port":80}]}});
+    let (code, _) = s
+        .json(
             s.admin(),
             "POST",
             "/api/v1/namespaces/default/services",
-            forbidden.clone()
+            other,
         )
-        .await
-        .0,
-        422,
-        "non-kubernetes Service must not take 10.43.0.1"
-    );
-    forbidden["metadata"]["namespace"] = json!("kube-system");
-    assert_eq!(
-        s.json(
+        .await;
+    assert_eq!(code, 422, "default/other must not take 10.43.0.1");
+    let kube_system = json!({"apiVersion":"v1","kind":"Service","metadata":{"name":"kubernetes"},"spec":{"clusterIP":"10.43.0.1","ports":[{"port":80}]}});
+    let (code, _) = s
+        .json(
             s.admin(),
             "POST",
             "/api/v1/namespaces/kube-system/services",
-            forbidden
+            kube_system,
         )
-        .await
-        .0,
-        422
-    );
+        .await;
+    assert_eq!(code, 422, "kube-system/kubernetes must not take 10.43.0.1");
+    let plain = json!({"apiVersion":"v1","kind":"Service","metadata":{"name":"plain"},"spec":{"ports":[{"port":80}]}});
     let (code, allocated) = s
         .json(
             s.admin(),
             "POST",
             "/api/v1/namespaces/default/services",
-            json!({"apiVersion":"v1","kind":"Service","metadata":{"name":"plain"},"spec":{"ports":[{"port":80}]}}),
+            plain,
         )
         .await;
     assert_eq!(code, 201, "{allocated}");
-    assert_eq!(allocated["spec"]["clusterIP"], "10.43.0.2");
+    assert_eq!(at(&allocated, "/spec/clusterIP"), &json!("10.43.0.2"));
+}
+/// # Panics
+/// Panics when restarting replaces the seeded Service or duplicates slices.
+#[tokio::test]
+async fn default_kubernetes_seed_survives_restart_without_duplicates() {
+    let Ok(dir) = tempfile::tempdir() else {
+        return;
+    };
+    let s = Server::start(dir.path()).await;
+    let svc = get_ok(&s, KUBE_SVC).await;
+    let uid = at(&svc, "/metadata/uid").clone();
     let s = s.restart(dir.path()).await;
-    let (code, again) = s
-        .json(
-            s.admin(),
-            "GET",
-            "/api/v1/namespaces/default/services/kubernetes",
-            json!({}),
-        )
-        .await;
-    assert_eq!(code, 200, "{again}");
+    let again = get_ok(&s, KUBE_SVC).await;
     assert_eq!(
-        again["metadata"]["uid"], uid,
-        "restart must not replace Service"
+        at(&again, "/metadata/uid"),
+        &uid,
+        "restart keeps Service uid"
     );
     let (code, list) = s
         .json(
@@ -874,12 +888,17 @@ async fn default_kubernetes_service_endpoints_and_endpointslice_are_seeded_idemp
         )
         .await;
     assert_eq!(code, 200, "{list}");
-    let seeded = list["items"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .filter(|item| item["metadata"]["name"] == "kubernetes")
-        .count();
+    let seeded = list
+        .pointer("/items")
+        .and_then(Value::as_array)
+        .map_or(0, |items| {
+            items
+                .iter()
+                .filter(|item| {
+                    item.pointer("/metadata/name").and_then(Value::as_str) == Some("kubernetes")
+                })
+                .count()
+        });
     assert_eq!(seeded, 1, "no duplicate EndpointSlice: {list}");
 }
 

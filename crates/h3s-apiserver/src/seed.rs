@@ -336,71 +336,111 @@ pub(crate) async fn node_cidrs(api: &Api) -> Result {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use h3s_storage::{SqliteStore, Storage, StoreKey};
+    use h3s_storage::{ListSelect, SqliteStore, Storage, StoreKey};
     use std::sync::Arc;
 
-    /// # Panics
-    /// Panics when the seeded Service, Endpoints, or EndpointSlice differs from the API contract.
-    #[tokio::test]
-    async fn kubernetes_service_seeds_stable_objects_and_ignores_reseeding() {
-        let Ok(store) = SqliteStore::open(":memory:").await else {
-            return;
-        };
+    async fn seeded_store() -> Option<(Arc<dyn Storage>, Api)> {
+        let store = SqliteStore::open(":memory:").await.ok()?;
         let store: Arc<dyn Storage> = Arc::new(store);
-        let Ok(api) = Api::new_with_kubernetes_endpoint(
+        let api = Api::new_with_kubernetes_endpoint(
             Arc::clone(&store),
             Ipv4Addr::new(127, 0, 0, 1),
             6443,
         )
         .await
-        else {
+        .ok()?;
+        Some((store, api))
+    }
+    async fn seed_json(store: &Arc<dyn Storage>, path: &str) -> Option<Value> {
+        let key = StoreKey::new(path.to_owned()).ok()?;
+        let saved = store.get(&key).await.ok()??;
+        serde_json::from_slice::<Value>(&saved.value).ok()
+    }
+
+    /// # Panics
+    /// Panics when the seeded Service fields differ from the API contract.
+    #[tokio::test]
+    async fn kubernetes_service_seeded_service_matches_contract() {
+        let Some((store, _api)) = seeded_store().await else {
             return;
         };
-        let read = |path: &str| {
-            let store = Arc::clone(&store);
-            let path = path.to_owned();
-            async move {
-                let key = StoreKey::new(path).ok()?;
-                let saved = store.get(&key).await.ok()??;
-                serde_json::from_slice::<Value>(&saved.value).ok()
-            }
-        };
-        let service = read("/registry/services/default/kubernetes")
+        let service = seed_json(&store, "/registry/services/default/kubernetes")
             .await
-            .expect("service");
-        assert_eq!(service["spec"]["clusterIP"], KUBERNETES_SERVICE_IP);
-        assert_eq!(service["spec"]["ports"][0]["port"], 443);
-        assert_eq!(service["spec"]["ports"][0]["targetPort"], 6443);
-        let endpoints = read("/registry/endpoints/default/kubernetes")
-            .await
-            .expect("endpoints");
-        assert_eq!(endpoints["subsets"][0]["addresses"][0]["ip"], "127.0.0.1");
-        assert_eq!(endpoints["subsets"][0]["ports"][0]["port"], 6443);
-        let slice = read("/registry/endpointslices/default/kubernetes")
-            .await
-            .expect("slice");
-        assert_eq!(slice["addressType"], "IPv4");
+            .expect("seeded Service present");
         assert_eq!(
-            slice["metadata"]["labels"]["kubernetes.io/service-name"],
-            "kubernetes"
+            service.pointer("/spec/clusterIP"),
+            Some(&json!(KUBERNETES_SERVICE_IP))
         );
-        assert_eq!(slice["endpoints"][0]["addresses"][0], "127.0.0.1");
-        assert_eq!(slice["ports"][0]["port"], 6443);
-        let service_uid = service["metadata"]["uid"].clone();
+        assert_eq!(service.pointer("/spec/ports/0/port"), Some(&json!(443)));
+        assert_eq!(
+            service.pointer("/spec/ports/0/targetPort"),
+            Some(&json!(6443))
+        );
+        assert_eq!(service.pointer("/spec/type"), Some(&json!("ClusterIP")));
+    }
+
+    /// # Panics
+    /// Panics when the seeded Endpoints fields differ from the API contract.
+    #[tokio::test]
+    async fn kubernetes_service_seeded_endpoints_match_contract() {
+        let Some((store, _api)) = seeded_store().await else {
+            return;
+        };
+        let endpoints = seed_json(&store, "/registry/endpoints/default/kubernetes")
+            .await
+            .expect("seeded Endpoints present");
+        assert_eq!(
+            endpoints.pointer("/subsets/0/addresses/0/ip"),
+            Some(&json!("127.0.0.1"))
+        );
+        assert_eq!(
+            endpoints.pointer("/subsets/0/ports/0/port"),
+            Some(&json!(6443))
+        );
+    }
+
+    /// # Panics
+    /// Panics when the seeded EndpointSlice fields differ from the API contract.
+    #[tokio::test]
+    async fn kubernetes_service_seeded_endpointslice_matches_contract() {
+        let Some((store, _api)) = seeded_store().await else {
+            return;
+        };
+        let slice = seed_json(&store, "/registry/endpointslices/default/kubernetes")
+            .await
+            .expect("seeded EndpointSlice present");
+        assert_eq!(slice.pointer("/addressType"), Some(&json!("IPv4")));
+        assert_eq!(
+            slice.pointer("/metadata/labels/kubernetes.io~1service-name"),
+            Some(&json!("kubernetes"))
+        );
+        assert_eq!(
+            slice.pointer("/endpoints/0/addresses/0"),
+            Some(&json!("127.0.0.1"))
+        );
+        assert_eq!(slice.pointer("/ports/0/port"), Some(&json!(6443)));
+    }
+
+    /// # Panics
+    /// Panics when reseeding clobbers the Service or duplicates the slice.
+    #[tokio::test]
+    async fn kubernetes_service_reseed_is_idempotent() {
+        let Some((store, api)) = seeded_store().await else {
+            return;
+        };
+        let service = seed_json(&store, "/registry/services/default/kubernetes")
+            .await
+            .expect("seeded Service present");
+        let uid = service.pointer("/metadata/uid").cloned();
         kubernetes_service(&api, Ipv4Addr::new(10, 0, 0, 5), 9443)
             .await
             .expect("idempotent reseed");
-        let again = read("/registry/services/default/kubernetes")
+        let again = seed_json(&store, "/registry/services/default/kubernetes")
             .await
             .expect("service again");
-        assert_eq!(
-            again["metadata"]["uid"], service_uid,
-            "existing Service is not clobbered"
-        );
+        assert_eq!(again.pointer("/metadata/uid").cloned(), uid);
         let list = store
-            .list(h3s_storage::ListSelect::new(
-                "/registry/endpointslices/default/",
-            ))
+            .list(ListSelect::new("/registry/endpointslices/default/"))
             .await
             .expect("list slices");
         assert_eq!(list.items.len(), 1, "no duplicate EndpointSlice");
