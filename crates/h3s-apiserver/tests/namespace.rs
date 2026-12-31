@@ -149,13 +149,14 @@ async fn get_with_accept(s: &Server, path: &str, accept: &str) -> (u16, Value) {
     )
 }
 
-fn expected_short_names() -> [(&'static str, &'static [&'static str]); 25] {
+fn expected_short_names() -> [(&'static str, &'static [&'static str]); 26] {
     [
         ("Namespace", &["ns"]),
         ("ConfigMap", &["cm"]),
         ("Pod", &["po"]),
         ("Node", &["no"]),
         ("Service", &["svc"]),
+        ("Endpoints", &["ep"]),
         ("ServiceAccount", &["sa"]),
         ("Deployment", &["deploy"]),
         ("ReplicaSet", &["rs"]),
@@ -751,6 +752,135 @@ async fn cluster_ip_allocator_skips_dns_ip_and_allows_explicit_kube_dns() {
         .json(s.admin(), "POST", "/api/v1/namespaces/dns-ns/services", dns)
         .await;
     assert_eq!(code, 422, "duplicate 10.43.0.10 must fail: {dup}");
+}
+
+/// Verifies default/kubernetes Service, Endpoints and EndpointSlice are seeded idempotently.
+///
+/// # Panics
+/// Panics if seeded fields, allocation rules, or idempotent restart differ.
+#[tokio::test]
+async fn default_kubernetes_service_endpoints_and_endpointslice_are_seeded_idempotently() {
+    let Ok(dir) = tempfile::tempdir() else {
+        return;
+    };
+    let s = Server::start(dir.path()).await;
+    let port: u64 = s
+        .endpoint()
+        .rsplit(':')
+        .next()
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(0);
+    let (code, svc) = s
+        .json(
+            s.admin(),
+            "GET",
+            "/api/v1/namespaces/default/services/kubernetes",
+            json!({}),
+        )
+        .await;
+    assert_eq!(code, 200, "{svc}");
+    assert_eq!(svc["spec"]["clusterIP"], "10.43.0.1");
+    assert_eq!(svc["spec"]["clusterIPs"], json!(["10.43.0.1"]));
+    assert_eq!(svc["spec"]["type"], "ClusterIP");
+    assert_eq!(svc["spec"]["sessionAffinity"], "None");
+    assert_eq!(svc["spec"]["ports"][0]["name"], "https");
+    assert_eq!(svc["spec"]["ports"][0]["port"], 443);
+    assert_eq!(svc["spec"]["ports"][0]["targetPort"], port);
+    assert_eq!(svc["metadata"]["labels"]["component"], "apiserver");
+    assert_eq!(svc["metadata"]["labels"]["provider"], "kubernetes");
+    let (code, endpoints) = s
+        .json(
+            s.admin(),
+            "GET",
+            "/api/v1/namespaces/default/endpoints/kubernetes",
+            json!({}),
+        )
+        .await;
+    assert_eq!(code, 200, "{endpoints}");
+    assert_eq!(endpoints["subsets"][0]["addresses"][0]["ip"], "127.0.0.1");
+    assert_eq!(endpoints["subsets"][0]["ports"][0]["port"], port);
+    let (code, slice) = s
+        .json(
+            s.admin(),
+            "GET",
+            "/apis/discovery.k8s.io/v1/namespaces/default/endpointslices/kubernetes",
+            json!({}),
+        )
+        .await;
+    assert_eq!(code, 200, "{slice}");
+    assert_eq!(slice["addressType"], "IPv4");
+    assert_eq!(
+        slice["metadata"]["labels"]["kubernetes.io/service-name"],
+        "kubernetes"
+    );
+    assert_eq!(slice["ports"][0]["port"], port);
+    assert_eq!(slice["endpoints"][0]["addresses"][0], "127.0.0.1");
+    let uid = svc["metadata"]["uid"].clone();
+    let mut forbidden = json!({"apiVersion":"v1","kind":"Service","metadata":{"name":"other"},"spec":{"clusterIP":"10.43.0.1","ports":[{"port":80}]}});
+    assert_eq!(
+        s.json(
+            s.admin(),
+            "POST",
+            "/api/v1/namespaces/default/services",
+            forbidden.clone()
+        )
+        .await
+        .0,
+        422,
+        "non-kubernetes Service must not take 10.43.0.1"
+    );
+    forbidden["metadata"]["namespace"] = json!("kube-system");
+    assert_eq!(
+        s.json(
+            s.admin(),
+            "POST",
+            "/api/v1/namespaces/kube-system/services",
+            forbidden
+        )
+        .await
+        .0,
+        422
+    );
+    let (code, allocated) = s
+        .json(
+            s.admin(),
+            "POST",
+            "/api/v1/namespaces/default/services",
+            json!({"apiVersion":"v1","kind":"Service","metadata":{"name":"plain"},"spec":{"ports":[{"port":80}]}}),
+        )
+        .await;
+    assert_eq!(code, 201, "{allocated}");
+    assert_eq!(allocated["spec"]["clusterIP"], "10.43.0.2");
+    let s = s.restart(dir.path()).await;
+    let (code, again) = s
+        .json(
+            s.admin(),
+            "GET",
+            "/api/v1/namespaces/default/services/kubernetes",
+            json!({}),
+        )
+        .await;
+    assert_eq!(code, 200, "{again}");
+    assert_eq!(
+        again["metadata"]["uid"], uid,
+        "restart must not replace Service"
+    );
+    let (code, list) = s
+        .json(
+            s.admin(),
+            "GET",
+            "/apis/discovery.k8s.io/v1/namespaces/default/endpointslices",
+            json!({}),
+        )
+        .await;
+    assert_eq!(code, 200, "{list}");
+    let seeded = list["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|item| item["metadata"]["name"] == "kubernetes")
+        .count();
+    assert_eq!(seeded, 1, "no duplicate EndpointSlice: {list}");
 }
 
 /// Checks that apps/v1 discovery advertises `/scale` and seeds a StatefulSet.

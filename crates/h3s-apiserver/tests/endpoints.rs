@@ -42,7 +42,10 @@ async fn slices(s: &Server) -> Vec<Value> {
     request(s, "GET", SLICES, json!({})).await["items"]
         .as_array()
         .unwrap()
-        .clone()
+        .iter()
+        .filter(|slice| slice["metadata"]["name"] != "kubernetes")
+        .cloned()
+        .collect()
 }
 async fn managed(s: &Server) -> Vec<Value> {
     slices(s)

@@ -1,8 +1,10 @@
 //! Namespaces and RBAC objects the control plane needs before it serves.
 //! Every object is created once; an existing object is left untouched.
+use crate::services::KUBERNETES_SERVICE_IP;
 use crate::Api;
 use h3s_api::network::{NODE_CIDR_CONTROLLER_ID, NODE_CIDR_PATH};
 use serde_json::{json, Value};
+use std::net::Ipv4Addr;
 
 type Result = std::result::Result<(), h3s_storage::Error>;
 
@@ -42,6 +44,82 @@ async fn namespaces(api: &Api) -> Result {
         api.bootstrap(format!("/registry/namespaces/{namespace}"),json!({"apiVersion":"v1","kind":"Namespace","metadata":{"name":namespace},"status":{"phase":"Active"}})).await?;
     }
     Ok(())
+}
+
+/// Seed the API server's `default/kubernetes` Service, Endpoints and EndpointSlice.
+/// Existing objects are left untouched so restarts and HA servers are idempotent.
+///
+/// # Errors
+/// Returns the storage error when any bootstrap write fails.
+pub(crate) async fn kubernetes_service(
+    api: &Api,
+    advertise_ip: Ipv4Addr,
+    https_port: u16,
+) -> Result {
+    let address = advertise_ip.to_string();
+    api.bootstrap(
+        "/registry/services/default/kubernetes".into(),
+        json!({
+            "apiVersion": "v1",
+            "kind": "Service",
+            "metadata": {
+                "name": "kubernetes",
+                "namespace": "default",
+                "labels": {"component": "apiserver", "provider": "kubernetes"}
+            },
+            "spec": {
+                "clusterIP": KUBERNETES_SERVICE_IP,
+                "clusterIPs": [KUBERNETES_SERVICE_IP],
+                "ipFamilies": ["IPv4"],
+                "ipFamilyPolicy": "SingleStack",
+                "type": "ClusterIP",
+                "sessionAffinity": "None",
+                "ports": [{
+                    "name": "https",
+                    "protocol": "TCP",
+                    "port": 443,
+                    "targetPort": https_port
+                }]
+            }
+        }),
+    )
+    .await?;
+    api.bootstrap(
+        "/registry/endpoints/default/kubernetes".into(),
+        json!({
+            "apiVersion": "v1",
+            "kind": "Endpoints",
+            "metadata": {
+                "name": "kubernetes",
+                "namespace": "default",
+                "labels": {"component": "apiserver", "provider": "kubernetes"}
+            },
+            "subsets": [{
+                "addresses": [{"ip": address}],
+                "ports": [{"name": "https", "port": https_port, "protocol": "TCP"}]
+            }]
+        }),
+    )
+    .await?;
+    api.bootstrap(
+        "/registry/endpointslices/default/kubernetes".into(),
+        json!({
+            "apiVersion": "discovery.k8s.io/v1",
+            "kind": "EndpointSlice",
+            "metadata": {
+                "name": "kubernetes",
+                "namespace": "default",
+                "labels": {"kubernetes.io/service-name": "kubernetes"}
+            },
+            "addressType": "IPv4",
+            "ports": [{"name": "https", "port": https_port, "protocol": "TCP"}],
+            "endpoints": [{
+                "addresses": [address],
+                "conditions": {"ready": true, "serving": true, "terminating": false}
+            }]
+        }),
+    )
+    .await
 }
 
 /// System namespaces plus the discovery, controller and scheduler grants.
@@ -253,4 +331,78 @@ pub(crate) async fn node_cidrs(api: &Api) -> Result {
         cluster_role(api, name, rules, subject).await?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use h3s_storage::{SqliteStore, Storage, StoreKey};
+    use std::sync::Arc;
+
+    /// # Panics
+    /// Panics when the seeded Service, Endpoints, or EndpointSlice differs from the API contract.
+    #[tokio::test]
+    async fn kubernetes_service_seeds_stable_objects_and_ignores_reseeding() {
+        let Ok(store) = SqliteStore::open(":memory:").await else {
+            return;
+        };
+        let store: Arc<dyn Storage> = Arc::new(store);
+        let Ok(api) = Api::new_with_kubernetes_endpoint(
+            Arc::clone(&store),
+            Ipv4Addr::new(127, 0, 0, 1),
+            6443,
+        )
+        .await
+        else {
+            return;
+        };
+        let read = |path: &str| {
+            let store = Arc::clone(&store);
+            let path = path.to_owned();
+            async move {
+                let key = StoreKey::new(path).ok()?;
+                let saved = store.get(&key).await.ok()??;
+                serde_json::from_slice::<Value>(&saved.value).ok()
+            }
+        };
+        let service = read("/registry/services/default/kubernetes")
+            .await
+            .expect("service");
+        assert_eq!(service["spec"]["clusterIP"], KUBERNETES_SERVICE_IP);
+        assert_eq!(service["spec"]["ports"][0]["port"], 443);
+        assert_eq!(service["spec"]["ports"][0]["targetPort"], 6443);
+        let endpoints = read("/registry/endpoints/default/kubernetes")
+            .await
+            .expect("endpoints");
+        assert_eq!(endpoints["subsets"][0]["addresses"][0]["ip"], "127.0.0.1");
+        assert_eq!(endpoints["subsets"][0]["ports"][0]["port"], 6443);
+        let slice = read("/registry/endpointslices/default/kubernetes")
+            .await
+            .expect("slice");
+        assert_eq!(slice["addressType"], "IPv4");
+        assert_eq!(
+            slice["metadata"]["labels"]["kubernetes.io/service-name"],
+            "kubernetes"
+        );
+        assert_eq!(slice["endpoints"][0]["addresses"][0], "127.0.0.1");
+        assert_eq!(slice["ports"][0]["port"], 6443);
+        let service_uid = service["metadata"]["uid"].clone();
+        kubernetes_service(&api, Ipv4Addr::new(10, 0, 0, 5), 9443)
+            .await
+            .expect("idempotent reseed");
+        let again = read("/registry/services/default/kubernetes")
+            .await
+            .expect("service again");
+        assert_eq!(
+            again["metadata"]["uid"], service_uid,
+            "existing Service is not clobbered"
+        );
+        let list = store
+            .list(h3s_storage::ListSelect::new(
+                "/registry/endpointslices/default/",
+            ))
+            .await
+            .expect("list slices");
+        assert_eq!(list.items.len(), 1, "no duplicate EndpointSlice");
+    }
 }

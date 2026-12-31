@@ -275,6 +275,7 @@ const SHORT_NAMES: &[(&str, &[&str])] = &[
     ("Pod", &["po"]),
     ("Node", &["no"]),
     ("Service", &["svc"]),
+    ("Endpoints", &["ep"]),
     ("ServiceAccount", &["sa"]),
     ("Deployment", &["deploy"]),
     ("ReplicaSet", &["rs"]),
