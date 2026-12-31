@@ -210,17 +210,17 @@ const NAMED_WRITE_VERBS: &[(&str, &str)] =
 /// # Errors
 /// Returns `MethodNotAllowed` for unsupported method/target combinations.
 fn match_write_verb(method: &str, named: bool, subresource: Option<&str>) -> Result<&'static str> {
-    if method == "POST" && (!named || subresource == Some("binding")) {
-        return Ok("create");
+    match (method, named, subresource) {
+        ("POST", false, None) | ("POST", _, Some("binding")) => Ok("create"),
+        ("DELETE", false, None) => Ok("deletecollection"),
+        _ => named_write_verb(method, named).ok_or_else(|| {
+            Failure::new(
+                405,
+                "MethodNotAllowed",
+                "verb is not implemented for this resource",
+            )
+        }),
     }
-    if let Some(verb) = named_write_verb(method, named) {
-        return Ok(verb);
-    }
-    Err(Failure::new(
-        405,
-        "MethodNotAllowed",
-        "verb is not implemented for this resource",
-    ))
 }
 
 /// Validates that `verb` is permitted on the requested `subresource`.
@@ -315,6 +315,24 @@ mod tests {
         assert!(
             match_write_verb("PUT", false, None).is_err(),
             "collection put rejected"
+        );
+    }
+    /// # Panics
+    /// Panics when collection delete verb mapping drifts.
+    #[test]
+    fn deletecollection_maps_only_collection_delete_without_subresource() {
+        assert_eq!(
+            match_write_verb("DELETE", false, None).ok(),
+            Some("deletecollection"),
+            "collection delete"
+        );
+        assert!(
+            match_write_verb("DELETE", false, Some("status")).is_err(),
+            "collection delete with subresource rejected"
+        );
+        assert!(
+            match_write_verb("DELETE", true, None).is_ok(),
+            "named delete remains delete"
         );
     }
 }

@@ -546,6 +546,45 @@ fn node_authorizer_relationship_reads_are_scoped() {
 }
 
 #[test]
+/// Nodes are denied every collection delete on Pods, even with a Pod relationship.
+///
+/// # Panics
+/// Panics when a node collection delete or other collection verb is allowed.
+fn node_authorizer_denies_deletecollection_on_pods() {
+    let node = node_user("worker");
+    let request = ResourceRequest {
+        verb: "deletecollection",
+        group: "",
+        resource: "pods",
+        subresource: None,
+        namespace: Some("team-a"),
+        name: None,
+    };
+    assert!(
+        !node_allows(&node, &request, Some("worker"), false),
+        "node deletecollection denied without relationship"
+    );
+    assert!(
+        !node_allows(&node, &request, Some("worker"), true),
+        "node deletecollection denied with relationship"
+    );
+    for resource in ["pods", "configmaps", "secrets", "services"] {
+        let req = ResourceRequest {
+            verb: "deletecollection",
+            group: "",
+            resource,
+            subresource: None,
+            namespace: Some("team-a"),
+            name: None,
+        };
+        assert!(
+            !node_allows(&node, &req, None, true),
+            "{resource} deletecollection denied for nodes"
+        );
+    }
+}
+
+#[test]
 /// Pod list/watch, status and delete stay scoped to assignment relationships.
 ///
 /// # Panics
