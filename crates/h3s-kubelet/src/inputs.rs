@@ -546,21 +546,12 @@ const KUBERNETES_SERVICE_ENV: [(&str, &str); 3] = [
     ("KUBERNETES_SERVICE_PORT", "443"),
     ("KUBERNETES_SERVICE_PORT_HTTPS", "443"),
 ];
-fn explicit_env_name(c: &Value, name: &str) -> bool {
-    c.at("env")
-        .as_array()
-        .into_iter()
-        .flatten()
-        .any(|entry| entry.at("name").as_str() == Some(name))
-}
-fn inject_kubernetes_service_env(p: &Value, c: &Value, vars: &mut BTreeMap<String, String>) {
+fn inject_kubernetes_service_env(p: &Value, vars: &mut BTreeMap<String, String>) {
     if p.at("spec").at("automountServiceAccountToken").as_bool() != Some(true) {
         return;
     }
     for (name, value) in KUBERNETES_SERVICE_ENV {
-        if !explicit_env_name(c, name) {
-            vars.insert(name.into(), value.into());
-        }
+        vars.entry(name.into()).or_insert_with(|| value.into());
     }
 }
 /// # Errors
@@ -569,7 +560,6 @@ pub async fn env(agent: &Agent, p: &Value, c: &Value) -> Result<Vec<KeyValue>> {
     let scope = input_scope(p)?;
     let context = (ns, scope.as_str());
     let mut vars = BTreeMap::new();
-    inject_kubernetes_service_env(p, c, &mut vars);
     for source in c.at("envFrom").as_array().into_iter().flatten() {
         env_source(agent, context, source, &mut vars).await?;
     }
@@ -578,6 +568,7 @@ pub async fn env(agent: &Agent, p: &Value, c: &Value) -> Result<Vec<KeyValue>> {
             vars.insert(name, value);
         }
     }
+    inject_kubernetes_service_env(p, &mut vars);
     Ok(vars
         .into_iter()
         .map(|(key, value)| KeyValue { key, value })
@@ -776,69 +767,55 @@ mod tests {
             .unwrap();
         vars.into_iter().map(|kv| (kv.key, kv.value)).collect()
     }
-    /// # Panics
-    /// Panics when the service discovery env injection contract differs.
-    #[test]
-    fn kubernetes_service_env_injection_follows_automount_and_explicit_env() {
-        let (_dir, agent) = env_agent();
-        let pod = |automount: Option<bool>| {
-            let mut spec = serde_json::json!({});
-            if let Some(value) = automount {
-                spec["automountServiceAccountToken"] = serde_json::json!(value);
-            }
-            serde_json::json!({"metadata":{"namespace":"default","name":"p","uid":"uid-1"},"spec":spec})
+    fn env_pod(automount: Option<bool>) -> Value {
+        let spec = match automount {
+            Some(value) => serde_json::json!({"automountServiceAccountToken": value}),
+            None => serde_json::json!({}),
         };
+        serde_json::json!({"metadata":{"namespace":"default","name":"p","uid":"uid-1"},"spec":spec})
+    }
+    /// # Panics
+    /// Panics when an expected environment value differs.
+    fn assert_env(vars: &BTreeMap<String, String>, name: &str, expected: &str) {
+        assert_eq!(vars.get(name).map(String::as_str), Some(expected), "{name}");
+    }
+    /// # Panics
+    /// Panics when the automount gate injects or omits service discovery env.
+    #[test]
+    fn kubernetes_service_env_injection_gates_on_automount() {
+        let (_dir, agent) = env_agent();
         let empty = serde_json::json!({"env":[]});
-        let vars = env_map(&agent, &pod(Some(true)), &empty);
-        assert_eq!(
-            vars.get("KUBERNETES_SERVICE_HOST").map(String::as_str),
-            Some("10.43.0.1")
-        );
-        assert_eq!(
-            vars.get("KUBERNETES_SERVICE_PORT").map(String::as_str),
-            Some("443")
-        );
-        assert_eq!(
-            vars.get("KUBERNETES_SERVICE_PORT_HTTPS")
-                .map(String::as_str),
-            Some("443")
-        );
+        let vars = env_map(&agent, &env_pod(Some(true)), &empty);
+        assert_env(&vars, "KUBERNETES_SERVICE_HOST", "10.43.0.1");
+        assert_env(&vars, "KUBERNETES_SERVICE_PORT", "443");
+        assert_env(&vars, "KUBERNETES_SERVICE_PORT_HTTPS", "443");
         for automount in [Some(false), None] {
-            let vars = env_map(&agent, &pod(automount), &empty);
+            let vars = env_map(&agent, &env_pod(automount), &empty);
             assert!(!vars
                 .keys()
                 .any(|key| key.starts_with("KUBERNETES_SERVICE_")));
         }
+    }
+    /// # Panics
+    /// Panics when explicit container env values are overwritten.
+    #[test]
+    fn kubernetes_service_env_injection_preserves_explicit_env() {
+        let (_dir, agent) = env_agent();
+        let pod = env_pod(Some(true));
         let explicit = serde_json::json!({"env":[
             {"name":"KUBERNETES_SERVICE_HOST","value":"10.0.0.1"},
             {"name":"KUBERNETES_SERVICE_PORT","value":"8443"},
             {"name":"KUBERNETES_SERVICE_PORT_HTTPS","value":"8443"}
         ]});
-        let vars = env_map(&agent, &pod(Some(true)), &explicit);
-        assert_eq!(
-            vars.get("KUBERNETES_SERVICE_HOST").map(String::as_str),
-            Some("10.0.0.1")
-        );
-        assert_eq!(
-            vars.get("KUBERNETES_SERVICE_PORT").map(String::as_str),
-            Some("8443")
-        );
-        assert_eq!(
-            vars.get("KUBERNETES_SERVICE_PORT_HTTPS")
-                .map(String::as_str),
-            Some("8443")
-        );
+        let vars = env_map(&agent, &pod, &explicit);
+        assert_env(&vars, "KUBERNETES_SERVICE_HOST", "10.0.0.1");
+        assert_env(&vars, "KUBERNETES_SERVICE_PORT", "8443");
+        assert_env(&vars, "KUBERNETES_SERVICE_PORT_HTTPS", "8443");
         let partial =
             serde_json::json!({"env":[{"name":"KUBERNETES_SERVICE_PORT","value":"9443"}]});
-        let vars = env_map(&agent, &pod(Some(true)), &partial);
-        assert_eq!(
-            vars.get("KUBERNETES_SERVICE_HOST").map(String::as_str),
-            Some("10.43.0.1")
-        );
-        assert_eq!(
-            vars.get("KUBERNETES_SERVICE_PORT").map(String::as_str),
-            Some("9443")
-        );
+        let vars = env_map(&agent, &pod, &partial);
+        assert_env(&vars, "KUBERNETES_SERVICE_HOST", "10.43.0.1");
+        assert_env(&vars, "KUBERNETES_SERVICE_PORT", "9443");
     }
 
     #[test]
