@@ -1766,7 +1766,7 @@ mod tests {
             }
         });
         let cells = ingressclass_cells(&with_group);
-        assert_eq!(cells.get(0), Some(&json!("nginx")), "name");
+        assert_eq!(cells.first(), Some(&json!("nginx")), "name");
         assert_eq!(
             cells.get(1),
             Some(&json!("k8s.io/ingress-nginx")),
