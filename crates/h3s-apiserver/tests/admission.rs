@@ -189,10 +189,13 @@ async fn namespace_policy_is_configurable_persistent_and_applies_to_admin() {
     for (key, value) in [
         ("enforce", "unknown"),
         ("enforce-version", "v1.33"),
-        ("warn", "restricted"),
+        ("audit", "unknown"),
+        ("audit-version", "v1.33"),
+        ("warn", "unknown"),
+        ("warn-version", "v1.33"),
+        ("unknown-setting", "baseline"),
     ] {
-        let mut labels = json!({});
-        labels[format!("pod-security.kubernetes.io/{key}")] = json!(value);
+        let labels = json!({format!("pod-security.kubernetes.io/{key}"): value});
         let (code, response) = s
             .patch(
                 s.admin(),
@@ -477,4 +480,119 @@ async fn runtimeclass_rejects_invalid_names_overhead_and_allows_null() {
     )
     .await;
     assert_eq!(code, 201, "{created}");
+}
+
+fn psa_namespace_body(name: &str) -> Value {
+    json!({
+        "apiVersion": "v1",
+        "kind": "Namespace",
+        "metadata": {
+            "name": name,
+            "labels": {
+                "pod-security.kubernetes.io/enforce": "privileged",
+                "pod-security.kubernetes.io/enforce-version": "latest",
+                "pod-security.kubernetes.io/audit": "baseline",
+                "pod-security.kubernetes.io/audit-version": "v1.34",
+                "pod-security.kubernetes.io/warn": "baseline",
+                "pod-security.kubernetes.io/warn-version": "latest"
+            }
+        }
+    })
+}
+
+fn privileged_root_pod() -> Value {
+    let mut privileged = pod("root-privileged");
+    if let Some(user) = privileged.pointer_mut("/spec/securityContext/runAsUser") {
+        *user = json!(0);
+    }
+    if let Some(context) = privileged
+        .pointer_mut("/spec/containers/0/securityContext")
+        .and_then(Value::as_object_mut)
+    {
+        context.insert("privileged".into(), json!(true));
+    }
+    privileged
+}
+
+/// # Panics
+/// Panics when namespace creation, assertion helpers, or response lookups fail.
+#[tokio::test]
+async fn namespace_accepts_all_standard_psa_labels_without_weakening_restricted_runtime() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = Server::start(dir.path()).await;
+    let name = "psa-all-labels";
+    let (code, response) = s
+        .json(
+            s.admin(),
+            "POST",
+            "/api/v1/namespaces",
+            psa_namespace_body(name),
+        )
+        .await;
+    assert_eq!(code, 201, "{response}");
+    for key in ["audit", "warn"] {
+        assert_eq!(
+            response.pointer(&format!(
+                "/metadata/labels/pod-security.kubernetes.io~1{key}"
+            )),
+            Some(&json!("baseline")),
+            "{key} label accepted"
+        );
+    }
+    let accounts = format!("/api/v1/namespaces/{name}/serviceaccounts");
+    let account =
+        json!({"apiVersion": "v1", "kind": "ServiceAccount", "metadata": {"name": "default"}});
+    let (code, response) = s.json(s.admin(), "POST", &accounts, account).await;
+    assert!(matches!(code, 201 | 409), "{response}");
+    let (code, response) = create(&s, name, privileged_root_pod()).await;
+    assert_eq!(code, 422, "{response}");
+    assert!(
+        response
+            .pointer("/message")
+            .and_then(Value::as_str)
+            .unwrap()
+            .contains("runtime profile"),
+        "{response}"
+    );
+    let pod_path = format!("/api/v1/namespaces/{name}/pods/root-privileged");
+    assert_eq!(s.json(s.admin(), "GET", &pod_path, json!({})).await.0, 404);
+}
+
+/// # Panics
+/// Panics when namespace creation, assertion helpers, or response lookups fail.
+#[tokio::test]
+async fn namespace_rejects_invalid_audit_warn_levels_versions_and_unknown_keys() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = Server::start(dir.path()).await;
+    for (i, (key, value)) in [
+        ("audit", "unknown"),
+        ("warn", "unknown"),
+        ("audit-version", "v1.33"),
+        ("warn-version", "v1.33"),
+        ("unknown", "baseline"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let name = format!("psa-invalid-{i}");
+        let mut labels = serde_json::Map::new();
+        labels.insert(format!("pod-security.kubernetes.io/{key}"), json!(value));
+        let (code, response) = s
+            .json(
+                s.admin(),
+                "POST",
+                "/api/v1/namespaces",
+                json!({"apiVersion":"v1","kind":"Namespace","metadata":{"name":name,"labels":Value::Object(labels)}}),
+            )
+            .await;
+        assert_eq!(code, 422, "{key}={value}: {response}");
+        assert!(
+            response
+                .pointer("/message")
+                .and_then(Value::as_str)
+                .unwrap()
+                .contains("supported: enforce, audit, warn"),
+            "{response}"
+        );
+    }
 }

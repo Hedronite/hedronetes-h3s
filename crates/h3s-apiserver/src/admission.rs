@@ -16,27 +16,38 @@ fn forbidden(message: impl Into<String>) -> Failure {
     Failure::new(403, "Forbidden", message)
 }
 
+fn valid_psa_setting(setting: &str, value: &Value) -> bool {
+    match setting {
+        "enforce" | "audit" | "warn" => matches!(
+            value.as_str(),
+            Some("privileged" | "baseline" | "restricted")
+        ),
+        "enforce-version" | "audit-version" | "warn-version" => {
+            matches!(value.as_str(), Some("latest" | "v1.34"))
+        }
+        _ => false,
+    }
+}
+
 /// # Errors
 /// Returns an error when the operation or validation fails.
-/// Validate supported configuration rather than silently ignoring a requested
-/// policy/version. Audit and warning delivery will extend this contract later.
+/// Accept standard PodSecurity Admission labels while only enforcing `enforce`.
 pub fn namespace(value: &Value) -> Result<()> {
-    if let Some(labels) = value["metadata"]["labels"].as_object() {
-        for (key, value) in labels {
-            let Some(setting) = key.strip_prefix(PREFIX) else {
-                continue;
-            };
-            let valid = match setting {
-                "enforce" => matches!(
-                    value.as_str(),
-                    Some("privileged" | "baseline" | "restricted")
+    let Some(labels) = value.pointer("/metadata/labels").and_then(Value::as_object) else {
+        return Ok(());
+    };
+    for (key, value) in labels {
+        let Some(setting) = key.strip_prefix(PREFIX) else {
+            continue;
+        };
+        if !valid_psa_setting(setting, value) {
+            return Err(Failure::new(
+                422,
+                "Invalid",
+                format!(
+                    "unsupported Pod Security setting {key}; supported: enforce, audit, warn, and -version (levels privileged, baseline, restricted; versions latest or v1.34)"
                 ),
-                "enforce-version" => matches!(value.as_str(), Some("latest" | "v1.34")),
-                _ => false,
-            };
-            if !valid {
-                return Err(Failure::new(422, "Invalid", format!("unsupported Pod Security setting {key}; supported: enforce and enforce-version (latest or v1.34)")));
-            }
+            ));
         }
     }
     Ok(())
