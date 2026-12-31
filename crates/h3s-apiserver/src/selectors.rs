@@ -91,6 +91,13 @@ fn field_value(value: &Value, path: &str) -> String {
     for segment in path.split('.') {
         current = &current[segment];
     }
+    if current.is_null() && path == "spec.unschedulable" {
+        return "false".into();
+    }
+    scalar_field_value(current)
+}
+
+fn scalar_field_value(current: &Value) -> String {
     match current {
         Value::String(s) => s.clone(),
         Value::Bool(v) => v.to_string(),
@@ -522,6 +529,40 @@ mod tests {
                 .exact_name(),
             Some("a,b=c")
         );
+    }
+
+    /// # Panics
+    /// Panics when Node spec.unschedulable selector defaults do not match Kubernetes semantics.
+    #[test]
+    fn node_unschedulable_absent_matches_false_and_not_true() {
+        let absent = json!({"metadata":{"name":"node-a"},"spec":{}});
+        let null = json!({"metadata":{"name":"node-b"},"spec":{"unschedulable":null}});
+        let unschedulable = json!({"metadata":{"name":"node-c"},"spec":{"unschedulable":true}});
+        for node in [&absent, &null] {
+            assert!(Selection::parse("", "spec.unschedulable=false", "Node")
+                .unwrap()
+                .matches(node));
+            assert!(Selection::parse("", "spec.unschedulable!=true", "Node")
+                .unwrap()
+                .matches(node));
+            assert!(!Selection::parse("", "spec.unschedulable=true", "Node")
+                .unwrap()
+                .matches(node));
+        }
+        assert!(Selection::parse("", "spec.unschedulable=true", "Node")
+            .unwrap()
+            .matches(&unschedulable));
+        assert!(!Selection::parse("", "spec.unschedulable=false", "Node")
+            .unwrap()
+            .matches(&unschedulable));
+        let replica_set = json!({"metadata":{"name":"rs"},"status":{"replicas":3}});
+        assert!(Selection::parse("", "status.replicas=3", "ReplicaSet")
+            .unwrap()
+            .matches(&replica_set));
+        let empty = json!({"metadata":{}});
+        assert!(!Selection::parse("", "metadata.name=missing", "ConfigMap")
+            .unwrap()
+            .matches(&empty));
     }
 
     /// # Panics
