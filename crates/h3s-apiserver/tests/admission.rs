@@ -482,6 +482,38 @@ async fn runtimeclass_rejects_invalid_names_overhead_and_allows_null() {
     assert_eq!(code, 201, "{created}");
 }
 
+fn psa_namespace_body(name: &str) -> Value {
+    json!({
+        "apiVersion": "v1",
+        "kind": "Namespace",
+        "metadata": {
+            "name": name,
+            "labels": {
+                "pod-security.kubernetes.io/enforce": "privileged",
+                "pod-security.kubernetes.io/enforce-version": "latest",
+                "pod-security.kubernetes.io/audit": "baseline",
+                "pod-security.kubernetes.io/audit-version": "v1.34",
+                "pod-security.kubernetes.io/warn": "baseline",
+                "pod-security.kubernetes.io/warn-version": "latest"
+            }
+        }
+    })
+}
+
+fn privileged_root_pod() -> Value {
+    let mut privileged = pod("root-privileged");
+    if let Some(user) = privileged.pointer_mut("/spec/securityContext/runAsUser") {
+        *user = json!(0);
+    }
+    if let Some(context) = privileged
+        .pointer_mut("/spec/containers/0/securityContext")
+        .and_then(Value::as_object_mut)
+    {
+        context.insert("privileged".into(), json!(true));
+    }
+    privileged
+}
+
 /// # Panics
 /// Panics when namespace creation, assertion helpers, or response lookups fail.
 #[tokio::test]
@@ -494,51 +526,25 @@ async fn namespace_accepts_all_standard_psa_labels_without_weakening_restricted_
             s.admin(),
             "POST",
             "/api/v1/namespaces",
-            json!({
-                "apiVersion": "v1",
-                "kind": "Namespace",
-                "metadata": {
-                    "name": name,
-                    "labels": {
-                        "pod-security.kubernetes.io/enforce": "privileged",
-                        "pod-security.kubernetes.io/enforce-version": "latest",
-                        "pod-security.kubernetes.io/audit": "baseline",
-                        "pod-security.kubernetes.io/audit-version": "v1.34",
-                        "pod-security.kubernetes.io/warn": "baseline",
-                        "pod-security.kubernetes.io/warn-version": "latest"
-                    }
-                }
-            }),
+            psa_namespace_body(name),
         )
         .await;
     assert_eq!(code, 201, "{response}");
-    assert_eq!(
-        response.pointer("/metadata/labels/pod-security.kubernetes.io~1audit"),
-        Some(&json!("baseline"))
-    );
-    assert_eq!(
-        response.pointer("/metadata/labels/pod-security.kubernetes.io~1warn"),
-        Some(&json!("baseline"))
-    );
-    let (code, response) = s
-        .json(
-            s.admin(),
-            "POST",
-            &format!("/api/v1/namespaces/{name}/serviceaccounts"),
-            json!({"apiVersion": "v1", "kind": "ServiceAccount", "metadata": {"name": "default"}}),
-        )
-        .await;
+    for key in ["audit", "warn"] {
+        assert_eq!(
+            response.pointer(&format!(
+                "/metadata/labels/pod-security.kubernetes.io~1{key}"
+            )),
+            Some(&json!("baseline")),
+            "{key} label accepted"
+        );
+    }
+    let accounts = format!("/api/v1/namespaces/{name}/serviceaccounts");
+    let account =
+        json!({"apiVersion": "v1", "kind": "ServiceAccount", "metadata": {"name": "default"}});
+    let (code, response) = s.json(s.admin(), "POST", &accounts, account).await;
     assert!(matches!(code, 201 | 409), "{response}");
-    let mut privileged = pod("root-privileged");
-    *privileged
-        .pointer_mut("/spec/securityContext/runAsUser")
-        .unwrap() = json!(0);
-    privileged
-        .pointer_mut("/spec/containers/0/securityContext")
-        .and_then(Value::as_object_mut)
-        .unwrap()
-        .insert("privileged".into(), json!(true));
-    let (code, response) = create(&s, name, privileged).await;
+    let (code, response) = create(&s, name, privileged_root_pod()).await;
     assert_eq!(code, 422, "{response}");
     assert!(
         response
@@ -548,17 +554,8 @@ async fn namespace_accepts_all_standard_psa_labels_without_weakening_restricted_
             .contains("runtime profile"),
         "{response}"
     );
-    assert_eq!(
-        s.json(
-            s.admin(),
-            "GET",
-            &format!("/api/v1/namespaces/{name}/pods/root-privileged"),
-            json!({})
-        )
-        .await
-        .0,
-        404
-    );
+    let pod_path = format!("/api/v1/namespaces/{name}/pods/root-privileged");
+    assert_eq!(s.json(s.admin(), "GET", &pod_path, json!({})).await.0, 404);
 }
 
 /// # Panics
