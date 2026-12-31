@@ -251,7 +251,7 @@ async fn projected_config_map(
     agent: &Agent,
     ns: &str,
     config: &Value,
-    scope: &str,
+    scope: inputs::InputScope<'_>,
 ) -> Result<Payload> {
     let name = pod::text(config, "name")?;
     let optional = optional_field(config);
@@ -294,7 +294,7 @@ async fn projected_source(
     p: &Value,
     ns: &str,
     source: &Value,
-    scope: &str,
+    scope: inputs::InputScope<'_>,
 ) -> Result<Payload> {
     if let Some(token) = source.get("serviceAccountToken").filter(|v| !v.is_null()) {
         let (path, file) = projected_token(agent, p, ns, token).await?;
@@ -317,7 +317,7 @@ async fn projected_files(
     p: &Value,
     ns: &str,
     volume: &Value,
-    scope: &str,
+    scope: inputs::InputScope<'_>,
 ) -> Result<Payload> {
     let mut files = Payload::new();
     for source in array(&volume["projected"]["sources"])? {
@@ -332,7 +332,7 @@ async fn fetch_sources(
     agent: &Agent,
     sources: &[Source<'_>],
     ns: &str,
-    scope: &str,
+    scope: inputs::InputScope<'_>,
 ) -> Result<Vec<ItemRef>> {
     let mut out = vec![];
     for source in sources {
@@ -366,7 +366,7 @@ async fn fetch_one_projected(
     p: &Value,
     ns: &str,
     volume: &Value,
-    scope: &str,
+    scope: inputs::InputScope<'_>,
 ) -> Result<Option<ItemRef>> {
     if volume.get("projected").is_none_or(Value::is_null) {
         return Ok(None);
@@ -378,7 +378,12 @@ async fn fetch_one_projected(
     }))
 }
 /// # Errors
-async fn fetch_projected(agent: &Agent, p: &Value, ns: &str, scope: &str) -> Result<Vec<ItemRef>> {
+async fn fetch_projected(
+    agent: &Agent,
+    p: &Value,
+    ns: &str,
+    scope: inputs::InputScope<'_>,
+) -> Result<Vec<ItemRef>> {
     let mut out = vec![];
     for volume in array(&p["spec"]["volumes"])? {
         if let Some(item) = fetch_one_projected(agent, p, ns, volume, scope).await? {
@@ -394,7 +399,7 @@ async fn fetch_claims(
     agent: &Agent,
     claims: &[ClaimVolume],
     ns: &str,
-    scope: &str,
+    scope: inputs::InputScope<'_>,
 ) -> Result<Vec<PathBuf>> {
     let mut out = vec![];
     for item in claims {
@@ -485,7 +490,7 @@ async fn fetch_volume_items(
     p: &Value,
     sources: &[Source<'_>],
     ns: &str,
-    scope: &str,
+    scope: inputs::InputScope<'_>,
 ) -> Result<Vec<ItemRef>> {
     let mut prepared = fetch_sources(agent, sources, ns, scope).await?;
     prepared.extend(fetch_projected(agent, p, ns, scope).await?);
@@ -494,10 +499,11 @@ async fn fetch_volume_items(
 /// # Errors
 ///
 /// Returns an error if the pod namespace or input scope cannot be determined.
-fn pod_ns_and_scope(p: &Value) -> Result<(&str, String)> {
+fn pod_ns_and_scope(p: &Value) -> Result<(&str, String, String)> {
     let ns = pod::text(&p["metadata"], "namespace")?;
     let scope = inputs::input_scope(p)?;
-    Ok((ns, scope))
+    let pod_uid = pod::text(&p["metadata"], "uid")?.to_owned();
+    Ok((ns, scope, pod_uid))
 }
 /// # Errors
 async fn fetch_prepared(
@@ -506,11 +512,12 @@ async fn fetch_prepared(
     pod_root: &Path,
     spec: &PrepareSpec<'_>,
 ) -> Result<PreparedPod> {
-    let (ns, scope) = pod_ns_and_scope(p)?;
+    let (ns, scope_key, pod_uid) = pod_ns_and_scope(p)?;
+    let scope = inputs::InputScope::new(&scope_key, &pod_uid);
     // Resolve all required inputs before mutating any mounted payload.
-    let prepared = fetch_volume_items(agent, p, &spec.sources, ns, &scope).await?;
+    let prepared = fetch_volume_items(agent, p, &spec.sources, ns, scope).await?;
     let account = fetch_account(agent, p, pod_root, ns, spec.automount).await?;
-    let claim_paths = fetch_claims(agent, &spec.claims, ns, &scope).await?;
+    let claim_paths = fetch_claims(agent, &spec.claims, ns, scope).await?;
     Ok(PreparedPod {
         prepared,
         account,
@@ -1417,9 +1424,15 @@ mod tests {
         let agent = crate::test_agent(dir.path(), None, client).unwrap();
         let pod = json!({"metadata":{"name":"p","namespace":"default","uid":"u"},"spec":{}});
         let volume = json!({"projected":{"sources":[{"unsupported":{}}]}});
-        assert!(projected_files(&agent, &pod, "default", &volume, "scope")
-            .await
-            .is_err());
+        assert!(projected_files(
+            &agent,
+            &pod,
+            "default",
+            &volume,
+            inputs::InputScope::new("scope", "uid")
+        )
+        .await
+        .is_err());
         let bad = json!({"metadata":{"name":"p","namespace":"default","uid":"u"},"spec":{"volumes":[{"name":"x","configMap":{}}]}});
         assert!(prepare(&agent, &bad, &dir.path().join("pod"))
             .await
@@ -1591,6 +1604,19 @@ mod tests {
         drop(stream.write_all(resp.as_bytes()).await);
     }
     /// # Panics
+    #[test]
+    fn pod_ns_and_scope_extracts_namespace_scope_and_uid() {
+        let pod = serde_json::json!({
+            "metadata": {"name": "w", "namespace": "ns", "uid": "u1"},
+            "spec": {}
+        });
+        let (ns, scope, uid) = pod_ns_and_scope(&pod).expect("scope");
+        assert_eq!(ns, "ns");
+        assert_eq!(uid, "u1");
+        assert_eq!(scope, inputs::input_scope(&pod).expect("expected scope"));
+    }
+
+    /// # Panics
     #[tokio::test]
     async fn prepare_fetches_sources_projected_account_and_rejects_bad_claim() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1646,7 +1672,14 @@ mod tests {
             claim: "other".into(),
             sub_path: None,
         };
-        assert!(fetch_claims(&agent, &[mismatch], "ns", "s").await.is_err());
+        assert!(fetch_claims(
+            &agent,
+            &[mismatch],
+            "ns",
+            inputs::InputScope::new("s", "uid")
+        )
+        .await
+        .is_err());
         let bad_data = PreparedPod {
             prepared: vec![],
             account: None,
