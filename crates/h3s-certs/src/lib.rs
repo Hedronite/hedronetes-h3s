@@ -120,6 +120,30 @@ impl Identity {
     }
 }
 
+/// Phase of the three-step root CA rotation workflow.
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CaRotationPhase {
+    /// Mint a new root CA and append it to the trust bundle.
+    Stage,
+    /// Switch signing to the staged root CA and reissue server and admin leaves.
+    Cutover,
+    /// Retire the previous root CA from the trust bundle.
+    Finalize,
+}
+
+/// Result of one root CA rotation phase.
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CaRotationSummary {
+    /// Phase applied by this call.
+    pub phase: CaRotationPhase,
+    /// Lowercase hex SHA-256 fingerprint of the active signing CA PEM.
+    pub active_ca_fingerprint: String,
+    /// Number of root CA certificates in the persisted trust bundle.
+    pub trusted_ca_count: usize,
+}
+
 /// Atomically persisted in the runtime data directory, never in the Nix store.
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -128,6 +152,10 @@ pub struct ClusterPki {
     ca: Identity,
     server: Identity,
     admin: Identity,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    staged_ca: Option<Identity>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    previous_ca_pem: Option<String>,
 }
 fn provider() -> Arc<rustls::crypto::CryptoProvider> {
     Arc::new(rustls::crypto::aws_lc_rs::default_provider())
@@ -306,6 +334,128 @@ impl ClusterPki {
         Ok(())
     }
 
+    /// Apply one phase of the three-phase root CA rotation workflow atomically.
+    ///
+    /// # Errors
+    /// Returns an error when the existing bundle is missing or invalid, when the
+    /// requested phase is invalid for the current state, or when persistence fails.
+    pub fn rotate_ca(
+        directory: &Path,
+        server_names: &[String],
+        phase: CaRotationPhase,
+    ) -> Result<(Self, CaRotationSummary)> {
+        if !directory.try_exists()? {
+            return Err(Error::Invalid("PKI directory does not exist".into()));
+        }
+        private_directory(directory)?;
+        let _lock = bundle_lock(directory)?;
+        Self::rotate_ca_locked(directory, server_names, phase)
+    }
+
+    /// # Errors
+    fn rotate_ca_locked(
+        directory: &Path,
+        server_names: &[String],
+        phase: CaRotationPhase,
+    ) -> Result<(Self, CaRotationSummary)> {
+        let path = directory.join(BUNDLE);
+        let mut pki = Self::load(&path, server_names)?;
+        pki.apply_rotation(directory, server_names, phase)?;
+        let summary = pki.rotation_summary(phase)?;
+        Ok((pki, summary))
+    }
+
+    /// # Errors
+    fn apply_rotation(
+        &mut self,
+        directory: &Path,
+        server_names: &[String],
+        phase: CaRotationPhase,
+    ) -> Result<()> {
+        let result = match phase {
+            CaRotationPhase::Stage => self.stage_ca(),
+            CaRotationPhase::Cutover => self.cutover_ca(server_names),
+            CaRotationPhase::Finalize => self.finalize_ca(),
+        };
+        result?;
+        self.commit_rotation(directory, server_names)
+    }
+
+    /// # Errors
+    fn commit_rotation(&self, directory: &Path, server_names: &[String]) -> Result<()> {
+        self.validate(server_names)?;
+        self.persist(directory)
+    }
+
+    /// # Errors
+    fn stage_ca(&mut self) -> Result<()> {
+        if self.staged_ca.is_some() || self.previous_ca_pem.is_some() {
+            return Err(Error::Invalid(
+                "CA rollover already staged or awaiting finalize".into(),
+            ));
+        }
+        let staged = generate_ca()?;
+        self.ca.certificate_pem.push_str(&staged.certificate_pem);
+        self.staged_ca = Some(staged);
+        Ok(())
+    }
+
+    /// # Errors
+    fn cutover_ca(&mut self, server_names: &[String]) -> Result<()> {
+        let staged = self
+            .staged_ca
+            .take()
+            .ok_or_else(|| Error::Invalid("no staged CA to cut over to".into()))?;
+        let old_active = first_certificate_pem(&self.ca.certificate_pem)?;
+        self.ca.private_key_pem = staged.private_key_pem;
+        self.ca.certificate_pem = format!("{}{}", staged.certificate_pem, old_active);
+        self.previous_ca_pem = Some(old_active);
+        self.reissue_leaves_for_new_ca(server_names)
+    }
+
+    /// # Errors
+    fn reissue_leaves_for_new_ca(&mut self, server_names: &[String]) -> Result<()> {
+        let issuer = self.issuer()?;
+        self.server = issue(
+            &issuer,
+            "h3s-apiserver",
+            None,
+            server_names,
+            ExtendedKeyUsagePurpose::ServerAuth,
+        )?;
+        self.admin = issue(
+            &issuer,
+            "h3s-admin",
+            Some("system:masters"),
+            &[],
+            ExtendedKeyUsagePurpose::ClientAuth,
+        )?;
+        Ok(())
+    }
+
+    /// # Errors
+    fn finalize_ca(&mut self) -> Result<()> {
+        if self.previous_ca_pem.is_none() {
+            return Err(Error::Invalid("no previous CA awaiting finalize".into()));
+        }
+        self.ca.certificate_pem = first_certificate_pem(&self.ca.certificate_pem)?;
+        self.previous_ca_pem = None;
+        Ok(())
+    }
+
+    /// # Errors
+    fn rotation_summary(&self, phase: CaRotationPhase) -> Result<CaRotationSummary> {
+        use sha2::{Digest, Sha256};
+        let active_pem = first_certificate_pem(&self.ca.certificate_pem)?;
+        let active_ca_fingerprint = format!("{:x}", Sha256::digest(active_pem.as_bytes()));
+        let trusted_ca_count = parse_ca_bundle_pem(self.ca.certificate_pem.as_bytes())?.len();
+        Ok(CaRotationSummary {
+            phase,
+            active_ca_fingerprint,
+            trusted_ca_count,
+        })
+    }
+
     /// # Errors
     fn write_bundle_temp(directory: &Path, pki: &Self) -> Result<tempfile::NamedTempFile> {
         let mut tmp = tempfile::NamedTempFile::new_in(directory)?;
@@ -357,34 +507,16 @@ impl ClusterPki {
         if server_names.is_empty() {
             return Err(Error::Invalid("serving SAN required".into()));
         }
-        let mut params = parameters("h3s-cluster-ca", None, &[], Duration::days(3650))?;
-        params.is_ca = IsCa::Ca(BasicConstraints::Constrained(0));
-        params.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
-        let key = KeyPair::generate()?;
-        let cert = params.self_signed(&key)?;
-        let issuer = Issuer::from_params(&params, &key);
-        let server = issue(
-            &issuer,
-            "h3s-apiserver",
-            None,
-            server_names,
-            ExtendedKeyUsagePurpose::ServerAuth,
-        )?;
-        let admin = issue(
-            &issuer,
-            "h3s-admin",
-            Some("system:masters"),
-            &[],
-            ExtendedKeyUsagePurpose::ClientAuth,
-        )?;
+        let ca = generate_ca()?;
+        let issuer = issuer_from_identity(&ca)?;
+        let (server, admin) = issue_initial_leaves(&issuer, server_names)?;
         let pki = Self {
             version: 1,
-            ca: Identity {
-                certificate_pem: cert.pem(),
-                private_key_pem: key.serialize_pem(),
-            },
+            ca,
             server,
             admin,
+            staged_ca: None,
+            previous_ca_pem: None,
         };
         pki.validate(server_names)?;
         Ok(pki)
@@ -459,7 +591,35 @@ impl ClusterPki {
         let primary = certificates
             .first()
             .ok_or_else(|| Error::Invalid("cluster CA bundle is empty".into()))?;
-        self.validate_primary_key(primary)
+        self.validate_primary_key(primary)?;
+        self.validate_rollover_state(&certificates)
+    }
+
+    /// # Errors
+    fn validate_rollover_state(&self, certificates: &[CertificateDer<'static>]) -> Result<()> {
+        if self.staged_ca.is_some() && self.previous_ca_pem.is_some() {
+            return Err(Error::Invalid(
+                "staged and previous CA cannot both be present".into(),
+            ));
+        }
+        self.validate_staged_state(certificates)?;
+        self.validate_previous_state(certificates)
+    }
+
+    /// # Errors
+    fn validate_staged_state(&self, certificates: &[CertificateDer<'static>]) -> Result<()> {
+        match &self.staged_ca {
+            Some(staged) => validate_staged_ca(staged, certificates),
+            None => Ok(()),
+        }
+    }
+
+    /// # Errors
+    fn validate_previous_state(&self, certificates: &[CertificateDer<'static>]) -> Result<()> {
+        match &self.previous_ca_pem {
+            Some(previous) => validate_previous_ca(previous, certificates),
+            None => Ok(()),
+        }
     }
 
     /// # Errors
@@ -631,6 +791,90 @@ impl ClusterPki {
         }))?)
     }
 }
+/// # Errors
+fn generate_ca() -> Result<Identity> {
+    let mut params = parameters("h3s-cluster-ca", None, &[], Duration::days(3650))?;
+    params.is_ca = IsCa::Ca(BasicConstraints::Constrained(0));
+    params.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
+    let key = KeyPair::generate()?;
+    let cert = params.self_signed(&key)?;
+    Ok(Identity {
+        certificate_pem: cert.pem(),
+        private_key_pem: key.serialize_pem(),
+    })
+}
+
+/// # Errors
+fn issuer_from_identity(identity: &Identity) -> Result<Issuer<'static, KeyPair>> {
+    let key = KeyPair::from_pem(&identity.private_key_pem)?;
+    let der = identity.certificate_der()?;
+    Ok(Issuer::from_ca_cert_der(&der, key)?)
+}
+
+/// # Errors
+fn issue_initial_leaves(
+    issuer: &Issuer<'static, KeyPair>,
+    server_names: &[String],
+) -> Result<(Identity, Identity)> {
+    let server = issue(
+        issuer,
+        "h3s-apiserver",
+        None,
+        server_names,
+        ExtendedKeyUsagePurpose::ServerAuth,
+    )?;
+    let admin = issue(
+        issuer,
+        "h3s-admin",
+        Some("system:masters"),
+        &[],
+        ExtendedKeyUsagePurpose::ClientAuth,
+    )?;
+    Ok((server, admin))
+}
+
+fn contains_certificate(
+    certificates: &[CertificateDer<'static>],
+    target: &CertificateDer<'static>,
+) -> bool {
+    certificates
+        .iter()
+        .any(|certificate| certificate.as_ref() == target.as_ref())
+}
+
+/// # Errors
+fn validate_staged_ca(staged: &Identity, certificates: &[CertificateDer<'static>]) -> Result<()> {
+    let der = staged.certificate_der()?;
+    verify_ca_constraints(&der)?;
+    staged.validate_key_pair()?;
+    if !contains_certificate(certificates, &der) {
+        return Err(Error::Invalid(
+            "staged CA certificate missing from trust bundle".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// # Errors
+fn validate_previous_ca(previous: &str, certificates: &[CertificateDer<'static>]) -> Result<()> {
+    let parsed = parse_ca_bundle_pem(previous.as_bytes())?;
+    let der = match parsed.as_slice() {
+        [single] => single.clone(),
+        _ => {
+            return Err(Error::Invalid(
+                "previous CA must be a single certificate".into(),
+            ))
+        }
+    };
+    verify_ca_constraints(&der)?;
+    if !contains_certificate(certificates, &der) {
+        return Err(Error::Invalid(
+            "previous CA certificate missing from trust bundle".into(),
+        ));
+    }
+    Ok(())
+}
+
 fn parameters(
     name: &str,
     group: Option<&str>,
@@ -933,6 +1177,37 @@ fn validate_pem_framing(text: &str) -> Result<()> {
         validate_pem_line(line, &mut state)?;
     }
     Ok(())
+}
+
+/// # Errors
+/// Returns an error when a non-blank line before the block is not a BEGIN marker.
+fn append_pem_line(pem: &mut String, line: &str) -> Result<bool> {
+    let text = line.trim();
+    if pem.is_empty() {
+        if text.is_empty() {
+            return Ok(false);
+        }
+        if text != "-----BEGIN CERTIFICATE-----" {
+            return Err(Error::Invalid("CA PEM framing".into()));
+        }
+    }
+    pem.push_str(text);
+    pem.push('\n');
+    Ok(text == "-----END CERTIFICATE-----")
+}
+
+/// Extract the first PEM certificate block from a trust bundle.
+///
+/// # Errors
+/// Returns an error when the bundle has malformed or incomplete framing.
+fn first_certificate_pem(bundle: &str) -> Result<String> {
+    let mut pem = String::new();
+    for line in bundle.lines() {
+        if append_pem_line(&mut pem, line)? {
+            return Ok(pem);
+        }
+    }
+    Err(Error::Invalid("CA PEM certificate block incomplete".into()))
 }
 
 /// # Errors
@@ -1335,6 +1610,8 @@ mod tests {
                 certificate_pem: pki.admin.certificate_pem.clone(),
                 private_key_pem: pki.admin.private_key_pem.clone(),
             },
+            staged_ca: None,
+            previous_ca_pem: None,
         };
         assert!(bad_ca.validate_ca().is_err(), "non-CA leaf rejected");
         let mut exp_params = CertificateParams::new(vec![]).expect("exp params");
@@ -1485,6 +1762,8 @@ mod tests {
             ca,
             server,
             admin,
+            staged_ca: None,
+            previous_ca_pem: None,
         };
         dual.validate(server_names).expect("dual validates");
         assert!(
@@ -1622,5 +1901,535 @@ mod tests {
             renewed.server.certificate_pem()
         );
         assert_eq!(fingerprint(&again), ca);
+    }
+
+    fn ca_fingerprint(pem: &str) -> String {
+        format!("{:x}", Sha256::digest(pem.as_bytes()))
+    }
+
+    /// # Panics
+    /// Panics when the file cannot be read or parsed as JSON.
+    fn read_json(path: &Path) -> serde_json::Value {
+        serde_json::from_slice(&fs::read(path).expect("read")).expect("json")
+    }
+
+    /// # Panics
+    /// Panics when metadata cannot be read or the mode is not 0600.
+    fn assert_private_mode(path: &Path) {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(path).expect("meta").permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "bundle mode must stay 0600");
+        }
+        #[cfg(not(unix))]
+        let _ = path;
+    }
+
+    struct RotationFixture {
+        _root: tempfile::TempDir,
+        dir: std::path::PathBuf,
+        names: Vec<String>,
+        ca1_pem: String,
+        old_admin: Identity,
+        pki: ClusterPki,
+    }
+
+    /// # Panics
+    /// Panics when the temporary PKI fixture cannot be created.
+    fn rotation_fixture() -> RotationFixture {
+        let root = tempfile::tempdir().expect("tempdir");
+        let dir = root.path().join("pki");
+        let names = vec!["localhost".to_owned()];
+        let pki = ClusterPki::open_or_create(&dir, &names).expect("create");
+        let ca1_pem = pki.ca_pem().to_owned();
+        let old_admin = Identity {
+            certificate_pem: pki.admin().certificate_pem().to_owned(),
+            private_key_pem: pki.admin.private_key_pem.clone(),
+        };
+        RotationFixture {
+            _root: root,
+            dir,
+            names,
+            ca1_pem,
+            old_admin,
+            pki,
+        }
+    }
+
+    /// # Panics
+    /// Panics when the fixture CA cannot sign the leaf.
+    fn leaf_signed_by(ca: &Identity, names: &[String]) -> Identity {
+        let issuer = issuer_from_identity(ca).expect("issuer");
+        issue(
+            &issuer,
+            "h3s-apiserver",
+            None,
+            names,
+            ExtendedKeyUsagePurpose::ServerAuth,
+        )
+        .expect("leaf")
+    }
+
+    /// # Panics
+    /// Panics when the CA or client identity is invalid.
+    fn client_for_ca(ca_pem: &str, identity: Option<&Identity>) -> rustls::ClientConfig {
+        let roots = root_store_from_pem(ca_pem.as_bytes()).expect("roots");
+        let builder = rustls::ClientConfig::builder_with_provider(provider())
+            .with_safe_default_protocol_versions()
+            .expect("versions")
+            .with_root_certificates(roots);
+        match identity {
+            Some(id) => builder
+                .with_client_auth_cert(
+                    vec![id.certificate_der().expect("der")],
+                    id.private_key_der().expect("key"),
+                )
+                .expect("client auth"),
+            None => builder.with_no_client_auth(),
+        }
+    }
+
+    /// # Panics
+    /// Panics when the server identity or CA is invalid.
+    fn server_for_identity(identity: &Identity, ca_pem: &str) -> rustls::ServerConfig {
+        let roots = root_store_from_pem(ca_pem.as_bytes()).expect("roots");
+        let verifier = WebPkiClientVerifier::builder_with_provider(Arc::new(roots), provider())
+            .allow_unauthenticated()
+            .build()
+            .expect("verifier");
+        let resolver = ReloadableServerCert::from_identity(identity).expect("resolver");
+        let mut config = rustls::ServerConfig::builder_with_provider(provider())
+            .with_safe_default_protocol_versions()
+            .expect("versions")
+            .with_client_cert_verifier(verifier)
+            .with_cert_resolver(Arc::new(resolver));
+        config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+        config
+    }
+
+    /// # Panics
+    /// Panics when staging reissues leaves or breaks dual-CA verification.
+    #[tokio::test]
+    async fn ca_rotation_stage_keeps_primary_signer_and_dual_trust() {
+        let fx = rotation_fixture();
+        let (staged, summary) =
+            ClusterPki::rotate_ca(&fx.dir, &fx.names, CaRotationPhase::Stage).expect("stage");
+        assert_eq!(summary.phase, CaRotationPhase::Stage);
+        assert_eq!(summary.trusted_ca_count, 2);
+        assert_eq!(summary.active_ca_fingerprint, ca_fingerprint(&fx.ca1_pem));
+        assert_eq!(
+            staged.admin().certificate_pem(),
+            fx.old_admin.certificate_pem()
+        );
+        assert_eq!(
+            staged.server().certificate_pem(),
+            fx.pki.server().certificate_pem()
+        );
+        let bundle = parse_ca_bundle_pem(staged.ca_pem().as_bytes()).expect("bundle");
+        assert_eq!(bundle.len(), 2, "stage bundle has both CAs");
+        let staged_ca = staged.staged_ca.as_ref().expect("staged ca");
+        let ca2_leaf = leaf_signed_by(staged_ca, &fx.names);
+        assert!(
+            tls_handshake(
+                staged.server_config().expect("server"),
+                client_for_ca(&fx.ca1_pem, Some(staged.admin())),
+            )
+            .await,
+            "CA1 leaf verifies under CA1-only client"
+        );
+        assert!(
+            tls_handshake(
+                server_for_identity(&ca2_leaf, staged.ca_pem()),
+                staged.client_config(None).expect("dual client"),
+            )
+            .await,
+            "CA2 leaf verifies under dual bundle"
+        );
+    }
+
+    /// # Panics
+    /// Panics when cutover does not promote CA2 or reissue leaves.
+    #[tokio::test]
+    async fn ca_rotation_cutover_promotes_staged_ca_and_reissues_leaves() {
+        let fx = rotation_fixture();
+        let (stage, _) =
+            ClusterPki::rotate_ca(&fx.dir, &fx.names, CaRotationPhase::Stage).expect("stage");
+        let ca2_pem = stage
+            .staged_ca
+            .as_ref()
+            .expect("staged")
+            .certificate_pem()
+            .to_owned();
+        let (cut, summary) =
+            ClusterPki::rotate_ca(&fx.dir, &fx.names, CaRotationPhase::Cutover).expect("cutover");
+        assert_eq!(summary.phase, CaRotationPhase::Cutover);
+        assert_eq!(summary.trusted_ca_count, 2);
+        assert_eq!(summary.active_ca_fingerprint, ca_fingerprint(&ca2_pem));
+        assert!(cut.staged_ca.is_none(), "staged cleared");
+        assert_eq!(
+            parse_ca_bundle_pem(cut.ca_pem().as_bytes())
+                .expect("bundle")
+                .len(),
+            2,
+            "cutover bundle has both CAs"
+        );
+        assert_ne!(
+            cut.server().certificate_pem(),
+            fx.pki.server().certificate_pem()
+        );
+        assert_ne!(
+            cut.admin().certificate_pem(),
+            fx.old_admin.certificate_pem()
+        );
+        assert!(
+            tls_handshake(
+                cut.server_config().expect("server"),
+                client_for_ca(&ca2_pem, Some(cut.admin())),
+            )
+            .await,
+            "CA2-only client trusts reissued CA2 server and admin"
+        );
+    }
+
+    /// # Panics
+    /// Panics when cutover does not mix old and new CA client trust correctly.
+    #[tokio::test]
+    async fn ca_rotation_cutover_handles_dual_ca2_and_old_ca1_clients() {
+        let fx = rotation_fixture();
+        let (stage, _) =
+            ClusterPki::rotate_ca(&fx.dir, &fx.names, CaRotationPhase::Stage).expect("stage");
+        let ca2_pem = stage
+            .staged_ca
+            .as_ref()
+            .expect("staged")
+            .certificate_pem()
+            .to_owned();
+        let (cut, _) =
+            ClusterPki::rotate_ca(&fx.dir, &fx.names, CaRotationPhase::Cutover).expect("cutover");
+        assert!(
+            tls_handshake(
+                cut.server_config().expect("server"),
+                cut.client_config(Some(cut.admin())).expect("dual"),
+            )
+            .await,
+            "dual client trusts CA2 server"
+        );
+        assert!(
+            tls_handshake(
+                cut.server_config().expect("server"),
+                client_for_ca(&ca2_pem, Some(&fx.old_admin)),
+            )
+            .await,
+            "server trusts retired CA1 client during cutover"
+        );
+        assert!(
+            !tls_handshake(
+                cut.server_config().expect("server"),
+                client_for_ca(&fx.ca1_pem, None),
+            )
+            .await,
+            "CA1-only client rejects CA2 server"
+        );
+    }
+
+    /// # Panics
+    /// Panics when finalize leaves old trust active or breaks CA2 handshakes.
+    #[tokio::test]
+    async fn ca_rotation_finalize_retires_old_ca_and_rejects_old_leaves() {
+        let fx = rotation_fixture();
+        let (stage, _) =
+            ClusterPki::rotate_ca(&fx.dir, &fx.names, CaRotationPhase::Stage).expect("stage");
+        let ca2_pem = stage
+            .staged_ca
+            .as_ref()
+            .expect("staged")
+            .certificate_pem()
+            .to_owned();
+        ClusterPki::rotate_ca(&fx.dir, &fx.names, CaRotationPhase::Cutover).expect("cutover");
+        let (done, summary) =
+            ClusterPki::rotate_ca(&fx.dir, &fx.names, CaRotationPhase::Finalize).expect("finalize");
+        assert_eq!(summary.phase, CaRotationPhase::Finalize);
+        assert_eq!(summary.trusted_ca_count, 1);
+        assert_eq!(summary.active_ca_fingerprint, ca_fingerprint(&ca2_pem));
+        assert!(done.previous_ca_pem.is_none(), "previous cleared");
+        assert_eq!(done.ca_pem(), ca2_pem.as_str(), "bundle has only new CA");
+        assert!(
+            tls_handshake(
+                done.server_config().expect("server"),
+                client_for_ca(&ca2_pem, Some(done.admin())),
+            )
+            .await,
+            "CA2-only client trusts CA2 server and admin"
+        );
+        assert!(
+            !tls_handshake(
+                done.server_config().expect("server"),
+                client_for_ca(&ca2_pem, Some(&fx.old_admin)),
+            )
+            .await,
+            "server rejects retired CA1 client"
+        );
+    }
+
+    /// # Panics
+    /// Panics when v1 JSON without rollover fields cannot load.
+    #[test]
+    fn v17_bundle_json_loads_and_omits_idle_rollover_fields() {
+        let fx = rotation_fixture();
+        let file = fx.dir.join(BUNDLE);
+        let legacy = read_json(&file);
+        assert_eq!(
+            legacy.get("version").and_then(serde_json::Value::as_u64),
+            Some(1)
+        );
+        assert!(legacy.get("staged_ca").is_none(), "no staged_ca at rest");
+        assert!(
+            legacy.get("previous_ca_pem").is_none(),
+            "no previous at rest"
+        );
+        assert_private_mode(&file);
+        let loaded = ClusterPki::open_or_create(&fx.dir, &fx.names).expect("v0.17 load");
+        assert_eq!(loaded.ca_pem(), fx.ca1_pem);
+    }
+
+    /// # Panics
+    /// Panics when rollover fields are not persisted or private mode is lost.
+    #[test]
+    fn rollover_phases_persist_fields_and_preserve_v1_private_mode() {
+        let fx = rotation_fixture();
+        let file = fx.dir.join(BUNDLE);
+        let (staged, _) =
+            ClusterPki::rotate_ca(&fx.dir, &fx.names, CaRotationPhase::Stage).expect("stage");
+        assert!(staged.staged_ca.is_some(), "stage stored");
+        let stage_json = read_json(&file);
+        assert_eq!(
+            stage_json
+                .get("version")
+                .and_then(serde_json::Value::as_u64),
+            Some(1)
+        );
+        assert!(stage_json.get("staged_ca").is_some(), "staged persisted");
+        assert!(
+            stage_json.get("previous_ca_pem").is_none(),
+            "no previous yet"
+        );
+        assert_private_mode(&file);
+        ClusterPki::rotate_ca(&fx.dir, &fx.names, CaRotationPhase::Cutover).expect("cutover");
+        let cut_json = read_json(&file);
+        assert!(cut_json.get("staged_ca").is_none(), "staged cleared");
+        assert!(
+            cut_json.get("previous_ca_pem").is_some(),
+            "previous persisted"
+        );
+        assert_private_mode(&file);
+        ClusterPki::rotate_ca(&fx.dir, &fx.names, CaRotationPhase::Finalize).expect("finalize");
+        let done_json = read_json(&file);
+        assert_eq!(
+            done_json.get("version").and_then(serde_json::Value::as_u64),
+            Some(1)
+        );
+        assert!(done_json.get("staged_ca").is_none(), "staged cleared");
+        assert!(
+            done_json.get("previous_ca_pem").is_none(),
+            "previous cleared"
+        );
+        assert_private_mode(&file);
+    }
+
+    /// # Panics
+    /// Panics when empty serving SAN lists initialize a cluster.
+    #[test]
+    fn open_or_create_rejects_empty_server_names() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let dir = root.path().join("pki");
+        assert!(
+            ClusterPki::open_or_create(&dir, &[]).is_err(),
+            "empty server names rejected"
+        );
+        assert!(
+            !dir.join(BUNDLE).exists(),
+            "no bundle created for empty names"
+        );
+    }
+
+    /// # Panics
+    /// Panics when invalid phase order mutates the bundle.
+    #[test]
+    fn ca_rotation_guards_reject_early_phases_and_double_stage() {
+        let fx = rotation_fixture();
+        let file = fx.dir.join(BUNDLE);
+        let initial = fs::read(&file).expect("read");
+        assert!(
+            ClusterPki::rotate_ca(&fx.dir, &fx.names, CaRotationPhase::Cutover).is_err(),
+            "cutover before stage rejected"
+        );
+        assert!(
+            ClusterPki::rotate_ca(&fx.dir, &fx.names, CaRotationPhase::Finalize).is_err(),
+            "finalize before cutover rejected"
+        );
+        assert_eq!(fs::read(&file).expect("read"), initial, "bundle untouched");
+        ClusterPki::rotate_ca(&fx.dir, &fx.names, CaRotationPhase::Stage).expect("stage");
+        let staged = fs::read(&file).expect("read");
+        assert!(
+            ClusterPki::rotate_ca(&fx.dir, &fx.names, CaRotationPhase::Stage).is_err(),
+            "double stage rejected"
+        );
+        assert_eq!(fs::read(&file).expect("read"), staged, "bundle untouched");
+    }
+
+    /// # Panics
+    /// Panics when stage after cutover or repeat finalize mutates the bundle.
+    #[test]
+    fn ca_rotation_guards_reject_stage_after_cutover_and_repeat_finalize() {
+        let fx = rotation_fixture();
+        let file = fx.dir.join(BUNDLE);
+        ClusterPki::rotate_ca(&fx.dir, &fx.names, CaRotationPhase::Stage).expect("stage");
+        ClusterPki::rotate_ca(&fx.dir, &fx.names, CaRotationPhase::Cutover).expect("cutover");
+        let cut = fs::read(&file).expect("read");
+        assert!(
+            ClusterPki::rotate_ca(&fx.dir, &fx.names, CaRotationPhase::Stage).is_err(),
+            "stage while awaiting finalize rejected"
+        );
+        assert_eq!(fs::read(&file).expect("read"), cut, "bundle untouched");
+        ClusterPki::rotate_ca(&fx.dir, &fx.names, CaRotationPhase::Finalize).expect("finalize");
+        let done = fs::read(&file).expect("read");
+        assert!(
+            ClusterPki::rotate_ca(&fx.dir, &fx.names, CaRotationPhase::Finalize).is_err(),
+            "repeat finalize rejected"
+        );
+        assert!(
+            ClusterPki::rotate_ca(&fx.dir, &fx.names, CaRotationPhase::Cutover).is_err(),
+            "cutover after finalize rejected"
+        );
+        assert_eq!(fs::read(&file).expect("read"), done, "bundle untouched");
+    }
+
+    /// # Panics
+    /// Panics when missing or corrupt PKI directories are silently initialized.
+    #[test]
+    fn ca_rotation_rejects_missing_or_corrupt_pki_directories() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let missing = root.path().join("absent");
+        let names = ["localhost".to_owned()];
+        for phase in [
+            CaRotationPhase::Stage,
+            CaRotationPhase::Cutover,
+            CaRotationPhase::Finalize,
+        ] {
+            assert!(
+                ClusterPki::rotate_ca(&missing, &names, phase).is_err(),
+                "missing dir rejected"
+            );
+            assert!(!missing.exists(), "missing dir not created");
+        }
+        let empty_dir = root.path().join("empty");
+        private_directory(&empty_dir).expect("dir");
+        assert!(
+            ClusterPki::rotate_ca(&empty_dir, &names, CaRotationPhase::Stage).is_err(),
+            "missing bundle rejected"
+        );
+        assert!(!empty_dir.join(BUNDLE).exists(), "no fresh bundle created");
+        let corrupt_dir = root.path().join("corrupt");
+        private_directory(&corrupt_dir).expect("dir");
+        let corrupt_file = corrupt_dir.join(BUNDLE);
+        private::write(&corrupt_file, b"not-json", false).expect("write corrupt");
+        assert!(
+            ClusterPki::rotate_ca(&corrupt_dir, &names, CaRotationPhase::Stage).is_err(),
+            "corrupt bundle rejected"
+        );
+        assert_eq!(
+            fs::read(&corrupt_file).expect("read"),
+            b"not-json",
+            "untouched"
+        );
+    }
+
+    /// # Panics
+    /// Panics when staged CA validation accepts inconsistent state.
+    #[test]
+    fn rollover_validation_rejects_staged_ca_invariants() {
+        let names = ["localhost".to_owned()];
+        let mut both = ClusterPki::generate(&names).expect("pki");
+        let other = ClusterPki::generate(&names).expect("other");
+        both.previous_ca_pem = Some(other.ca.certificate_pem.clone());
+        both.staged_ca = Some(other.ca);
+        assert!(
+            both.validate_ca().is_err(),
+            "staged and previous together rejected"
+        );
+        let mut absent = ClusterPki::generate(&names).expect("pki");
+        let other = ClusterPki::generate(&names).expect("other");
+        absent.staged_ca = Some(other.ca);
+        assert!(
+            absent.validate_ca().is_err(),
+            "staged cert absent from bundle rejected"
+        );
+        let mut non_ca = ClusterPki::generate(&names).expect("pki");
+        non_ca.staged_ca = Some(Identity {
+            certificate_pem: non_ca.server.certificate_pem.clone(),
+            private_key_pem: non_ca.server.private_key_pem.clone(),
+        });
+        assert!(non_ca.validate_ca().is_err(), "staged leaf rejected as CA");
+        let mut mismatched = ClusterPki::generate(&names).expect("pki");
+        let other = ClusterPki::generate(&names).expect("other");
+        mismatched
+            .ca
+            .certificate_pem
+            .push_str(&other.ca.certificate_pem);
+        let wrong_key = mismatched.ca.private_key_pem.clone();
+        mismatched.staged_ca = Some(Identity {
+            certificate_pem: other.ca.certificate_pem,
+            private_key_pem: wrong_key,
+        });
+        assert!(
+            mismatched.validate_ca().is_err(),
+            "staged mismatched key rejected"
+        );
+    }
+
+    /// # Panics
+    /// Panics when previous CA validation accepts inconsistent state.
+    #[test]
+    fn rollover_validation_rejects_previous_ca_invariants() {
+        let names = ["localhost".to_owned()];
+        let mut multi = ClusterPki::generate(&names).expect("pki");
+        let other = ClusterPki::generate(&names).expect("other");
+        let third = ClusterPki::generate(&names).expect("third");
+        multi.previous_ca_pem = Some(format!("{}{}", other.ca_pem(), third.ca_pem()));
+        assert!(multi.validate_ca().is_err(), "multi previous rejected");
+        let mut absent = ClusterPki::generate(&names).expect("pki");
+        let other = ClusterPki::generate(&names).expect("other");
+        absent.previous_ca_pem = Some(other.ca_pem().to_owned());
+        assert!(absent.validate_ca().is_err(), "previous absent rejected");
+        let mut non_ca = ClusterPki::generate(&names).expect("pki");
+        non_ca.previous_ca_pem = Some(non_ca.server.certificate_pem.clone());
+        assert!(
+            non_ca.validate_ca().is_err(),
+            "previous leaf rejected as CA"
+        );
+    }
+
+    /// # Panics
+    /// Panics when first-block extraction accepts malformed framing.
+    #[test]
+    fn first_certificate_pem_extracts_first_block_and_rejects_malformed() {
+        let names = ["localhost".to_owned()];
+        let pki = ClusterPki::generate(&names).expect("pki");
+        let other = ClusterPki::generate(&names).expect("other");
+        let first = pki.ca_pem();
+        let dual = format!("{}{}", first, other.ca_pem());
+        assert_eq!(first_certificate_pem(first).expect("single"), first);
+        assert_eq!(first_certificate_pem(&dual).expect("dual"), first);
+        let padded = format!("\n  \n{}", first);
+        assert_eq!(first_certificate_pem(&padded).expect("padded"), first);
+        for invalid in [
+            String::new(),
+            "not pem".into(),
+            "-----END CERTIFICATE-----".into(),
+            "-----BEGIN CERTIFICATE-----\nAAAA".into(),
+        ] {
+            assert!(first_certificate_pem(&invalid).is_err(), "{invalid:?}");
+        }
     }
 }
