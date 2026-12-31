@@ -1232,9 +1232,9 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs two OS h3s processes and H3S_POSTGRES_URL; run on tower"]
+    #[ignore = "needs two OS h3s processes and H3S_POSTGRES_URL; run on a Linux build host"]
     fn postgres_two_server_processes_share_primary() {
-        // The tower proof starts two `target/release/h3s server` processes.
+        // The multi-server proof starts two `target/release/h3s server` processes.
         // Keep it ignored for GHA, where no Postgres primary exists.
         assert!(std::env::var("H3S_POSTGRES_URL").is_ok());
     }
@@ -1245,7 +1245,7 @@ mod tests {
         assert_eq!(error.kind(), clap::error::ErrorKind::DisplayVersion);
         let version = error.to_string();
         for pin in [
-            "h3s 0.17.0",
+            "h3s 0.18.0",
             "Kubernetes 1.34",
             "youki 0.7.0-h3s.1",
             "containerd 2.3.5",

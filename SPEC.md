@@ -1242,6 +1242,52 @@ Shipped on `e64c14c4fa9b00035a6f65fcf2ef974ed354464c`, merged in PR #71 on
   50-node soak, official Kubernetes conformance (`KP-41` Sonobuoy),
   Firecracker, `libkrun`, macOS `h3s agent`, and `v1.0.0`.
 
+### v0.18.0 — conformance honesty, 50-node HA soak, runtime polish (shipped)
+
+- **Out-of-box defaults (`G0`):** seeded `default/kubernetes` Service
+  (`10.43.0.1:443`) with Endpoints/EndpointSlice, default `local-path`
+  StorageClass when no default exists (omitted `storageClassName` resolves to
+  it), `KUBERNETES_SERVICE_HOST`/`KUBERNETES_SERVICE_PORT` injection under
+  `enableServiceLinks: false`, and `/run/systemd/resolve/resolv.conf` fallback
+  for `systemd-resolved` hosts.
+- **Manual root CA rollover (`G1`):** multi-PEM CA trust bundles across
+  consumers, a three-phase `ClusterPki` rollover state machine, and the
+  offline `h3s certs rotate-ca --phase stage|cutover|finalize --confirm` CLI
+  with atomic exports. Rolling restarts and join-token refresh remain
+  operator-driven; this is **not** automatic root CA rotation.
+- **50-node-height hardening (`G2`):** bounded kubelet Pod input/token caches
+  with eviction, storage tombstone compaction and Postgres pool `8` + watch
+  headroom `2048`, RBAC cache copy-on-write/typed parsing, and API
+  `WATCH_HUB_CAPACITY=4096`.
+- **Conformance blocker fixes (`G3`):** Namespace admission accepts and
+  validates all six standard `pod-security.kubernetes.io/*` labels (only
+  `enforce` is enforced; `restricted-v1` unchanged), absent Node
+  `spec.unschedulable` behaves as `false` in field selectors, and protobuf
+  zero-default non-pointer scalars are omitted in dynamic JSON conversion
+  while preserving pointer booleans, non-zero numbers, maps, repeated
+  elements, and empty messages.
+- **Live 50-node HA Postgres `TLSv1.3` soak (`KP-42`):** 3 active-active
+  `h3s server` processes + 50 real `h3s agent` processes on PostgreSQL 16.16
+  `sslmode=verify-full`; `POOL_SIZE=8` emitted **27** connections all
+  `TLSv1.3`; **50/50** nodes `Ready` in **21.648 s**; 300 s churn + 60 s settle
+  completed **13,650** mutating API ops (1,283 Pods, 87 Jobs, 2,715 Services)
+  with **0 errors** and **0 crashes**; post-settle RSS slopes bounded at
+  `-118.5 KiB/min` (3-server aggregate) / `0.0 KiB/min` (per-agent median);
+  tombstones purged `110 -> 0` in both registry tables; live `kill -9` leader
+  failover in **14.563 s** with **50/50 Ready in all 53 samples**.
+- **Official `v1.34.0` `[Conformance]` baseline (`KP-41` pending):** direct
+  unproxied run against `https://127.0.0.1:6443` measured **24 / 424 Passed,
+  400 Failed, 0 Pending** (`20` non-serial + `4` serial), up from **0 / 424**
+  at `b47b688c`. Failures are **221** `restricted-v1` security boundary
+  refusals, **58** out-of-scope/unimplemented optional APIs, and **121**
+  remaining safe API/kubelet gaps. `h3s` is **not CNCF Certified Kubernetes**;
+  `restricted-v1` is not weakened; exact commands, CoreDNS `/coredns`
+  `cap_net_bind_service=ep` image disclosure, and breakdown live in
+  [`docs/conformance.md`](./docs/conformance.md). Not `v1.0.0`.
+- **Honest follow-ups / not in this release:** automatic root CA rotation,
+  IPv6 `NetworkPolicy`, Firecracker, `libkrun`, macOS `h3s agent`, and full
+  `KP-41` certification remain unshipped; `v1.0.0` stays reserved.
+
 ### v1.0.0 — M2 (reserved; contains the old “v0.3” and “v1.0” scopes)
 
 Not shipped. Nothing below is present tense.
@@ -1253,13 +1299,14 @@ Not shipped. Nothing below is present tense.
   hardening slices. Server-Side Apply, Geode secrets encryption, and Traefik
   and ServiceLB shipped in v0.11.0; bound ServiceAccount tokens in v0.10.0.
 - Full Kubernetes conformance at the k3s bar for the pinned minor;
-  official conformance runs (`KP-41` Sonobuoy `v1.34`), not claims.
+  official conformance baseline (`KP-41`, direct `v1.34.0` `[Conformance]`)
+  is measured and pending (`24 / 424` passed; not CNCF Certified).
 - musl static release binaries, `amd64` + `arm64`, and the external lazy
   runtime installer shipped in v0.14.0 (`KP-39`). Offline `h3s backup`,
   `h3s restore`, and the written upgrade sentence shipped in v0.11.1.
-- Soak: 50 nodes, not 5,000. The v0.14.0 and v0.15.0 `KP-42` slices prove 2
-  agents + 3 HA servers with 11-minute churn and 2-minute settle; they are not
-  a 50-node run.
+- Soak: 50 nodes, not 5,000. The v0.18.0 `KP-42` proof lands the live
+  50-node HA Postgres `TLSv1.3` soak (see v0.18.0 above); `v1.0.0` itself
+  remains reserved.
 - Security baseline in §15 complete.
 - Idle single-node server+agent target: **≤ 250 MB RSS** excluding
   containerd and workloads (aspirational vs k3s ~300–500 MB after GOGC

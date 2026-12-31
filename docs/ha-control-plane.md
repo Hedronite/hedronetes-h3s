@@ -1,6 +1,6 @@
 # Multi-server HA control plane
 
-`h3s` 0.16.0 runs up to three active-active `h3s server` processes against one
+`h3s` 0.18.0 runs up to three active-active `h3s server` processes against one
 Postgres primary. Every server serves the authenticated Kubernetes API, TLS
 watches, `/livez`, `/readyz` and `/metrics`; one server holds the
 `coordination.k8s.io/v1` Lease `kube-system/h3s-controller-leader` and runs all
@@ -150,9 +150,10 @@ prefixes), and protected ownership/finalizer/deletion metadata. See
 - No Raft/consensus fencing; controllers and scheduler retain CAS/UID checks
   within the Lease-based single-active window.
 - No `v1.0.0` claim and no official Kubernetes conformance. `KP-39` static
-  `musl` releases shipped in `0.14.0` and the 2-agent + 3-server GCE soak
-  slice ran in `0.14.0` and `0.15.0`; `KP-41` Sonobuoy conformance, a 50-node
-  soak, and `v1.0.0` remain reserved.
+  `musl` releases shipped in `0.14.0`; the 2-agent + 3-server GCE soak slice
+  ran in `0.14.0`/`0.15.0`, and the live 50-node soak landed in `0.18.0`
+  (below). `KP-41` Sonobuoy conformance remains pending and `v1.0.0` remains
+  reserved.
 - Firecracker, `libkrun` and macOS `h3s agent` remain unshipped.
 
 The live zero-VM loopback proof covers a Postgres 18 primary plus streaming hot
@@ -199,3 +200,50 @@ workload controllers (`Deployment`, `ReplicaSet`, `DaemonSet`, `StatefulSet`,
 `--disable=coredns` is passed) the idempotent `get`-then-`create` CoreDNS
 add-on bootstrapper (`system:h3s:coredns-controller`). `10.43.0.10` is reserved
 out of automatic `ClusterIP` allocation for `kube-system/kube-dns`.
+
+## 50-node HA Postgres `TLSv1.3` soak (`KP-42`, shipped in `0.18.0`)
+
+The live 50-node soak ran on the `b47b688c` tree containing the G2 50-node
+hardening (bounded kubelet caches/eviction, storage tombstone compaction,
+Postgres `POOL_SIZE=8` + watch headroom `2048`, RBAC cache copy-on-write/typed
+parsing, API `WATCH_HUB_CAPACITY=4096`). It used **3 active-active `h3s server`
+processes** and **50 real `h3s agent` processes** (`node-01`..`node-50`) on one
+PostgreSQL **16.16** primary with `sslmode=verify-full` and `TLSv1.3` only
+(`max_connections=200`), sharing PKI/token and Lease `kube-system/h3s-controller-leader`.
+
+- **Connections and enrollment:** `POOL_SIZE=8` per server (`8` pooled + `1`
+  LISTEN) = **27** `pg_stat_ssl` connections across the 3 servers, all
+  `TLSv1.3`; **50/50 agents `Ready=True` in `21.648 s`**.
+- **300 s churn + 60 s quiet settle:** **13,650** mutating API operations;
+  **1,283** Pod cycles (ConfigMap + Secret + restricted-v1 Pod with injected SA
+  token mounts), **87** Job cycles, **2,715** Service create/delete cycles;
+  **0 errors**, **0 server/agent crashes**, **0 Pods remaining** after settle;
+  all 53 processes alive at every 5 s sample.
+- **Latency and watch fan-out:** scheduler bind p50 `1401.5 ms`, p95
+  `2051.0 ms`, p99 `2328.4 ms` (client POST sub-second reference p50
+  `871.9 ms`, p99 `1927.9 ms`); Pod Ready p50 `1692.9 ms`, p95 `2481.0 ms`,
+  p99 `2954.2 ms`; 50 node-scoped watchers saw 1,370 ADDED events with **0
+  watch errors / 0 reconnects**.
+- **Bounded memory:** post-settle 60 s RSS slopes were **−118.5 KiB/min**
+  (3-server aggregate) and **0.0 KiB/min** per-agent median (max
+  `+6.7 KiB/min`), after 300 s churn rose ~+21 MiB aggregate on servers and
+  ~+36 MiB across 50 agents (~0.7 MiB/agent) then settled flat/down.
+- **Postgres tombstone compaction:** an automatic leader maintenance pass after
+  advancing the registry head purged `registry_versions` and `registry_current`
+  tombstones **110 → 0 in both tables** (`max_tombstone_revision=0`).
+- **Live `kill -9` leader failover:** leader `server-1` killed under 50-node
+  load; surviving `server-2` acquired the Lease in **14.563 s**
+  (`leaseTransitions 0 -> 1`). The 0.5 s node monitor took **53 samples** and
+  measured **50/50 Ready in every sample** (`min=50`, `max=50`); 67 total Pod
+  cycles completed during the failover window with **0 errors**; the restarted
+  former leader returned `/readyz=ok` in 0.644 s and stayed follower; final
+  state `50/50` nodes Ready, `3/3` servers `/readyz=ok`, PostgreSQL
+  `TLSv1.3 | 27`.
+- **Host note:** 50 real agents ran on one throwaway VM using distinct
+  non-loopback `/32` aliases on `lo` as `--node-ip` (the kubelet validator
+  rejects loopback node IPs); all traffic stayed host-local with no custom
+  firewall rules.
+
+This is a **3-server + 50-node** HA Postgres soak and failover proof. It is not
+`v1.0.0` and not a Kubernetes conformance claim; `KP-41` remains pending and
+the measured `v1.34.0` baseline is in `docs/conformance.md`.
