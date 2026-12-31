@@ -312,6 +312,7 @@ fn resource_entries(resources: &[&crate::resources::Resource]) -> Vec<Value> {
         let mut verbs = vec!["get", "list", "watch", "create", "update", "patch"];
         if resource.kind != "Namespace" {
             verbs.push("delete");
+            verbs.push("deletecollection");
         }
         let entry = json!({
             "name": resource.plural,

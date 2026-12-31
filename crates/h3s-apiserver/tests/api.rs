@@ -1180,3 +1180,300 @@ async fn ingressclass_protobuf_request_decodes_through_networking_group() {
         "name"
     );
 }
+
+/// # Panics
+/// Panics when the fixture create request fails.
+async fn create_ok(s: &Server, path: &str, body: Value) -> Value {
+    let (code, created) = s.json(s.admin(), "POST", path, body).await;
+    assert_eq!(code, 201, "{created}");
+    created
+}
+
+fn restricted_pod(name: &str, labels: &Value) -> Value {
+    json!({
+        "apiVersion": "v1",
+        "kind": "Pod",
+        "metadata": {"name": name, "labels": labels},
+        "spec": {
+            "automountServiceAccountToken": false,
+            "securityContext": {
+                "runAsNonRoot": true,
+                "runAsUser": 65534,
+                "seccompProfile": {"type": "RuntimeDefault"}
+            },
+            "containers": [{
+                "name": "web",
+                "image": "example.invalid/web:v1",
+                "securityContext": {
+                    "allowPrivilegeEscalation": false,
+                    "capabilities": {"drop": ["ALL"]}
+                }
+            }]
+        }
+    })
+}
+
+async fn grant_all_to_system_nodes(s: &Server) {
+    let role = json!({"apiVersion":"rbac.authorization.k8s.io/v1","kind":"ClusterRole","metadata":{"name":"test-overbroad-node"},"rules":[{"apiGroups":["*"],"resources":["*"],"verbs":["*"]}]});
+    let binding = json!({"apiVersion":"rbac.authorization.k8s.io/v1","kind":"ClusterRoleBinding","metadata":{"name":"test-overbroad-node"},"roleRef":{"apiGroup":"rbac.authorization.k8s.io","kind":"ClusterRole","name":"test-overbroad-node"},"subjects":[{"apiGroup":"rbac.authorization.k8s.io","kind":"Group","name":"system:nodes"}]});
+    let _role = create_ok(s, "/apis/rbac.authorization.k8s.io/v1/clusterroles", role).await;
+    let _binding = create_ok(
+        s,
+        "/apis/rbac.authorization.k8s.io/v1/clusterrolebindings",
+        binding,
+    )
+    .await;
+}
+
+/// # Panics
+/// Panics when collection delete filters label and field selectors incorrectly.
+#[tokio::test]
+async fn deletecollection_filters_label_and_field_selectors() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = Server::start(dir.path()).await;
+    s.namespace("team-a").await;
+    let base = "/api/v1/namespaces/team-a/configmaps";
+    for (name, group) in [("cm-a", "one"), ("cm-b", "one"), ("cm-c", "two")] {
+        let body = json!({"apiVersion":"v1","kind":"ConfigMap","metadata":{"name":name,"labels":{"group":group}},"data":{"value":"v"}});
+        let _created = create_ok(&s, base, body).await;
+    }
+    let path = format!("{base}?labelSelector=group%3Done&fieldSelector=metadata.name%3Dcm-a");
+    let (code, body) = s.json(s.admin(), "DELETE", &path, json!({})).await;
+    assert_eq!(code, 200, "{body}");
+    assert_eq!(body.pointer("/kind"), Some(&json!("ConfigMapList")), "kind");
+    let revision = body
+        .pointer("/metadata/resourceVersion")
+        .and_then(Value::as_str);
+    assert!(revision.is_some_and(|v| !v.is_empty()), "resourceVersion");
+    let names: Vec<_> = body
+        .get("items")
+        .and_then(Value::as_array)
+        .map_or(&[][..], Vec::as_slice)
+        .iter()
+        .filter_map(|item| item.pointer("/metadata/name")?.as_str())
+        .collect();
+    assert_eq!(names, vec!["cm-a"], "only matching item listed");
+    for (name, expected) in [("cm-a", 404), ("cm-b", 200), ("cm-c", 200)] {
+        let path = format!("{base}/{name}");
+        let code = s.json(s.admin(), "GET", &path, json!({})).await.0;
+        assert_eq!(code, expected, "{name}");
+    }
+}
+
+/// # Panics
+/// Panics when collection delete does not filter Pods by label.
+#[tokio::test]
+async fn deletecollection_deletes_only_matching_pods() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = Server::start(dir.path()).await;
+    s.namespace("team-a").await;
+    let base = "/api/v1/namespaces/team-a/pods";
+    let _keep = create_ok(
+        &s,
+        base,
+        restricted_pod("pod-keep", &json!({"tier":"keep"})),
+    )
+    .await;
+    let _drop = create_ok(
+        &s,
+        base,
+        restricted_pod("pod-drop", &json!({"tier":"drop"})),
+    )
+    .await;
+    let path = format!("{base}?labelSelector=tier%3Ddrop");
+    let (code, body) = s.json(s.admin(), "DELETE", &path, json!({})).await;
+    assert_eq!(code, 200, "{body}");
+    assert_eq!(body.pointer("/kind"), Some(&json!("PodList")), "kind");
+    let item = body.pointer("/items/0/metadata/name");
+    assert_eq!(item, Some(&json!("pod-drop")), "deleted pod item");
+    let dropped = format!("{base}/pod-drop");
+    assert_eq!(
+        s.json(s.admin(), "GET", &dropped, json!({})).await.0,
+        404,
+        "pod-drop deleted"
+    );
+    let kept = format!("{base}/pod-keep");
+    assert_eq!(
+        s.json(s.admin(), "GET", &kept, json!({})).await.0,
+        200,
+        "pod-keep kept"
+    );
+}
+
+/// # Panics
+/// Panics when collection delete purges a finalized object or loses finalizers.
+#[tokio::test]
+async fn deletecollection_preserves_finalizers_and_marks_deletion_timestamp() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = Server::start(dir.path()).await;
+    s.namespace("team-a").await;
+    let base = "/api/v1/namespaces/team-a/configmaps";
+    let body = json!({"apiVersion":"v1","kind":"ConfigMap","metadata":{"name":"held","labels":{"hold":"yes"},"finalizers":["example.com/hold"]},"data":{"value":"v"}});
+    let _created = create_ok(&s, base, body).await;
+    let path = format!("{base}?labelSelector=hold%3Dyes");
+    let (code, response) = s.json(s.admin(), "DELETE", &path, json!({})).await;
+    assert_eq!(code, 200, "{response}");
+    assert_eq!(
+        response.pointer("/kind"),
+        Some(&json!("ConfigMapList")),
+        "kind"
+    );
+    let item = format!("{base}/held");
+    let (code, object) = s.json(s.admin(), "GET", &item, json!({})).await;
+    assert_eq!(code, 200, "{object}");
+    let stamp = object
+        .pointer("/metadata/deletionTimestamp")
+        .and_then(Value::as_str);
+    assert!(
+        stamp.is_some_and(|value| !value.is_empty()),
+        "deletionTimestamp set"
+    );
+    assert_eq!(
+        object.pointer("/metadata/finalizers"),
+        Some(&json!(["example.com/hold"])),
+        "finalizers kept"
+    );
+}
+
+/// # Panics
+/// Panics when collection delete does not release a Service ClusterIP reservation.
+#[tokio::test]
+async fn deletecollection_releases_service_cluster_ip() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = Server::start(dir.path()).await;
+    s.namespace("team-a").await;
+    let base = "/api/v1/namespaces/team-a/services";
+    let body = json!({"apiVersion":"v1","kind":"Service","metadata":{"name":"svc-a","labels":{"group":"svc"}},"spec":{"selector":{"app":"web"},"ports":[{"port":80}]}});
+    let created = create_ok(&s, base, body).await;
+    let ip = created
+        .pointer("/spec/clusterIP")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_owned();
+    assert!(!ip.is_empty(), "allocated clusterIP");
+    let path = format!("{base}?labelSelector=group%3Dsvc");
+    let (code, deleted) = s.json(s.admin(), "DELETE", &path, json!({})).await;
+    assert_eq!(code, 200, "{deleted}");
+    assert_eq!(
+        deleted.pointer("/kind"),
+        Some(&json!("ServiceList")),
+        "kind"
+    );
+    let item = format!("{base}/svc-a");
+    assert_eq!(
+        s.json(s.admin(), "GET", &item, json!({})).await.0,
+        404,
+        "service deleted"
+    );
+    let reused = json!({"apiVersion":"v1","kind":"Service","metadata":{"name":"svc-b"},"spec":{"clusterIP":ip,"ports":[{"port":80}]}});
+    let recreated = create_ok(&s, base, reused).await;
+    assert_eq!(
+        recreated.pointer("/spec/clusterIP").and_then(Value::as_str),
+        Some(ip.as_str()),
+        "clusterIP reused"
+    );
+}
+
+/// # Panics
+/// Panics when an unmatched selector deletes objects or returns a non-list body.
+#[tokio::test]
+async fn deletecollection_unmatched_selector_returns_empty_list() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = Server::start(dir.path()).await;
+    s.namespace("team-a").await;
+    let base = "/api/v1/namespaces/team-a/configmaps";
+    let body = json!({"apiVersion":"v1","kind":"ConfigMap","metadata":{"name":"kept","labels":{"group":"keep"}},"data":{"value":"v"}});
+    let _created = create_ok(&s, base, body).await;
+    let path = format!("{base}?labelSelector=missing%3Dyes");
+    let (code, response) = s.json(s.admin(), "DELETE", &path, json!({})).await;
+    assert_eq!(code, 200, "{response}");
+    assert_eq!(
+        response.pointer("/kind"),
+        Some(&json!("ConfigMapList")),
+        "kind"
+    );
+    assert_eq!(response.pointer("/items"), Some(&json!([])), "empty items");
+    let revision = response
+        .pointer("/metadata/resourceVersion")
+        .and_then(Value::as_str);
+    assert!(revision.is_some_and(|v| !v.is_empty()), "resourceVersion");
+    let item = format!("{base}/kept");
+    assert_eq!(
+        s.json(s.admin(), "GET", &item, json!({})).await.0,
+        200,
+        "kept remains"
+    );
+}
+
+/// # Panics
+/// Panics when discovery omits deletecollection for deletable resources.
+#[tokio::test]
+async fn discovery_advertises_deletecollection_verbs() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = Server::start(dir.path()).await;
+    let (code, doc) = s.json(s.admin(), "GET", "/api/v1", json!({})).await;
+    assert_eq!(code, 200, "{doc}");
+    let entries = doc
+        .get("resources")
+        .and_then(Value::as_array)
+        .map_or(&[][..], Vec::as_slice);
+    let entry = entries
+        .iter()
+        .find(|entry| entry.pointer("/kind") == Some(&json!("ConfigMap")));
+    let verbs = entry
+        .and_then(|value| value.pointer("/verbs"))
+        .cloned()
+        .unwrap_or(Value::Null);
+    let has = verbs
+        .as_array()
+        .is_some_and(|v| v.contains(&json!("deletecollection")));
+    assert!(has, "ConfigMap verbs include deletecollection: {verbs}");
+    let namespace_entry = entries
+        .iter()
+        .find(|entry| entry.pointer("/kind") == Some(&json!("Namespace")));
+    let ns_verbs = namespace_entry
+        .and_then(|value| value.pointer("/verbs"))
+        .cloned()
+        .unwrap_or(Value::Null);
+    let ns_has = ns_verbs
+        .as_array()
+        .is_some_and(|v| v.contains(&json!("deletecollection")));
+    assert!(
+        !ns_has,
+        "Namespace verbs exclude deletecollection: {ns_verbs}"
+    );
+}
+
+/// # Panics
+/// Panics when a node identity can deletecollection Pods even with wildcard RBAC.
+#[tokio::test]
+async fn node_deletecollection_on_pods_is_forbidden() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = Server::start(dir.path()).await;
+    s.namespace("team-a").await;
+    grant_all_to_system_nodes(&s).await;
+    let id = s
+        .pki
+        .issue_client("system:node:worker", Some("system:nodes"))
+        .unwrap();
+    let client = s.pki.client_config(Some(&id)).unwrap();
+    let (code, body) = s
+        .json(
+            client,
+            "DELETE",
+            "/api/v1/namespaces/team-a/pods",
+            json!({}),
+        )
+        .await;
+    assert_eq!(code, 403, "{body}");
+    let path = "/api/v1/namespaces/team-a/pods?labelSelector=app%3Dweb";
+    let (code, body) = s
+        .json(
+            s.pki.client_config(Some(&id)).unwrap(),
+            "DELETE",
+            path,
+            json!({}),
+        )
+        .await;
+    assert_eq!(code, 403, "{body}");
+}

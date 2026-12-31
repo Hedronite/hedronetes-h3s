@@ -10,7 +10,8 @@ use crate::{
     http::Query,
     key, named, node_cidrs, nodes, now, object, patch, pvc,
     resources::{self, Target},
-    runtime_class, serviceaccounts, services, stored, strategy, wire, Api, Failure, Result,
+    runtime_class, selectors, serviceaccounts, services, stored, strategy, wire, Api, Failure,
+    Result,
 };
 use axum::{
     body::Body,
@@ -20,8 +21,9 @@ use axum::{
 };
 use base64::{engine::general_purpose::STANDARD, Engine};
 use h3s_auth::User;
-use h3s_storage::{StoreKey, StoredObject};
+use h3s_storage::{ListSelect, Storage, StoreKey, StoredObject};
 use serde_json::{json, Value};
+use std::sync::Arc;
 
 /// # Errors
 /// Returns an error when the operation or validation fails.
@@ -232,6 +234,9 @@ async fn dispatch_write(
     bytes: &[u8],
     query: &Query,
 ) -> Result<Response> {
+    if let "deletecollection" = write.verb {
+        return delete_collection_write(write, query).await;
+    }
     if let Some(resp) = dispatch_subresource_write(write, content_type, bytes).await? {
         return Ok(resp);
     }
@@ -241,6 +246,71 @@ async fn dispatch_write(
         return write.apply(bytes, &options).await;
     }
     update_write(write, bytes, content_type).await
+}
+
+/// # Errors
+/// Returns an error when paginated listing or object decoding fails.
+async fn collect_matching_objects(
+    store: &Arc<dyn Storage>,
+    prefix: &str,
+    selection: &selectors::Selection,
+) -> Result<(u64, Vec<Value>)> {
+    let mut select = ListSelect::new(prefix);
+    let mut revision = None;
+    let mut values = Vec::new();
+    loop {
+        let page = store.list(select.clone()).await?;
+        let rev = *revision.get_or_insert(page.revision);
+        select.at_revision = Some(rev);
+        for stored in page.items {
+            let value = object(stored)?;
+            values.extend(selection.matches(&value).then_some(value));
+        }
+        let Some(next) = page.next_after else {
+            break;
+        };
+        select.start_after = Some(next);
+    }
+    Ok((revision.unwrap_or_default(), values))
+}
+
+/// # Errors
+/// Returns an error when collection selectors, listing, or per-object delete fails.
+async fn delete_collection_write(write: &Write<'_>, query: &Query) -> Result<Response> {
+    let selection = selectors::Selection::parse(
+        query.get("labelSelector").unwrap_or(""),
+        query.get("fieldSelector").unwrap_or(""),
+        write.target.resource.kind,
+    )?;
+    let (revision, values) =
+        collect_matching_objects(&write.api.store, &write.target.prefix(), &selection).await?;
+    let mut items = Vec::with_capacity(values.len());
+    for value in values {
+        let Some(name) = value.pointer("/metadata/name").and_then(Value::as_str) else {
+            continue;
+        };
+        let target = Target {
+            resource: write.target.resource,
+            namespace: write.target.namespace.clone(),
+            name: Some(name.to_owned()),
+            subresource: None,
+        };
+        let single = Write {
+            api: write.api,
+            user: write.user,
+            target: &target,
+            verb: "delete",
+        };
+        let _response = single.delete(json!({})).await?;
+        items.push(value);
+    }
+    Ok(Json(json!({
+        "apiVersion": write.target.resource.api_version(),
+        "kind": format!("{}List", write.target.resource.kind),
+        "metadata": {"resourceVersion": revision.to_string()},
+        "items": items
+    }))
+    .into_response())
 }
 
 /// # Errors
@@ -900,6 +970,9 @@ impl Write<'_> {
         if self.target.resource.kind == "Namespace" {
             return delete_namespace(self.api, k, current, obj).await;
         }
+        if finalizers_pending(&obj) {
+            return mark_finalizing(self.api, k, current, obj).await;
+        }
         self.api.store.delete(&k, current.revision).await?;
         self.api.cache_write(&k, None);
         services::release(&self.api.store, self.target.resource.kind, uid).await?;
@@ -911,14 +984,30 @@ impl Write<'_> {
 /// Returns an error when the operation or validation fails.
 fn validate_delete(options: &Value, obj: &Value) -> Result<()> {
     check_delete_preconditions(options, obj)?;
-    if finalizers_pending(obj) {
-        return Err(Failure::new(
-            409,
-            "Conflict",
-            "object has pending finalizers",
-        ));
-    }
     check_delete_policy(options)
+}
+
+/// Mark a finalized object for deletion while preserving its finalizers.
+///
+/// # Errors
+/// Returns update or serialization failures while writing deletionTimestamp.
+async fn mark_finalizing(
+    api: &Api,
+    k: StoreKey,
+    current: StoredObject,
+    mut obj: Value,
+) -> Result<Response> {
+    if deletion_requested(&obj) {
+        return Ok((StatusCode::OK, Json(obj)).into_response());
+    }
+    crate::json_set(&mut obj, &["metadata", "deletionTimestamp"], now().into());
+    let result = api
+        .store
+        .update(stored(k.clone(), &obj)?, current.revision)
+        .await?;
+    let updated = object(result)?;
+    api.cache_write(&k, Some(&updated));
+    Ok((StatusCode::OK, Json(updated)).into_response())
 }
 
 /// Validate optional delete preconditions against the stored metadata.
