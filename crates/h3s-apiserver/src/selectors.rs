@@ -440,6 +440,16 @@ fn supported_field_selector(kind: &str, key: &str) -> bool {
         ("Service", "spec.clusterIP"),
         ("Service", "spec.type"),
         ("ReplicaSet", "status.replicas"),
+        ("Event", "involvedObject.kind"),
+        ("Event", "involvedObject.namespace"),
+        ("Event", "involvedObject.name"),
+        ("Event", "involvedObject.uid"),
+        ("Event", "involvedObject.apiVersion"),
+        ("Event", "involvedObject.resourceVersion"),
+        ("Event", "involvedObject.fieldPath"),
+        ("Event", "reason"),
+        ("Event", "reportingComponent"),
+        ("Event", "type"),
     ];
     COMMON.contains(&key) || PAIRS.contains(&(kind, key))
 }
@@ -574,5 +584,35 @@ mod tests {
         let over_limit = "a".repeat(8193);
         assert!(split_labels(&over_limit).is_err(), "8193 rejected");
         assert_eq!(parse_int_value("42").ok(), Some(42), "exact integer parsed");
+    }
+    /// # Panics
+    /// Panics when Event field selectors do not match involved object fields.
+    #[test]
+    fn event_field_selectors_match_involved_object_and_event_fields() {
+        let event = json!({
+            "metadata": {"name": "ev-1", "namespace": "team-a"},
+            "involvedObject": {
+                "kind": "Pod",
+                "name": "web",
+                "uid": "uid-1",
+                "namespace": "team-a"
+            },
+            "reason": "Scheduled",
+            "type": "Normal",
+            "reportingComponent": "scheduler"
+        });
+        for selector in [
+            "involvedObject.name=web",
+            "involvedObject.kind=Pod",
+            "involvedObject.uid=uid-1",
+            "reason=Scheduled",
+            "type=Normal",
+            "reportingComponent=scheduler",
+        ] {
+            let selected = Selection::parse("", selector, "Event").unwrap();
+            assert!(selected.matches(&event), "{selector}");
+        }
+        let miss = Selection::parse("", "involvedObject.name=other", "Event").unwrap();
+        assert!(!miss.matches(&event));
     }
 }

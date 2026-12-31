@@ -287,6 +287,7 @@ const SHORT_NAMES: &[(&str, &[&str])] = &[
     ("StorageClass", &["sc"]),
     ("Ingress", &["ing"]),
     ("NetworkPolicy", &["netpol"]),
+    ("Event", &["ev"]),
 ];
 
 fn short_names(kind: &str) -> &'static [&'static str] {
@@ -396,6 +397,7 @@ mod tests {
         assert_eq!(short_names("StatefulSet"), &["sts"]);
         assert_eq!(short_names("CronJob"), &["cj"]);
         assert_eq!(short_names("NetworkPolicy"), &["netpol"]);
+        assert_eq!(short_names("Event"), &["ev"]);
         assert!(short_names("Job").is_empty());
     }
 }

@@ -238,6 +238,18 @@ const LEASE_COLS: &[ColDef] = &[
     col("HOLDER", "string", 0, "Current lease holder identity"),
     col("AGE", "string", 0, "Time since creation"),
 ];
+const EVENT_COLS: &[ColDef] = &[
+    col(
+        "LAST SEEN",
+        "string",
+        0,
+        "Time since the event was last observed",
+    ),
+    col("TYPE", "string", 0, "Event type"),
+    col("REASON", "string", 0, "Short reason for the event"),
+    col("OBJECT", "string", 0, "Involved object kind and name"),
+    col("MESSAGE", "string", 0, "Event message"),
+];
 const GENERIC_COLS: &[ColDef] = &[
     col("NAME", "string", 0, "Name of the object"),
     col("AGE", "string", 0, "Time since creation"),
@@ -265,6 +277,7 @@ const KIND_COLUMNS: &[(&str, &[ColDef])] = &[
     ("StorageClass", SC_COLS),
     ("RuntimeClass", RC_COLS),
     ("Lease", LEASE_COLS),
+    ("Event", EVENT_COLS),
 ];
 
 fn columns_for(kind: &str) -> &'static [ColDef] {
@@ -567,6 +580,35 @@ fn lease_cells(item: &Value) -> Vec<Value> {
         age_cell(item),
     ]
 }
+fn event_last_seen(item: &Value) -> Value {
+    let timestamp = json_at(item, &["lastTimestamp"])
+        .as_str()
+        .or_else(|| json_at(item, &["eventTime"]).as_str())
+        .or_else(|| json_at(item, &["metadata", "creationTimestamp"]).as_str());
+    json!(format_age(timestamp, now_secs()))
+}
+fn event_object_text(item: &Value) -> String {
+    let kind = json_at(item, &["involvedObject", "kind"])
+        .as_str()
+        .unwrap_or("");
+    let name = json_at(item, &["involvedObject", "name"])
+        .as_str()
+        .unwrap_or("");
+    if kind.is_empty() {
+        name.to_owned()
+    } else {
+        format!("{kind}/{name}")
+    }
+}
+fn event_cells(item: &Value) -> Vec<Value> {
+    vec![
+        event_last_seen(item),
+        str_or(item, &["type"], "Normal"),
+        str_or(item, &["reason"], ""),
+        json!(event_object_text(item)),
+        str_or(item, &["message"], ""),
+    ]
+}
 fn generic_cells(item: &Value) -> Vec<Value> {
     vec![str_or(item, &["metadata", "name"], ""), age_cell(item)]
 }
@@ -593,6 +635,7 @@ const KIND_CELLS: &[(&str, CellFn)] = &[
     ("ServiceAccount", serviceaccount_cells),
     ("RuntimeClass", runtimeclass_cells),
     ("Lease", lease_cells),
+    ("Event", event_cells),
 ];
 fn row_cells(kind: &str, item: &Value) -> Vec<Value> {
     let renderer = KIND_CELLS
@@ -1632,6 +1675,45 @@ mod tests {
         assert_eq!(
             row_cells("NetworkPolicy", &json!({"metadata": {"name": "all"}})).get(1),
             Some(&json!("<none>"))
+        );
+    }
+    /// # Panics
+    /// Panics when event table columns or cells drift from the event schema.
+    #[test]
+    fn event_cells_format_last_seen_type_reason_object_and_message() {
+        let event = json!({
+            "metadata": {"name": "ev", "creationTimestamp": "2023-11-14T22:13:20Z"},
+            "involvedObject": {"kind": "Pod", "name": "web"},
+            "type": "Warning",
+            "reason": "FailedScheduling",
+            "message": "no nodes match",
+            "lastTimestamp": "2023-11-14T22:13:20Z"
+        });
+        let cells = event_cells(&event);
+        assert_eq!(cells.get(1), Some(&json!("Warning")), "type");
+        assert_eq!(cells.get(2), Some(&json!("FailedScheduling")), "reason");
+        assert_eq!(cells.get(3), Some(&json!("Pod/web")), "object");
+        assert_eq!(cells.get(4), Some(&json!("no nodes match")), "message");
+        assert!(cells.first().and_then(Value::as_str).is_some(), "last seen");
+        let fallback = json!({
+            "metadata": {"creationTimestamp": "2023-11-14T22:13:20Z"},
+            "involvedObject": {"name": "node-a"}
+        });
+        let cells = event_cells(&fallback);
+        assert_eq!(cells.get(1), Some(&json!("Normal")), "default type");
+        assert_eq!(cells.get(2), Some(&json!("")), "empty reason");
+        assert_eq!(cells.get(3), Some(&json!("node-a")), "name-only object");
+        assert_eq!(cells.get(4), Some(&json!("")), "empty message");
+        let event_time = json!({"involvedObject": {}, "eventTime": "2023-11-14T22:13:20Z"});
+        assert_eq!(event_object_text(&event_time), "");
+        assert!(event_cells(&event_time)
+            .first()
+            .and_then(Value::as_str)
+            .is_some());
+        assert_eq!(
+            columns_for("Event").len(),
+            EVENT_COLS.len(),
+            "event columns"
         );
     }
 }

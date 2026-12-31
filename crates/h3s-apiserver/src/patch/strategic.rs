@@ -768,6 +768,7 @@ mod tests {
                     | "Job"
                     | "CronJob"
                     | "NetworkPolicy"
+                    | "Event"
             ) {
                 assert!(schemas()["roots"][resource.kind].is_null());
             } else {
