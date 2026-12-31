@@ -640,6 +640,8 @@ mod tests {
         assert!(!is_default_class(&missing));
     }
 
+    /// # Panics
+    /// Panics when the fixture StorageClass cannot be stored.
     async fn add_class(store: &Arc<dyn Storage>, doc: &Value) {
         let Some(name) = doc.pointer("/metadata/name").and_then(Value::as_str) else {
             return;
@@ -650,13 +652,17 @@ mod tests {
         let Ok(value) = serde_json::to_vec(doc) else {
             return;
         };
-        let _ = store
-            .create(h3s_storage::StoredObject {
-                key,
-                value,
-                revision: 0,
-            })
-            .await;
+        assert!(
+            store
+                .create(h3s_storage::StoredObject {
+                    key,
+                    value,
+                    revision: 0,
+                })
+                .await
+                .is_ok(),
+            "seed class"
+        );
     }
 
     /// # Panics
