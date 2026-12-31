@@ -327,15 +327,78 @@ fn read_limited(path: &Path, limit: usize) -> Result<String> {
         .read_to_string(&mut text)?;
     Ok(text)
 }
+const SYSTEMD_RESOLV_CONF: &str = "/run/systemd/resolve/resolv.conf";
+fn is_loopback_server(server: &str) -> bool {
+    server
+        .parse::<IpAddr>()
+        .is_ok_and(|address| address.is_loopback())
+}
+fn loopback_only(text: &str) -> Option<DnsConfig> {
+    let config = host(text).ok()?;
+    (!config.servers.is_empty()
+        && config
+            .servers
+            .iter()
+            .all(|server| is_loopback_server(server)))
+    .then_some(config)
+}
+fn render_resolver(config: &DnsConfig) -> String {
+    let mut text = String::new();
+    for server in &config.servers {
+        text.push_str(&format!("nameserver {server}\n"));
+    }
+    if !config.searches.is_empty() {
+        text.push_str(&format!("search {}\n", config.searches.join(" ")));
+    }
+    for option in &config.options {
+        text.push_str(&format!("options {option}\n"));
+    }
+    text
+}
+fn fallback_resolver(host_text: String, fallback_text: Option<&str>) -> String {
+    let Some(host_config) = loopback_only(&host_text) else {
+        return host_text;
+    };
+    let Some(upstream) = fallback_text.and_then(|text| host(text).ok()) else {
+        return host_text;
+    };
+    let servers: Vec<String> = upstream
+        .servers
+        .into_iter()
+        .filter(|server| !is_loopback_server(server))
+        .collect();
+    if servers.is_empty() {
+        return host_text;
+    }
+    let merged = DnsConfig {
+        servers,
+        searches: if host_config.searches.is_empty() {
+            upstream.searches
+        } else {
+            host_config.searches
+        },
+        options: if host_config.options.is_empty() {
+            upstream.options
+        } else {
+            host_config.options
+        },
+    };
+    render_resolver(&merged)
+}
 /// Cached host resolver file used by the async Pod reconciler.
 pub(crate) struct HostResolver {
     path: PathBuf,
+    fallback: PathBuf,
     cached: Mutex<Option<(Instant, String)>>,
 }
 impl HostResolver {
     pub(crate) fn new(path: impl Into<PathBuf>) -> Self {
+        Self::with_fallback(path, SYSTEMD_RESOLV_CONF)
+    }
+    pub(crate) fn with_fallback(path: impl Into<PathBuf>, fallback: impl Into<PathBuf>) -> Self {
         Self {
             path: path.into(),
+            fallback: fallback.into(),
             cached: Mutex::new(None),
         }
     }
@@ -358,9 +421,15 @@ impl HostResolver {
             return Ok(text);
         }
         let path = self.path.clone();
-        let text = tokio::task::spawn_blocking(move || read_limited(&path, 65536))
-            .await
-            .map_err(std::io::Error::other)??;
+        let fallback = self.fallback.clone();
+        let text = tokio::task::spawn_blocking(move || {
+            let host_text = read_limited(&path, 65536)?;
+            let fallback_text =
+                loopback_only(&host_text).and_then(|_| read_limited(&fallback, 65536).ok());
+            Ok::<String, crate::Error>(fallback_resolver(host_text, fallback_text.as_deref()))
+        })
+        .await
+        .map_err(std::io::Error::other)??;
         self.store(&text);
         Ok(text)
     }
@@ -505,6 +574,79 @@ mod tests {
             assert!(ClusterDns::new("10.43.0.10".parse().unwrap(), domain.into()).is_err());
         }
     }
+    /// # Panics
+    #[tokio::test]
+    async fn host_resolver_falls_back_from_loopback_only_systemd_stub() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("resolv.conf");
+        let fallback = dir.path().join("upstream-resolv.conf");
+        std::fs::write(
+            &fallback,
+            "nameserver 9.9.9.9\nnameserver 2620:fe::fe\nsearch upstream.example\noptions attempts:1\n",
+        )
+        .unwrap();
+        let pod = json!({"spec":{"dnsPolicy":"Default"}});
+        for stub in ["127.0.0.53", "127.0.0.1", "::1"] {
+            std::fs::write(
+                &path,
+                format!("nameserver {stub}\nsearch corp.example\noptions timeout:2\n"),
+            )
+            .unwrap();
+            let resolver = HostResolver::with_fallback(&path, &fallback);
+            let config = for_pod_cached(&pod, None, &resolver).await.unwrap();
+            assert_eq!(config.servers, ["9.9.9.9", "2620:fe::fe"], "{stub}");
+            assert_eq!(config.searches, ["corp.example"], "{stub}");
+            assert_eq!(config.options, ["timeout:2"], "{stub}");
+        }
+        std::fs::write(&path, "nameserver 127.0.0.53\n").unwrap();
+        std::fs::write(
+            &fallback,
+            "nameserver 9.9.9.9\nsearch upstream.example\noptions timeout:1\n",
+        )
+        .unwrap();
+        let config = for_pod_cached(&pod, None, &HostResolver::with_fallback(&path, &fallback))
+            .await
+            .unwrap();
+        assert_eq!(config.servers, ["9.9.9.9"]);
+        assert_eq!(config.searches, ["upstream.example"]);
+        assert_eq!(config.options, ["timeout:1"]);
+    }
+
+    /// # Panics
+    #[tokio::test]
+    async fn host_resolver_uses_non_loopback_or_degrades_without_failing() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("resolv.conf");
+        let fallback = dir.path().join("upstream-resolv.conf");
+        let pod = json!({"spec":{"dnsPolicy":"Default"}});
+        std::fs::write(&path, "nameserver 10.0.0.2\n").unwrap();
+        std::fs::write(&fallback, "nameserver 9.9.9.9\n").unwrap();
+        let config = for_pod_cached(&pod, None, &HostResolver::with_fallback(&path, &fallback))
+            .await
+            .unwrap();
+        assert_eq!(config.servers, ["10.0.0.2"], "non-loopback host wins");
+        std::fs::write(&path, "nameserver 127.0.0.53\nsearch keep.example\n").unwrap();
+        let config = for_pod_cached(
+            &pod,
+            None,
+            &HostResolver::with_fallback(&path, dir.path().join("missing")),
+        )
+        .await
+        .unwrap();
+        assert_eq!(config.servers, ["127.0.0.53"]);
+        assert_eq!(config.searches, ["keep.example"]);
+        std::fs::write(&fallback, "nameserver 127.0.0.1\n").unwrap();
+        let config = for_pod_cached(&pod, None, &HostResolver::with_fallback(&path, &fallback))
+            .await
+            .unwrap();
+        assert_eq!(config.servers, ["127.0.0.53"], "loopback fallback ignored");
+        std::fs::write(&path, "search only.example\n").unwrap();
+        let config = for_pod_cached(&pod, None, &HostResolver::with_fallback(&path, &fallback))
+            .await
+            .unwrap();
+        assert!(config.servers.is_empty(), "no nameserver means no fallback");
+    }
+
     /// # Panics
     #[tokio::test]
     async fn cached_host_resolver_reuses_fresh_and_refreshes_stale_file() {
