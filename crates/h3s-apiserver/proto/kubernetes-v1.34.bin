@@ -2152,3 +2152,362 @@ SchedulingT
 NodeSelectorEntry
 key (	Rkey
 value (	Rvalue:8BZk8s.io/api/node/v1
+„!
+#k8s.io/api/batch/v1/generated.protok8s.io.api.batch.v1"k8s.io/api/core/v1/generated.proto4k8s.io/apimachinery/pkg/apis/meta/v1/generated.proto/k8s.io/apimachinery/pkg/runtime/generated.proto6k8s.io/apimachinery/pkg/runtime/schema/generated.proto"É
+CronJobL
+metadata (20.k8s.io.apimachinery.pkg.apis.meta.v1.ObjectMetaRmetadata4
+spec (2 .k8s.io.api.batch.v1.CronJobSpecRspec:
+status (2".k8s.io.api.batch.v1.CronJobStatusRstatus"
+CronJobListJ
+metadata (2..k8s.io.apimachinery.pkg.apis.meta.v1.ListMetaRmetadata2
+items (2.k8s.io.api.batch.v1.CronJobRitems"‡
+CronJobSpec
+schedule (	Rschedule
+timeZone (	RtimeZone8
+startingDeadlineSeconds (RstartingDeadlineSeconds,
+concurrencyPolicy (	RconcurrencyPolicy
+suspend (RsuspendF
+jobTemplate (2$.k8s.io.api.batch.v1.JobTemplateSpecRjobTemplate>
+successfulJobsHistoryLimit (RsuccessfulJobsHistoryLimit6
+failedJobsHistoryLimit (RfailedJobsHistoryLimit"€
+CronJobStatus;
+active (2#.k8s.io.api.core.v1.ObjectReferenceRactiveV
+lastScheduleTime (2*.k8s.io.apimachinery.pkg.apis.meta.v1.TimeRlastScheduleTimeZ
+lastSuccessfulTime (2*.k8s.io.apimachinery.pkg.apis.meta.v1.TimeRlastSuccessfulTime"½
+JobL
+metadata (20.k8s.io.apimachinery.pkg.apis.meta.v1.ObjectMetaRmetadata0
+spec (2.k8s.io.api.batch.v1.JobSpecRspec6
+status (2.k8s.io.api.batch.v1.JobStatusRstatus"š
+JobCondition
+type (	Rtype
+status (	RstatusP
+lastProbeTime (2*.k8s.io.apimachinery.pkg.apis.meta.v1.TimeRlastProbeTimeZ
+lastTransitionTime (2*.k8s.io.apimachinery.pkg.apis.meta.v1.TimeRlastTransitionTime
+reason (	Rreason
+message (	Rmessage"…
+JobListJ
+metadata (2..k8s.io.apimachinery.pkg.apis.meta.v1.ListMetaRmetadata.
+items (2.k8s.io.api.batch.v1.JobRitems"¬
+JobSpec 
+parallelism (Rparallelism 
+completions (Rcompletions4
+activeDeadlineSeconds (RactiveDeadlineSecondsQ
+podFailurePolicy (2%.k8s.io.api.batch.v1.PodFailurePolicyRpodFailurePolicyH
+successPolicy (2".k8s.io.api.batch.v1.SuccessPolicyRsuccessPolicy"
+backoffLimit (RbackoffLimit2
+backoffLimitPerIndex (RbackoffLimitPerIndex*
+maxFailedIndexes (RmaxFailedIndexesO
+selector (23.k8s.io.apimachinery.pkg.apis.meta.v1.LabelSelectorRselector&
+manualSelector (RmanualSelector?
+template (2#.k8s.io.api.core.v1.PodTemplateSpecRtemplate8
+ttlSecondsAfterFinished (RttlSecondsAfterFinished&
+completionMode	 (	RcompletionMode
+suspend
+ (Rsuspend2
+podReplacementPolicy (	RpodReplacementPolicy
+	managedBy (	R	managedBy"¬
+	JobStatusA
+
+conditions (2!.k8s.io.api.batch.v1.JobConditionR
+conditionsH
+	startTime (2*.k8s.io.apimachinery.pkg.apis.meta.v1.TimeR	startTimeR
+completionTime (2*.k8s.io.apimachinery.pkg.apis.meta.v1.TimeRcompletionTime
+active (Ractive
+	succeeded (R	succeeded
+failed (Rfailed 
+terminating (Rterminating*
+completedIndexes (	RcompletedIndexes$
+failedIndexes
+ (	RfailedIndexesf
+uncountedTerminatedPods (2,.k8s.io.api.batch.v1.UncountedTerminatedPodsRuncountedTerminatedPods
+ready	 (Rready"‘
+JobTemplateSpecL
+metadata (20.k8s.io.apimachinery.pkg.apis.meta.v1.ObjectMetaRmetadata0
+spec (2.k8s.io.api.batch.v1.JobSpecRspec"S
+PodFailurePolicy?
+rules (2).k8s.io.api.batch.v1.PodFailurePolicyRuleRrules"‚
+&PodFailurePolicyOnExitCodesRequirement$
+containerName (	RcontainerName
+operator (	Roperator
+values (Rvalues"T
+&PodFailurePolicyOnPodConditionsPattern
+type (	Rtype
+status (	Rstatus"ô
+PodFailurePolicyRule
+action (	Raction]
+onExitCodes (2;.k8s.io.api.batch.v1.PodFailurePolicyOnExitCodesRequirementRonExitCodese
+onPodConditions (2;.k8s.io.api.batch.v1.PodFailurePolicyOnPodConditionsPatternRonPodConditions"M
+SuccessPolicy<
+rules (2&.k8s.io.api.batch.v1.SuccessPolicyRuleRrules"g
+SuccessPolicyRule*
+succeededIndexes (	RsucceededIndexes&
+succeededCount (RsucceededCount"O
+UncountedTerminatedPods
+	succeeded (	R	succeeded
+failed (	RfailedBZk8s.io/api/batch/v1
+’%
+%k8s.io/api/storage/v1/generated.protok8s.io.api.storage.v1"k8s.io/api/core/v1/generated.proto4k8s.io/apimachinery/pkg/api/resource/generated.proto4k8s.io/apimachinery/pkg/apis/meta/v1/generated.proto/k8s.io/apimachinery/pkg/runtime/generated.proto6k8s.io/apimachinery/pkg/runtime/schema/generated.proto"“
+	CSIDriverL
+metadata (20.k8s.io.apimachinery.pkg.apis.meta.v1.ObjectMetaRmetadata8
+spec (2$.k8s.io.api.storage.v1.CSIDriverSpecRspec"“
+CSIDriverListJ
+metadata (2..k8s.io.apimachinery.pkg.apis.meta.v1.ListMetaRmetadata6
+items (2 .k8s.io.api.storage.v1.CSIDriverRitems"Ð
+CSIDriverSpec&
+attachRequired (RattachRequired&
+podInfoOnMount (RpodInfoOnMount2
+volumeLifecycleModes (	RvolumeLifecycleModes(
+storageCapacity (RstorageCapacity$
+fsGroupPolicy (	RfsGroupPolicyI
+tokenRequests (2#.k8s.io.api.storage.v1.TokenRequestRtokenRequests,
+requiresRepublish (RrequiresRepublish"
+seLinuxMount (RseLinuxMountN
+"nodeAllocatableUpdatePeriodSeconds	 (R"nodeAllocatableUpdatePeriodSeconds"
+CSINodeL
+metadata (20.k8s.io.apimachinery.pkg.apis.meta.v1.ObjectMetaRmetadata6
+spec (2".k8s.io.api.storage.v1.CSINodeSpecRspec"­
+CSINodeDriver
+name (	Rname
+nodeID (	RnodeID"
+topologyKeys (	RtopologyKeysL
+allocatable (2*.k8s.io.api.storage.v1.VolumeNodeResourcesRallocatable"
+CSINodeListJ
+metadata (2..k8s.io.apimachinery.pkg.apis.meta.v1.ListMetaRmetadata4
+items (2.k8s.io.api.storage.v1.CSINodeRitems"M
+CSINodeSpec>
+drivers (2$.k8s.io.api.storage.v1.CSINodeDriverRdrivers"‘
+CSIStorageCapacityL
+metadata (20.k8s.io.apimachinery.pkg.apis.meta.v1.ObjectMetaRmetadataW
+nodeTopology (23.k8s.io.apimachinery.pkg.apis.meta.v1.LabelSelectorRnodeTopology*
+storageClassName (	RstorageClassNameJ
+capacity (2..k8s.io.apimachinery.pkg.api.resource.QuantityRcapacity\
+maximumVolumeSize (2..k8s.io.apimachinery.pkg.api.resource.QuantityRmaximumVolumeSize"¥
+CSIStorageCapacityListJ
+metadata (2..k8s.io.apimachinery.pkg.apis.meta.v1.ListMetaRmetadata?
+items (2).k8s.io.api.storage.v1.CSIStorageCapacityRitems"–
+StorageClassL
+metadata (20.k8s.io.apimachinery.pkg.apis.meta.v1.ObjectMetaRmetadata 
+provisioner (	RprovisionerS
+
+parameters (23.k8s.io.api.storage.v1.StorageClass.ParametersEntryR
+parameters$
+reclaimPolicy (	RreclaimPolicy"
+mountOptions (	RmountOptions2
+allowVolumeExpansion (RallowVolumeExpansion,
+volumeBindingMode (	RvolumeBindingModeV
+allowedTopologies (2(.k8s.io.api.core.v1.TopologySelectorTermRallowedTopologies=
+ParametersEntry
+key (	Rkey
+value (	Rvalue:8"™
+StorageClassListJ
+metadata (2..k8s.io.apimachinery.pkg.apis.meta.v1.ListMetaRmetadata9
+items (2#.k8s.io.api.storage.v1.StorageClassRitems"X
+TokenRequest
+audience (	Raudience,
+expirationSeconds (RexpirationSeconds"è
+VolumeAttachmentL
+metadata (20.k8s.io.apimachinery.pkg.apis.meta.v1.ObjectMetaRmetadata?
+spec (2+.k8s.io.api.storage.v1.VolumeAttachmentSpecRspecE
+status (2-.k8s.io.api.storage.v1.VolumeAttachmentStatusRstatus"¡
+VolumeAttachmentListJ
+metadata (2..k8s.io.apimachinery.pkg.apis.meta.v1.ListMetaRmetadata=
+items (2'.k8s.io.api.storage.v1.VolumeAttachmentRitems"¢
+VolumeAttachmentSource2
+persistentVolumeName (	RpersistentVolumeNameT
+inlineVolumeSpec (2(.k8s.io.api.core.v1.PersistentVolumeSpecRinlineVolumeSpec"•
+VolumeAttachmentSpec
+attacher (	RattacherE
+source (2-.k8s.io.api.storage.v1.VolumeAttachmentSourceRsource
+nodeName (	RnodeName"þ
+VolumeAttachmentStatus
+attached (Rattachedu
+attachmentMetadata (2E.k8s.io.api.storage.v1.VolumeAttachmentStatus.AttachmentMetadataEntryRattachmentMetadataD
+attachError (2".k8s.io.api.storage.v1.VolumeErrorRattachErrorD
+detachError (2".k8s.io.api.storage.v1.VolumeErrorRdetachErrorE
+AttachmentMetadataEntry
+key (	Rkey
+value (	Rvalue:8"¢
+VolumeAttributesClassL
+metadata (20.k8s.io.apimachinery.pkg.apis.meta.v1.ObjectMetaRmetadata
+
+driverName (	R
+driverName\
+
+parameters (2<.k8s.io.api.storage.v1.VolumeAttributesClass.ParametersEntryR
+parameters=
+ParametersEntry
+key (	Rkey
+value (	Rvalue:8"«
+VolumeAttributesClassListJ
+metadata (2..k8s.io.apimachinery.pkg.apis.meta.v1.ListMetaRmetadataB
+items (2,.k8s.io.api.storage.v1.VolumeAttributesClassRitems"…
+VolumeError>
+time (2*.k8s.io.apimachinery.pkg.apis.meta.v1.TimeRtime
+message (	Rmessage
+	errorCode (R	errorCode"+
+VolumeNodeResources
+count (RcountBZk8s.io/api/storage/v1
+Ð)
+(k8s.io/api/networking/v1/generated.protok8s.io.api.networking.v1"k8s.io/api/core/v1/generated.proto4k8s.io/apimachinery/pkg/apis/meta/v1/generated.proto/k8s.io/apimachinery/pkg/runtime/generated.proto6k8s.io/apimachinery/pkg/runtime/schema/generated.proto3k8s.io/apimachinery/pkg/util/intstr/generated.proto"…
+HTTPIngressPath
+path (	Rpath
+pathType (	RpathTypeB
+backend (2(.k8s.io.api.networking.v1.IngressBackendRbackend"W
+HTTPIngressRuleValue?
+paths (2).k8s.io.api.networking.v1.HTTPIngressPathRpaths"–
+	IPAddressL
+metadata (20.k8s.io.apimachinery.pkg.apis.meta.v1.ObjectMetaRmetadata;
+spec (2'.k8s.io.api.networking.v1.IPAddressSpecRspec"–
+IPAddressListJ
+metadata (2..k8s.io.apimachinery.pkg.apis.meta.v1.ListMetaRmetadata9
+items (2#.k8s.io.api.networking.v1.IPAddressRitems"X
+IPAddressSpecG
+	parentRef (2).k8s.io.api.networking.v1.ParentReferenceR	parentRef"5
+IPBlock
+cidr (	Rcidr
+except (	Rexcept"Ó
+IngressL
+metadata (20.k8s.io.apimachinery.pkg.apis.meta.v1.ObjectMetaRmetadata9
+spec (2%.k8s.io.api.networking.v1.IngressSpecRspec?
+status (2'.k8s.io.api.networking.v1.IngressStatusRstatus"¦
+IngressBackendI
+service (2/.k8s.io.api.networking.v1.IngressServiceBackendRserviceI
+resource (2-.k8s.io.api.core.v1.TypedLocalObjectReferenceRresource"œ
+IngressClassL
+metadata (20.k8s.io.apimachinery.pkg.apis.meta.v1.ObjectMetaRmetadata>
+spec (2*.k8s.io.api.networking.v1.IngressClassSpecRspec"œ
+IngressClassListJ
+metadata (2..k8s.io.apimachinery.pkg.apis.meta.v1.ListMetaRmetadata<
+items (2&.k8s.io.api.networking.v1.IngressClassRitems"™
+IngressClassParametersReference
+aPIGroup (	RaPIGroup
+kind (	Rkind
+name (	Rname
+scope (	Rscope
+	namespace (	R	namespace"
+IngressClassSpec
+
+controller (	R
+controllerY
+
+parameters (29.k8s.io.api.networking.v1.IngressClassParametersReferenceR
+parameters"’
+IngressListJ
+metadata (2..k8s.io.apimachinery.pkg.apis.meta.v1.ListMetaRmetadata7
+items (2!.k8s.io.api.networking.v1.IngressRitems"‹
+IngressLoadBalancerIngress
+ip (	Rip
+hostname (	RhostnameA
+ports (2+.k8s.io.api.networking.v1.IngressPortStatusRports"k
+IngressLoadBalancerStatusN
+ingress (24.k8s.io.api.networking.v1.IngressLoadBalancerIngressRingress"Y
+IngressPortStatus
+port (Rport
+protocol (	Rprotocol
+error (	Rerror"y
+IngressRule
+host (	RhostV
+ingressRuleValue (2*.k8s.io.api.networking.v1.IngressRuleValueRingressRuleValue"V
+IngressRuleValueB
+http (2..k8s.io.api.networking.v1.HTTPIngressRuleValueRhttp"m
+IngressServiceBackend
+name (	Rname@
+port (2,.k8s.io.api.networking.v1.ServiceBackendPortRport"€
+IngressSpec*
+ingressClassName (	RingressClassNameP
+defaultBackend (2(.k8s.io.api.networking.v1.IngressBackendRdefaultBackend6
+tls (2$.k8s.io.api.networking.v1.IngressTLSRtls;
+rules (2%.k8s.io.api.networking.v1.IngressRuleRrules"h
+IngressStatusW
+loadBalancer (23.k8s.io.api.networking.v1.IngressLoadBalancerStatusRloadBalancer"B
+
+IngressTLS
+hosts (	Rhosts
+
+secretName (	R
+secretName"ž
+NetworkPolicyL
+metadata (20.k8s.io.apimachinery.pkg.apis.meta.v1.ObjectMetaRmetadata?
+spec (2+.k8s.io.api.networking.v1.NetworkPolicySpecRspec"™
+NetworkPolicyEgressRuleA
+ports (2+.k8s.io.api.networking.v1.NetworkPolicyPortRports;
+to (2+.k8s.io.api.networking.v1.NetworkPolicyPeerRto"ž
+NetworkPolicyIngressRuleA
+ports (2+.k8s.io.api.networking.v1.NetworkPolicyPortRports?
+from (2+.k8s.io.api.networking.v1.NetworkPolicyPeerRfrom"ž
+NetworkPolicyListJ
+metadata (2..k8s.io.apimachinery.pkg.apis.meta.v1.ListMetaRmetadata=
+items (2'.k8s.io.api.networking.v1.NetworkPolicyRitems"Š
+NetworkPolicyPeerU
+podSelector (23.k8s.io.apimachinery.pkg.apis.meta.v1.LabelSelectorRpodSelectora
+namespaceSelector (23.k8s.io.apimachinery.pkg.apis.meta.v1.LabelSelectorRnamespaceSelector;
+ipBlock (2!.k8s.io.api.networking.v1.IPBlockRipBlock"
+NetworkPolicyPort
+protocol (	RprotocolD
+port (20.k8s.io.apimachinery.pkg.util.intstr.IntOrStringRport
+endPort (RendPort"¥
+NetworkPolicySpecU
+podSelector (23.k8s.io.apimachinery.pkg.apis.meta.v1.LabelSelectorRpodSelectorL
+ingress (22.k8s.io.api.networking.v1.NetworkPolicyIngressRuleRingressI
+egress (21.k8s.io.api.networking.v1.NetworkPolicyEgressRuleRegress 
+policyTypes (	RpolicyTypes"u
+ParentReference
+group (	Rgroup
+resource (	Rresource
+	namespace (	R	namespace
+name (	Rname"@
+ServiceBackendPort
+name (	Rname
+number (Rnumber"ß
+ServiceCIDRL
+metadata (20.k8s.io.apimachinery.pkg.apis.meta.v1.ObjectMetaRmetadata=
+spec (2).k8s.io.api.networking.v1.ServiceCIDRSpecRspecC
+status (2+.k8s.io.api.networking.v1.ServiceCIDRStatusRstatus"š
+ServiceCIDRListJ
+metadata (2..k8s.io.apimachinery.pkg.apis.meta.v1.ListMetaRmetadata;
+items (2%.k8s.io.api.networking.v1.ServiceCIDRRitems"'
+ServiceCIDRSpec
+cidrs (	Rcidrs"d
+ServiceCIDRStatusO
+
+conditions (2/.k8s.io.apimachinery.pkg.apis.meta.v1.ConditionR
+conditionsBZk8s.io/api/networking/v1
+™
+*k8s.io/api/certificates/v1/generated.protok8s.io.api.certificates.v1"k8s.io/api/core/v1/generated.proto4k8s.io/apimachinery/pkg/apis/meta/v1/generated.proto/k8s.io/apimachinery/pkg/runtime/generated.proto6k8s.io/apimachinery/pkg/runtime/schema/generated.proto"
+CertificateSigningRequestL
+metadata (20.k8s.io.apimachinery.pkg.apis.meta.v1.ObjectMetaRmetadataM
+spec (29.k8s.io.api.certificates.v1.CertificateSigningRequestSpecRspecS
+status (2;.k8s.io.api.certificates.v1.CertificateSigningRequestStatusRstatus"²
+"CertificateSigningRequestCondition
+type (	Rtype
+status (	Rstatus
+reason (	Rreason
+message (	RmessageR
+lastUpdateTime (2*.k8s.io.apimachinery.pkg.apis.meta.v1.TimeRlastUpdateTimeZ
+lastTransitionTime (2*.k8s.io.apimachinery.pkg.apis.meta.v1.TimeRlastTransitionTime"¸
+CertificateSigningRequestListJ
+metadata (2..k8s.io.apimachinery.pkg.apis.meta.v1.ListMetaRmetadataK
+items (25.k8s.io.api.certificates.v1.CertificateSigningRequestRitems"£
+CertificateSigningRequestSpec
+request (Rrequest
+
+signerName (	R
+signerName,
+expirationSeconds (RexpirationSeconds
+usages (	Rusages
+username (	Rusername
+uid (	Ruid
+groups (	RgroupsZ
+extra (2D.k8s.io.api.certificates.v1.CertificateSigningRequestSpec.ExtraEntryRextra`
+
+ExtraEntry
+key (	Rkey<
+value (2&.k8s.io.api.certificates.v1.ExtraValueRvalue:8"£
+CertificateSigningRequestStatus^
+
+conditions (2>.k8s.io.api.certificates.v1.CertificateSigningRequestConditionR
+conditions 
+certificate (Rcertificate""
+
+ExtraValue
+items (	RitemsBZk8s.io/api/certificates/v1

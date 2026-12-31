@@ -53,6 +53,22 @@
     "k8s.io/apimachinery/pkg/util/intstr/generated.proto": {
       "url": "https://raw.githubusercontent.com/kubernetes/apimachinery/v0.34.11/pkg/util/intstr/generated.proto",
       "sha256": "7988d488df2aa72bc5fb7de6094e372f5aef03d7d70819ba777a8e8760dd9091"
+    },
+    "k8s.io/api/batch/v1/generated.proto": {
+      "url": "https://raw.githubusercontent.com/kubernetes/api/v0.34.11/batch/v1/generated.proto",
+      "sha256": "2d3958eeae529807527b7fd720d4188c757951bcbe4c5487480aefcbc1ebba1d"
+    },
+    "k8s.io/api/storage/v1/generated.proto": {
+      "url": "https://raw.githubusercontent.com/kubernetes/api/v0.34.11/storage/v1/generated.proto",
+      "sha256": "dbafe1a5a67c81c585926226f3a54f95e4664072892cb4e6ebb5ff960fcc2f21"
+    },
+    "k8s.io/api/networking/v1/generated.proto": {
+      "url": "https://raw.githubusercontent.com/kubernetes/api/v0.34.11/networking/v1/generated.proto",
+      "sha256": "08ba117f9a73eca1ba759635cb3470f8db68f28d9e0c20c951186af975d7d940"
+    },
+    "k8s.io/api/certificates/v1/generated.proto": {
+      "url": "https://raw.githubusercontent.com/kubernetes/api/v0.34.11/certificates/v1/generated.proto",
+      "sha256": "66f1012edae167d85b19233982c7755634067633c4503a9d1073cf6349aa6187"
     }
   }
 }
