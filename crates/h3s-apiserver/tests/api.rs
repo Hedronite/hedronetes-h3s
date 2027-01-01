@@ -1845,7 +1845,7 @@ async fn kubectl_proxy_api_version_trailing_slash_is_served() {
     );
 }
 
-fn service_body(name: &str, spec: Value) -> Value {
+fn service_body(name: &str, spec: &Value) -> Value {
     json!({"apiVersion":"v1","kind":"Service","metadata":{"name":name},"spec":spec})
 }
 
@@ -1885,12 +1885,12 @@ fn node_port_absent(service: &Value, index: usize) -> bool {
 
 async fn external_service(s: &Server, base: &str, name: &str) -> Value {
     let spec = json!({"type":"ExternalName","externalName":"example.invalid"});
-    create_ok(s, base, service_body(name, spec)).await
+    create_ok(s, base, service_body(name, &spec)).await
 }
 
 async fn nodeport_service(s: &Server, base: &str, name: &str, node_port: u64) -> Value {
     let spec = json!({"type":"NodePort","ports":[{"name":"http","port":80,"nodePort":node_port}]});
-    create_ok(s, base, service_body(name, spec)).await
+    create_ok(s, base, service_body(name, &spec)).await
 }
 
 /// # Panics
@@ -1905,7 +1905,7 @@ async fn service_clusterip_to_nodeport_keeps_ip_and_allocates_ports() {
     let created = create_ok(
         &s,
         base,
-        service_body("to-nodeport", json!({"ports":[{"name":"http","port":80}]})),
+        service_body("to-nodeport", &json!({"ports":[{"name":"http","port":80}]})),
     )
     .await;
     let ip = spec_string(&created, "clusterIP");
@@ -1931,7 +1931,7 @@ async fn service_clusterip_to_nodeport_keeps_ip_and_allocates_ports() {
     assert_ne!(auto, 30091, "automatic nodePort distinct: {updated}");
     let conflicting = service_body(
         "claim-30091",
-        json!({"type":"NodePort","ports":[{"name":"http","port":80,"nodePort":30091}]}),
+        &json!({"type":"NodePort","ports":[{"name":"http","port":80,"nodePort":30091}]}),
     );
     let (code, refusal) = s.json(s.admin(), "POST", base, conflicting).await;
     assert_eq!(code, 422, "ledger recorded nodePort: {refusal}");
@@ -1949,7 +1949,7 @@ async fn service_clusterip_to_loadbalancer_allocates_nodeport() {
     let created = create_ok(
         &s,
         base,
-        service_body("to-lb", json!({"ports":[{"name":"http","port":80}]})),
+        service_body("to-lb", &json!({"ports":[{"name":"http","port":80}]})),
     )
     .await;
     let ip = spec_string(&created, "clusterIP");
@@ -1983,7 +1983,7 @@ async fn service_nodeport_to_clusterip_releases_and_strips() {
         base,
         service_body(
             "to-cip",
-            json!({"type":"NodePort","ports":[{"name":"http","port":80,"nodePort":30092}]}),
+            &json!({"type":"NodePort","ports":[{"name":"http","port":80,"nodePort":30092}]}),
         ),
     )
     .await;
@@ -2006,7 +2006,7 @@ async fn service_nodeport_to_clusterip_releases_and_strips() {
         base,
         service_body(
             "reused-port",
-            json!({"type":"NodePort","ports":[{"name":"http","port":80,"nodePort":30092}]}),
+            &json!({"type":"NodePort","ports":[{"name":"http","port":80,"nodePort":30092}]}),
         ),
     )
     .await;
@@ -2027,7 +2027,7 @@ async fn service_loadbalancer_to_clusterip_via_patch_releases_nodeport() {
         base,
         service_body(
             "lb-to-cip",
-            json!({"type":"LoadBalancer","ports":[{"name":"http","port":80}]}),
+            &json!({"type":"LoadBalancer","ports":[{"name":"http","port":80}]}),
         ),
     )
     .await;
@@ -2053,7 +2053,7 @@ async fn service_loadbalancer_to_clusterip_via_patch_releases_nodeport() {
     );
     let reuse_spec =
         json!({"type":"NodePort","ports":[{"name":"http","port":80,"nodePort":node_port}]});
-    let reused = create_ok(&s, base, service_body("reused-lb-port", reuse_spec)).await;
+    let reused = create_ok(&s, base, service_body("reused-lb-port", &reuse_spec)).await;
     assert_eq!(spec_node_port(&reused, 0), node_port, "nodePort released");
 }
 
@@ -2071,7 +2071,7 @@ async fn service_workload_transitions_between_nodeport_and_loadbalancer() {
         base,
         service_body(
             "swap",
-            json!({"type":"NodePort","ports":[{"name":"http","port":80,"nodePort":30080}]}),
+            &json!({"type":"NodePort","ports":[{"name":"http","port":80,"nodePort":30080}]}),
         ),
     )
     .await;
@@ -2111,7 +2111,7 @@ async fn service_nodeport_to_external_name_clears_and_releases() {
         base,
         service_body(
             "np-ext",
-            json!({"type":"NodePort","ports":[{"name":"http","port":80,"nodePort":30095}]}),
+            &json!({"type":"NodePort","ports":[{"name":"http","port":80,"nodePort":30095}]}),
         ),
     )
     .await;
@@ -2133,7 +2133,7 @@ async fn service_nodeport_to_external_name_clears_and_releases() {
     );
     assert!(node_port_absent(&updated, 0), "nodePort cleared: {updated}");
     let reused_spec = json!({"type":"NodePort","clusterIP":ip,"ports":[{"name":"http","port":80,"nodePort":30095}]});
-    let reused = create_ok(&s, base, service_body("reused-ext", reused_spec)).await;
+    let reused = create_ok(&s, base, service_body("reused-ext", &reused_spec)).await;
     assert_eq!(spec_string(&reused, "clusterIP"), ip, "clusterIP released");
     assert_eq!(spec_node_port(&reused, 0), 30095, "nodePort released");
 }
@@ -2150,7 +2150,7 @@ async fn service_clusterip_to_external_name_releases_cluster_ip() {
     let created = create_ok(
         &s,
         base,
-        service_body("cip-ext", json!({"ports":[{"name":"http","port":80}]})),
+        service_body("cip-ext", &json!({"ports":[{"name":"http","port":80}]})),
     )
     .await;
     let ip = spec_string(&created, "clusterIP");
@@ -2164,7 +2164,7 @@ async fn service_clusterip_to_external_name_releases_cluster_ip() {
         "clusterIP cleared: {updated}"
     );
     let reused_spec = json!({"clusterIP":ip,"ports":[{"name":"http","port":80}]});
-    let reused = create_ok(&s, base, service_body("reused-cip", reused_spec)).await;
+    let reused = create_ok(&s, base, service_body("reused-cip", &reused_spec)).await;
     assert_eq!(spec_string(&reused, "clusterIP"), ip, "clusterIP released");
 }
 
@@ -2182,7 +2182,7 @@ async fn service_loadbalancer_to_external_name_releases_allocations() {
         base,
         service_body(
             "lb-ext",
-            json!({"type":"LoadBalancer","ports":[{"name":"http","port":80}]}),
+            &json!({"type":"LoadBalancer","ports":[{"name":"http","port":80}]}),
         ),
     )
     .await;
@@ -2201,7 +2201,7 @@ async fn service_loadbalancer_to_external_name_releases_allocations() {
     );
     assert!(node_port_absent(&updated, 0), "nodePort cleared: {updated}");
     let reused_spec = json!({"type":"NodePort","clusterIP":ip,"ports":[{"name":"http","port":80,"nodePort":node_port}]});
-    let reused = create_ok(&s, base, service_body("reused-lb-ext", reused_spec)).await;
+    let reused = create_ok(&s, base, service_body("reused-lb-ext", &reused_spec)).await;
     assert_eq!(spec_string(&reused, "clusterIP"), ip, "clusterIP released");
     assert_eq!(spec_node_port(&reused, 0), node_port, "nodePort released");
 }
@@ -2220,7 +2220,7 @@ async fn service_external_name_to_clusterip_allocates_and_records() {
         base,
         service_body(
             "ext-cip",
-            json!({"type":"ExternalName","externalName":"example.invalid"}),
+            &json!({"type":"ExternalName","externalName":"example.invalid"}),
         ),
     )
     .await;
@@ -2235,7 +2235,7 @@ async fn service_external_name_to_clusterip_allocates_and_records() {
             s.admin(),
             "POST",
             base,
-            service_body("claim-ext-ip", conflict_spec),
+            service_body("claim-ext-ip", &conflict_spec),
         )
         .await;
     assert_eq!(code, 422, "ledger recorded ClusterIP: {refusal}");
@@ -2268,7 +2268,7 @@ async fn service_external_name_to_nodeport_allocates_and_records() {
             s.admin(),
             "POST",
             base,
-            service_body("claim-ext-np", conflict_spec),
+            service_body("claim-ext-np", &conflict_spec),
         )
         .await;
     assert_eq!(code, 422, "ledger recorded nodePort: {refusal}");
@@ -2300,7 +2300,7 @@ async fn service_external_name_to_loadbalancer_allocates_and_records() {
             s.admin(),
             "POST",
             base,
-            service_body("claim-ext-lb", conflict_spec),
+            service_body("claim-ext-lb", &conflict_spec),
         )
         .await;
     assert_eq!(code, 422, "ledger recorded allocations: {refusal}");
@@ -2319,7 +2319,7 @@ async fn service_transition_rejects_invalid_and_duplicate_nodeports() {
         base,
         service_body(
             "holder",
-            json!({"type":"NodePort","ports":[{"name":"http","port":80,"nodePort":30096}]}),
+            &json!({"type":"NodePort","ports":[{"name":"http","port":80,"nodePort":30096}]}),
         ),
     )
     .await;
@@ -2327,7 +2327,7 @@ async fn service_transition_rejects_invalid_and_duplicate_nodeports() {
     let created = create_ok(
         &s,
         base,
-        service_body("candidate", json!({"ports":[{"name":"http","port":80}]})),
+        service_body("candidate", &json!({"ports":[{"name":"http","port":80}]})),
     )
     .await;
     let ip = spec_string(&created, "clusterIP");
@@ -2361,7 +2361,7 @@ async fn service_update_rejects_invalid_clusterip_and_external_name() {
     let created = create_ok(
         &s,
         base,
-        service_body("mutate", json!({"ports":[{"name":"http","port":80}]})),
+        service_body("mutate", &json!({"ports":[{"name":"http","port":80}]})),
     )
     .await;
     let ip = spec_string(&created, "clusterIP");
@@ -2409,7 +2409,7 @@ async fn service_dry_run_nodeport_to_clusterip_has_no_side_effects() {
             s.admin(),
             "POST",
             base,
-            service_body("claim-dry", conflict_spec),
+            service_body("claim-dry", &conflict_spec),
         )
         .await;
     assert_eq!(code, 422, "dry-run kept allocation reserved: {refusal}");
@@ -2441,7 +2441,7 @@ async fn service_dry_run_external_name_transition_does_not_reserve() {
     let real = create_ok(
         &s,
         base,
-        service_body("after-dry", json!({"ports":[{"name":"http","port":80}]})),
+        service_body("after-dry", &json!({"ports":[{"name":"http","port":80}]})),
     )
     .await;
     assert_eq!(
@@ -2483,7 +2483,7 @@ async fn service_loadbalancer_update_rejects_clusterip_mutation() {
         base,
         service_body(
             "mutate-lb",
-            json!({"type":"LoadBalancer","ports":[{"name":"http","port":80}]}),
+            &json!({"type":"LoadBalancer","ports":[{"name":"http","port":80}]}),
         ),
     )
     .await;
@@ -2516,7 +2516,7 @@ async fn service_nodeport_update_rejects_duplicate_and_immutable_ports() {
         base,
         service_body(
             "holder-port",
-            json!({"type":"NodePort","ports":[{"name":"http","port":80,"nodePort":30093}]}),
+            &json!({"type":"NodePort","ports":[{"name":"http","port":80,"nodePort":30093}]}),
         ),
     )
     .await;
@@ -2526,7 +2526,7 @@ async fn service_nodeport_update_rejects_duplicate_and_immutable_ports() {
         base,
         service_body(
             "update-port",
-            json!({"type":"NodePort","ports":[{"name":"http","port":80,"nodePort":30099}]}),
+            &json!({"type":"NodePort","ports":[{"name":"http","port":80,"nodePort":30099}]}),
         ),
     )
     .await;
