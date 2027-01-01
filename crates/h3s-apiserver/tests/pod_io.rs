@@ -5,21 +5,29 @@
 mod common;
 use common::{Server, JOIN_TOKEN};
 use futures_util::{SinkExt, StreamExt};
+use h3s_certs::Identity;
 use h3s_kubelet::{Agent, Config};
 use http_body_util::BodyExt;
 use hyper::body::Incoming;
 use serde_json::{json, Value};
 use std::{
     fs,
+    net::SocketAddr,
     path::{Path, PathBuf},
     sync::Arc,
     time::Duration,
 };
-use tokio::task::JoinHandle;
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    task::JoinHandle,
+};
 use tokio_tungstenite::{
     connect_async_tls_with_config,
     tungstenite::{
-        client::IntoClientRequest, http::HeaderValue, protocol::frame::coding::CloseCode, Message,
+        client::IntoClientRequest,
+        http::{HeaderValue, Method},
+        protocol::frame::coding::CloseCode,
+        Message,
     },
     Connector,
 };
@@ -363,8 +371,19 @@ type TestWs =
     tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
 
 async fn ws_connect(s: &Server, path: &str, protocol: &str) -> Option<(TestWs, bool)> {
+    ws_connect_method(s, "GET", path, protocol).await
+}
+
+async fn ws_connect_method(
+    s: &Server,
+    method: &str,
+    path: &str,
+    protocol: &str,
+) -> Option<(TestWs, bool)> {
     let url = format!("{}{path}", s.endpoint().replace("https://", "wss://"));
     let mut request = url.into_client_request().ok()?;
+    let verb = method.parse::<Method>().ok()?;
+    *request.method_mut() = verb;
     let header = HeaderValue::from_str(protocol).ok()?;
     request
         .headers_mut()
@@ -592,5 +611,281 @@ async fn log_websocket_negotiates_protocols_without_follow() {
             Some(CloseCode::Normal),
             "{protocol} close"
         );
+    }
+}
+
+struct ExecEnv {
+    s: Server,
+    _root: tempfile::TempDir,
+    _dir: tempfile::TempDir,
+    _agent: Agent,
+    _worker: Running,
+    _kubelet: Running,
+}
+
+async fn fake_kubelet_reply(
+    mut tls: tokio_rustls::server::TlsStream<tokio::net::TcpStream>,
+    body: Vec<u8>,
+) {
+    let mut buffer = [0u8; 8192];
+    let read = tls.read(&mut buffer).await.unwrap_or(0);
+    let request = String::from_utf8_lossy(buffer.get(..read).unwrap_or_default());
+    let status = if request.starts_with("POST /exec") {
+        "200 OK"
+    } else {
+        "404 Not Found"
+    };
+    let header = format!(
+        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    drop(tls.write_all(header.as_bytes()).await);
+    drop(tls.write_all(&body).await);
+    drop(tls.flush().await);
+}
+
+async fn fake_kubelet(s: &Server, response: &Value) -> Option<(Running, SocketAddr)> {
+    let serving = s
+        .pki
+        .issue_serving(
+            "system:node:worker",
+            &[h3s_certs::kubelet_dns_name("worker")],
+        )
+        .ok()?;
+    let tls = h3s_certs::kubelet_server_config(s.pki.ca_pem(), &serving, "worker").ok()?;
+    let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(tls));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.ok()?;
+    let addr = listener.local_addr().ok()?;
+    let body = serde_json::to_vec(response).ok()?;
+    let task = tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = listener.accept().await else {
+                return;
+            };
+            let acceptor = acceptor.clone();
+            let body = body.clone();
+            tokio::spawn(async move {
+                if let Ok(tls) = acceptor.accept(stream).await {
+                    fake_kubelet_reply(tls, body).await;
+                }
+            });
+        }
+    });
+    Some((Running(task), addr))
+}
+
+async fn exec_env(response: Value) -> Option<ExecEnv> {
+    let root = tempfile::tempdir().ok()?;
+    let s = Server::start(root.path()).await;
+    let dir = tempfile::tempdir().ok()?;
+    let agent = Agent::connect(config(&s, dir.path(), false)).await.ok()?;
+    agent.reconcile().await.ok()?;
+    let state: Value =
+        serde_json::from_slice(&fs::read(dir.path().join("state/agent/identity.json")).ok()?)
+            .ok()?;
+    let certificate = state.get("certificate_pem")?.as_str()?.to_owned();
+    let key = state.get("private_key_pem")?.as_str()?.to_owned();
+    let identity = Identity::from_pem(certificate, key).ok()?;
+    let tls = Arc::new(h3s_certs::node_client_config(s.pki.ca_pem(), &identity, "worker").ok()?);
+    let (kubelet, addr) = fake_kubelet(&s, &response).await?;
+    let url = format!(
+        "{}/v1-h3s/connect",
+        s.endpoint().replace("https://", "wss://")
+    );
+    let worker = Running(tokio::spawn(async move {
+        drop(h3s_supervisor::run_worker(&url, tls, addr).await);
+    }));
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !s.supervisor.connected("worker") {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .ok()?;
+    let pod = create_bound_pod(&s).await?;
+    mark_pod_running(&s, pod).await?;
+    Some(ExecEnv {
+        s,
+        _root: root,
+        _dir: dir,
+        _agent: agent,
+        _worker: worker,
+        _kubelet: kubelet,
+    })
+}
+
+async fn next_ws_bytes(ws: &mut TestWs) -> Option<Vec<u8>> {
+    loop {
+        let Ok(Some(Ok(message))) = tokio::time::timeout(Duration::from_secs(5), ws.next()).await
+        else {
+            return None;
+        };
+        match message {
+            Message::Binary(bytes) => return Some(bytes.to_vec()),
+            Message::Ping(_) | Message::Pong(_) => {}
+            _ => return None,
+        }
+    }
+}
+
+/// # Panics
+/// Panics when v5 exec frames, status JSON, or close code drift.
+async fn assert_v5_nonzero_frames(ws: &mut TestWs) {
+    let mut out = vec![1u8];
+    out.extend_from_slice(b"out\n");
+    let mut err = vec![2u8];
+    err.extend_from_slice(b"err\n");
+    assert_eq!(next_ws_bytes(ws).await, Some(out), "stdout channel");
+    assert_eq!(next_ws_bytes(ws).await, Some(err), "stderr channel");
+    assert_eq!(next_ws_bytes(ws).await, Some(vec![255, 1]), "close stdout");
+    assert_eq!(next_ws_bytes(ws).await, Some(vec![255, 2]), "close stderr");
+    let status = next_ws_bytes(ws).await;
+    let status = status
+        .as_deref()
+        .and_then(|bytes| bytes.get(1..))
+        .and_then(|raw| serde_json::from_slice::<Value>(raw).ok());
+    assert_eq!(
+        status,
+        Some(json!({
+            "apiVersion":"v1",
+            "kind":"Status",
+            "metadata":{},
+            "status":"Failure",
+            "message":"command terminated with exit code 7",
+            "reason":"NonZeroExitCode",
+            "details":{"causes":[{"reason":"ExitCode","message":"7"}]}
+        })),
+        "nonzero exit status"
+    );
+    assert_eq!(
+        next_ws_close(ws).await,
+        Some(CloseCode::Normal),
+        "close 1000"
+    );
+}
+
+/// # Panics
+/// Panics when GET exec websocket v5 framing, status JSON, or close drifts.
+#[tokio::test]
+async fn exec_websocket_get_v5_frames_status_and_resize_tolerance() {
+    let Some(env) = exec_env(json!({"stdout":"out\n","stderr":"err\n","exitCode":7})).await else {
+        return;
+    };
+    let path = "/api/v1/namespaces/default/pods/web/exec?command=echo";
+    let Some((mut ws, selected)) = ws_connect(&env.s, path, "v5.channel.k8s.io").await else {
+        return;
+    };
+    assert!(selected, "v5 negotiated");
+    assert!(
+        ws.send(Message::Binary(vec![4, 80, 24].into()))
+            .await
+            .is_ok(),
+        "resize tolerated"
+    );
+    assert!(
+        ws.send(Message::Binary(vec![255, 1].into())).await.is_ok(),
+        "client close channel tolerated"
+    );
+    assert_v5_nonzero_frames(&mut ws).await;
+}
+
+/// # Panics
+/// Panics when POST exec websocket flags or legacy protocol negotiation drift.
+#[tokio::test]
+async fn exec_websocket_post_flags_and_protocol_negotiation() {
+    let Some(env) = exec_env(json!({"stdout":"out","stderr":"err","exitCode":0})).await else {
+        return;
+    };
+    let path = "/api/v1/namespaces/default/pods/web/exec?command=echo&stdout=false";
+    let Some((mut ws, selected)) =
+        ws_connect_method(&env.s, "POST", path, "v4.channel.k8s.io").await
+    else {
+        return;
+    };
+    assert!(selected, "v4 negotiated on POST");
+    let mut err = vec![2u8];
+    err.extend_from_slice(b"err");
+    assert_eq!(next_ws_bytes(&mut ws).await, Some(err), "stderr only");
+    let status = next_ws_bytes(&mut ws).await;
+    assert_eq!(
+        status.as_deref().and_then(|b| b.first()),
+        Some(&3),
+        "status"
+    );
+    assert_eq!(
+        next_ws_close(&mut ws).await,
+        Some(CloseCode::Normal),
+        "close 1000"
+    );
+}
+
+/// # Panics
+/// Panics when legacy v3 or channel.k8s.io exec protocol negotiation drifts.
+#[tokio::test]
+async fn exec_websocket_negotiates_legacy_protocols() {
+    let Some(env) = exec_env(json!({"stdout":"","stderr":"","exitCode":0})).await else {
+        return;
+    };
+    let path = "/api/v1/namespaces/default/pods/web/exec?command=echo";
+    for protocol in ["v3.channel.k8s.io", "channel.k8s.io"] {
+        let Some((mut ws, selected)) = ws_connect(&env.s, path, protocol).await else {
+            return;
+        };
+        assert!(selected, "{protocol} negotiated");
+        let status = next_ws_bytes(&mut ws).await;
+        assert_eq!(
+            status.as_deref().and_then(|b| b.first()),
+            Some(&3),
+            "{protocol} status"
+        );
+        assert_eq!(
+            next_ws_close(&mut ws).await,
+            Some(CloseCode::Normal),
+            "{protocol} close 1000"
+        );
+    }
+}
+/// # Panics
+/// Panics when POST exec websocket does not suppress stderr for stderr=false.
+#[tokio::test]
+async fn exec_websocket_post_suppresses_stderr_flag() {
+    let Some(env) = exec_env(json!({"stdout":"out","stderr":"err","exitCode":0})).await else {
+        return;
+    };
+    let path = "/api/v1/namespaces/default/pods/web/exec?command=echo&stderr=false";
+    let Some((mut ws, selected)) = ws_connect_method(&env.s, "POST", path, "channel.k8s.io").await
+    else {
+        return;
+    };
+    assert!(selected, "channel.k8s.io negotiated");
+    let mut out = vec![1u8];
+    out.extend_from_slice(b"out");
+    assert_eq!(next_ws_bytes(&mut ws).await, Some(out), "stdout only");
+    let status = next_ws_bytes(&mut ws).await;
+    assert_eq!(
+        status.as_deref().and_then(|b| b.first()),
+        Some(&3),
+        "status"
+    );
+    assert_eq!(
+        next_ws_close(&mut ws).await,
+        Some(CloseCode::Normal),
+        "close 1000"
+    );
+}
+
+/// # Panics
+/// Panics when interactive stdin or tty exec requests are not rejected with 400.
+#[tokio::test]
+async fn exec_rejects_stdin_and_tty_with_bad_request() {
+    let Ok(dir) = tempfile::tempdir() else {
+        return;
+    };
+    let s = Server::start(dir.path()).await;
+    for flag in ["stdin=true", "tty=true"] {
+        let path = format!("/api/v1/namespaces/default/pods/missing/exec?command=echo&{flag}");
+        let (code, body) = text(&s, "POST", &path).await;
+        assert_eq!(code, 400, "{flag}: {body}");
+        assert!(body.contains("streaming exec"), "{flag}: {body}");
     }
 }

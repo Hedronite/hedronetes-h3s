@@ -338,12 +338,15 @@ fn validate_exec_keys(q: &BTreeMap<String, String>) -> Result<()> {
 /// # Errors
 /// Returns an error when the operation or validation fails.
 fn validate_exec_streaming(q: &BTreeMap<String, String>) -> Result<()> {
-    if flag(q, "stdin")? || flag(q, "tty")? {
-        return Err(Failure::new(
-            400,
-            "BadRequest",
-            "streaming exec (stdin/tty) is not implemented",
-        ));
+    for name in ["stdin", "tty", "stdout", "stderr"] {
+        let enabled = flag(q, name)?;
+        if enabled && matches!(name, "stdin" | "tty") {
+            return Err(Failure::new(
+                400,
+                "BadRequest",
+                "streaming exec (stdin/tty) is not implemented",
+            ));
+        }
     }
     Ok(())
 }
@@ -427,10 +430,25 @@ pub async fn exec(
     request: Request<Body>,
 ) -> Result<axum::response::Response> {
     let (node, query) = resolve_exec(api, target, q, commands).await?;
+    let stdout = matches!(
+        q.get("stdout").map(String::as_str),
+        None | Some("true" | "1")
+    );
+    let stderr = matches!(
+        q.get("stderr").map(String::as_str),
+        None | Some("true" | "1")
+    );
     if websocket_upgrade(&request) {
-        return websocket_exec(api.clone(), node, query, request).await;
+        return websocket_exec(api.clone(), node, query, request, stdout, stderr).await;
     }
     kubelet::forward(api, &node, "POST", "exec", &query, LOG_BYTES).await
+}
+
+#[derive(Clone, Copy)]
+struct ExecOutput {
+    v5: bool,
+    stdout: bool,
+    stderr: bool,
 }
 
 /// # Errors
@@ -440,7 +458,17 @@ async fn websocket_exec(
     node: String,
     query: Vec<(String, String)>,
     request: Request<Body>,
+    stdout: bool,
+    stderr: bool,
 ) -> Result<axum::response::Response> {
+    let v5 = request
+        .headers()
+        .get_all("sec-websocket-protocol")
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|value| value.split(','))
+        .any(|token| token.trim() == "v5.channel.k8s.io");
+    let output = ExecOutput { v5, stdout, stderr };
     let ws = WebSocketUpgrade::from_request(request, &())
         .await
         .map_err(|_| bad("websocket upgrade failed"))?;
@@ -449,20 +477,39 @@ async fn websocket_exec(
             "v5.channel.k8s.io",
             "v4.channel.k8s.io",
             "v3.channel.k8s.io",
+            "channel.k8s.io",
         ])
-        .on_upgrade(move |mut socket| async move {
-            let frame = exec_forward_frames(&api, &node, &query).await;
-            for message in frame {
-                if socket.send(message).await.is_err() {
-                    break;
-                }
-            }
-            // kubectl's error stream treats a 1005 (no status) close as failure
-            // even when stdout already arrived. Close normally after the v4
-            // status frame.
-            let _ = socket.send(exec_websocket_close()).await;
-            let _ = socket.close().await;
-        }))
+        .on_upgrade(move |socket| websocket_exec_session(socket, api, node, query, output)))
+}
+
+async fn websocket_exec_session(
+    mut socket: axum::extract::ws::WebSocket,
+    api: Api,
+    node: String,
+    query: Vec<(String, String)>,
+    output: ExecOutput,
+) {
+    let frames = exec_forward_frames(&api, &node, &query, output).await;
+    for message in frames {
+        if socket.send(message).await.is_err() {
+            break;
+        }
+    }
+    let drain = tokio::time::sleep(Duration::from_millis(50));
+    tokio::pin!(drain);
+    loop {
+        tokio::select! {
+            _ = &mut drain => break,
+            incoming = socket.next() => match incoming {
+                None | Some(Err(_)) | Some(Ok(Message::Close(_))) => break,
+                _ => {}
+            },
+        }
+    }
+    // kubectl's error stream treats a 1005 (no status) close as failure
+    // even when stdout already arrived. Close normally after the status frames.
+    drop(socket.send(exec_websocket_close()).await);
+    drop(socket.close().await);
 }
 
 fn exec_websocket_close() -> Message {
@@ -472,9 +519,14 @@ fn exec_websocket_close() -> Message {
     }))
 }
 
-async fn exec_forward_frames(api: &Api, node: &str, query: &[(String, String)]) -> Vec<Message> {
+async fn exec_forward_frames(
+    api: &Api,
+    node: &str,
+    query: &[(String, String)],
+    output: ExecOutput,
+) -> Vec<Message> {
     match kubelet::forward(api, node, "POST", "exec", query, LOG_BYTES).await {
-        Ok(response) => exec_frames(response)
+        Ok(response) => exec_frames(response, output)
             .await
             .unwrap_or_else(|error| vec![status_frame(&error.value())]),
         Err(error) => vec![status_frame(&error.value())],
@@ -483,7 +535,7 @@ async fn exec_forward_frames(api: &Api, node: &str, query: &[(String, String)]) 
 
 /// # Errors
 /// Returns an error when the operation or validation fails.
-async fn exec_frames(response: Response) -> Result<Vec<Message>> {
+async fn exec_frames(response: Response, output: ExecOutput) -> Result<Vec<Message>> {
     let (parts, body) = response.into_parts();
     let bytes = to_bytes(body, LOG_BYTES)
         .await
@@ -493,7 +545,7 @@ async fn exec_frames(response: Response) -> Result<Vec<Message>> {
     }
     let value: Value = serde_json::from_slice(&bytes)
         .map_err(|_| Failure::new(502, "BadGateway", "kubelet exec returned invalid JSON"))?;
-    Ok(exec_success_frames(&value))
+    Ok(exec_success_frames(&value, output))
 }
 
 fn failure_status(status: StatusCode, bytes: &[u8]) -> Value {
@@ -502,27 +554,52 @@ fn failure_status(status: StatusCode, bytes: &[u8]) -> Value {
     })
 }
 
-fn exec_success_frames(value: &Value) -> Vec<Message> {
-    let mut frames = Vec::new();
-    if let Some(stdout) = value["stdout"].as_str().filter(|text| !text.is_empty()) {
-        frames.push(channel(1, stdout.as_bytes()));
-    }
-    if let Some(stderr) = value["stderr"].as_str().filter(|text| !text.is_empty()) {
-        frames.push(channel(2, stderr.as_bytes()));
-    }
-    let exit = value["exitCode"].as_i64().unwrap_or(0);
-    frames.push(if exit == 0 {
-        status_frame(&json!({"apiVersion":"v1","kind":"Status","status":"Success","metadata":{}}))
-    } else {
-        status_frame(&json!({
-            "apiVersion":"v1",
-            "kind":"Status",
-            "status":"Failure",
-            "reason":"NonZeroExitCode",
-            "details":{"causes":[{"reason":"ExitCode","message":exit.to_string()}]}
-        }))
-    });
+fn exec_success_frames(value: &Value, output: ExecOutput) -> Vec<Message> {
+    let mut frames: Vec<Message> = [
+        ("stdout", output.stdout, 1u8),
+        ("stderr", output.stderr, 2u8),
+    ]
+    .into_iter()
+    .filter(|(_, enabled, _)| *enabled)
+    .filter_map(|(key, _, id)| {
+        value
+            .get(key)
+            .and_then(Value::as_str)
+            .filter(|text| text.len().gt(&0))
+            .map(|text| channel(id, text.as_bytes()))
+    })
+    .collect();
+    let closes = [
+        (output.v5, output.stdout, 1u8),
+        (output.v5, output.stderr, 2u8),
+    ];
+    frames.extend(closes.into_iter().filter_map(|(v5, enabled, id)| {
+        if matches!((v5, enabled), (true, true)) {
+            Some(channel(255, &[id]))
+        } else {
+            None
+        }
+    }));
+    let exit = value.get("exitCode").and_then(Value::as_i64).unwrap_or(0);
+    frames.push(exit_status_frame(exit));
     frames
+}
+
+fn exit_status_frame(exit: i64) -> Message {
+    if matches!(exit, 0) {
+        return status_frame(
+            &json!({"apiVersion":"v1","kind":"Status","status":"Success","metadata":{}}),
+        );
+    }
+    status_frame(&json!({
+        "apiVersion":"v1",
+        "kind":"Status",
+        "metadata":{},
+        "status":"Failure",
+        "message":format!("command terminated with exit code {exit}"),
+        "reason":"NonZeroExitCode",
+        "details":{"causes":[{"reason":"ExitCode","message":exit.to_string()}]}
+    }))
 }
 
 fn channel(id: u8, data: &[u8]) -> Message {
@@ -653,42 +730,71 @@ mod tests {
         }
     }
 
+    fn output(v5: bool, stdout: bool, stderr: bool) -> ExecOutput {
+        ExecOutput { v5, stdout, stderr }
+    }
+
+    fn status_value(message: &Message) -> Value {
+        match message {
+            Message::Binary(bytes) => bytes
+                .get(1..)
+                .and_then(|raw| serde_json::from_slice::<Value>(raw).ok())
+                .unwrap_or(Value::Null),
+            _ => Value::Null,
+        }
+    }
+
     /// # Panics
     /// Panics when exec response frames or query/flag helpers misclassify inputs.
     #[tokio::test]
     async fn exec_frames_and_query_helpers_cover_success_failure_and_errors() {
-        let frames = exec_frames(response(
-            200,
-            r#"{"stdout":"out","stderr":"err","exitCode":0}"#,
-        ))
+        let frames = exec_frames(
+            response(200, r#"{"stdout":"out","stderr":"err","exitCode":0}"#),
+            output(false, true, true),
+        )
         .await
         .unwrap();
         assert_eq!(
             frames.iter().map(frame_id).collect::<Vec<_>>(),
             vec![1, 2, 3]
         );
-        let nonzero = exec_frames(response(200, r#"{"stdout":"out","exitCode":7}"#))
-            .await
-            .unwrap();
+        let nonzero = exec_frames(
+            response(200, r#"{"stdout":"out","exitCode":7}"#),
+            output(false, true, true),
+        )
+        .await
+        .unwrap();
         assert_eq!(nonzero.iter().map(frame_id).collect::<Vec<_>>(), vec![1, 3]);
-        let empty = exec_frames(response(200, "{}")).await.unwrap();
-        assert_eq!(empty.iter().map(frame_id).collect::<Vec<_>>(), vec![3]);
-        let json_error = exec_frames(response(409, r#"{"kind":"Status","status":"Failure"}"#))
+        let empty = exec_frames(response(200, "{}"), output(false, true, true))
             .await
             .unwrap();
+        assert_eq!(empty.iter().map(frame_id).collect::<Vec<_>>(), vec![3]);
+        let json_error = exec_frames(
+            response(409, r#"{"kind":"Status","status":"Failure"}"#),
+            output(false, true, true),
+        )
+        .await
+        .unwrap();
         assert_eq!(json_error.first().map(frame_id), Some(3));
-        let text_error = exec_frames(response(500, "kubelet exploded"))
+        let text_error = exec_frames(response(500, "kubelet exploded"), output(false, true, true))
             .await
             .unwrap();
         assert_eq!(text_error.first().map(frame_id), Some(3));
         assert_eq!(
-            exec_frames(response(200, "not-json"))
+            exec_frames(response(200, "not-json"), output(false, true, true))
                 .await
                 .unwrap_err()
                 .code,
             502
         );
-        assert!(exec_success_frames(&json!({"stdout":"x","stderr":"y","exitCode":2})).len() == 3);
+        assert!(
+            exec_success_frames(
+                &json!({"stdout":"x","stderr":"y","exitCode":2}),
+                output(false, true, true)
+            )
+            .len()
+                == 3
+        );
         assert_eq!(exec_query("cid".into(), 5, &["echo".into()]).len(), 3);
         assert_eq!(exec_timeout(&query(&[])).unwrap(), 10);
         assert_eq!(exec_timeout(&query(&[("timeoutSeconds", "1")])).unwrap(), 1);
@@ -798,7 +904,13 @@ mod tests {
         let store: std::sync::Arc<dyn h3s_storage::Storage> =
             std::sync::Arc::new(h3s_storage::SqliteStore::open(":memory:").await.unwrap());
         let api = Api::new(store).await.unwrap();
-        let frames = exec_forward_frames(&api, "missing", &[("command".into(), "sh".into())]).await;
+        let frames = exec_forward_frames(
+            &api,
+            "missing",
+            &[("command".into(), "sh".into())],
+            output(false, true, true),
+        )
+        .await;
         assert_eq!(frames.len(), 1);
         assert_eq!(frames.first().map(frame_id), Some(3));
     }
@@ -891,7 +1003,7 @@ mod tests {
             std::sync::Arc::new(h3s_storage::SqliteStore::open(":memory:").await.unwrap());
         let api = crate::Api::new(store).await.unwrap();
         let request = Request::builder().body(Body::empty()).unwrap();
-        let error = websocket_exec(api, "node".into(), vec![], request)
+        let error = websocket_exec(api, "node".into(), vec![], request, true, true)
             .await
             .unwrap_err();
         assert_eq!(error.code, 400);
@@ -907,7 +1019,7 @@ mod tests {
             Some("boom")
         );
         for (exit, expected) in [(0, "Success"), (7, "NonZeroExitCode")] {
-            let frames = exec_success_frames(&json!({"exitCode":exit}));
+            let frames = exec_success_frames(&json!({"exitCode":exit}), output(false, true, true));
             let text = frames
                 .first()
                 .and_then(|frame| match frame {
@@ -1023,5 +1135,85 @@ mod tests {
             .await
             .unwrap_or_default();
         assert_eq!(chunks.len(), 1, "ends when kubelet/node unavailable");
+    }
+
+    /// # Panics
+    /// Panics when exec output flags or v5 close frames drift.
+    #[test]
+    fn exec_success_frames_honors_stdout_stderr_and_v5_closes() {
+        let value = json!({"stdout": "out", "stderr": "err", "exitCode": 0});
+        let ids = |output| {
+            exec_success_frames(&value, output)
+                .iter()
+                .map(frame_id)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(ids(output(false, true, true)), vec![1, 2, 3], "default");
+        assert_eq!(ids(output(false, false, true)), vec![2, 3], "stderr only");
+        assert_eq!(ids(output(false, true, false)), vec![1, 3], "stdout only");
+        assert_eq!(ids(output(false, false, false)), vec![3], "both off");
+        assert_eq!(ids(output(true, true, true)), vec![1, 2, 255, 255, 3], "v5");
+        assert_eq!(ids(output(true, false, true)), vec![2, 255, 3], "v5 stderr");
+        assert_eq!(ids(output(true, true, false)), vec![1, 255, 3], "v5 stdout");
+        let frames = exec_success_frames(&value, output(true, true, true));
+        let closes = frames
+            .iter()
+            .filter_map(|frame| match frame {
+                Message::Binary(bytes) if bytes.first() == Some(&255) => Some(bytes.to_vec()),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(closes, vec![vec![255, 1], vec![255, 2]], "close payloads");
+        let suppressed = exec_success_frames(&value, output(true, false, false));
+        assert_eq!(
+            suppressed.iter().map(frame_id).collect::<Vec<_>>(),
+            vec![3],
+            "no closes when outputs disabled"
+        );
+    }
+
+    /// # Panics
+    /// Panics when exec Status JSON drifts from client-go CodeExitError.
+    #[test]
+    fn exit_status_frame_matches_success_and_nonzero_json() {
+        let success = exit_status_frame(0);
+        assert_eq!(frame_id(&success), 3, "success channel");
+        assert_eq!(
+            status_value(&success),
+            json!({"apiVersion":"v1","kind":"Status","metadata":{},"status":"Success"}),
+            "success status"
+        );
+        let failure = exit_status_frame(7);
+        assert_eq!(frame_id(&failure), 3, "failure channel");
+        assert_eq!(
+            status_value(&failure),
+            json!({
+                "apiVersion":"v1",
+                "kind":"Status",
+                "metadata":{},
+                "status":"Failure",
+                "message":"command terminated with exit code 7",
+                "reason":"NonZeroExitCode",
+                "details":{"causes":[{"reason":"ExitCode","message":"7"}]}
+            }),
+            "nonzero status"
+        );
+    }
+
+    /// # Panics
+    /// Panics when stdout/stderr query flag validation drifts.
+    #[test]
+    fn validate_exec_streaming_checks_output_flags() {
+        assert!(validate_exec_streaming(&query(&[])).is_ok(), "defaults");
+        assert!(
+            validate_exec_streaming(&query(&[("stdout", "false"), ("stderr", "0")])).is_ok(),
+            "disabled outputs"
+        );
+        for name in ["stdout", "stderr"] {
+            let error = validate_exec_streaming(&query(&[(name, "bad")]))
+                .err()
+                .map(|failure| failure.code);
+            assert_eq!(error, Some(400), "invalid {name}");
+        }
     }
 }
