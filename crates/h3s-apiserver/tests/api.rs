@@ -1479,9 +1479,9 @@ async fn node_deletecollection_on_pods_is_forbidden() {
 }
 
 /// # Panics
-/// Panics when PodTemplate registration, CRUD, or profile isolation breaks.
+/// Panics when PodTemplate registration, discovery, or CRUD breaks.
 #[tokio::test]
-async fn podtemplate_crud_discovery_and_profile_isolation() {
+async fn podtemplate_crud_and_discovery() {
     let dir = tempfile::tempdir().unwrap();
     let s = Server::start(dir.path()).await;
     s.namespace("team-a").await;
@@ -1505,6 +1505,27 @@ async fn podtemplate_crud_discovery_and_profile_isolation() {
         "namespaced"
     );
     let base = "/api/v1/namespaces/team-a/podtemplates";
+    let template = json!({"apiVersion":"v1","kind":"PodTemplate","metadata":{"name":"simple"},"template":{"spec":{"containers":[{"name":"web","image":"example.invalid/web:v1"}]}}});
+    let (code, created) = s.json(s.admin(), "POST", base, template).await;
+    assert_eq!(code, 201, "{created}");
+    let item = format!("{base}/simple");
+    let (code, read) = s.json(s.admin(), "GET", &item, json!({})).await;
+    assert_eq!(code, 200, "{read}");
+    assert_eq!(
+        read.pointer("/metadata/name"),
+        Some(&json!("simple")),
+        "name"
+    );
+}
+
+/// # Panics
+/// Panics when PodTemplate profile isolation or unrestricted template storage breaks.
+#[tokio::test]
+async fn podtemplate_profile_isolation() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = Server::start(dir.path()).await;
+    s.namespace("team-a").await;
+    let base = "/api/v1/namespaces/team-a/podtemplates";
     let template = json!({"apiVersion":"v1","kind":"PodTemplate","metadata":{"name":"unrestricted"},"template":{"metadata":{"labels":{"app":"web"}},"spec":{"containers":[{"name":"web","image":"example.invalid/web:v1","securityContext":{"privileged":true}}]}}});
     let (code, created) = s.json(s.admin(), "POST", base, template).await;
     assert_eq!(code, 201, "{created}");
@@ -1512,14 +1533,6 @@ async fn podtemplate_crud_discovery_and_profile_isolation() {
         created.pointer("/template/spec/containers/0/securityContext/privileged"),
         Some(&json!(true)),
         "template preserved unrestricted fields"
-    );
-    let item = format!("{base}/unrestricted");
-    let (code, read) = s.json(s.admin(), "GET", &item, json!({})).await;
-    assert_eq!(code, 200, "{read}");
-    assert_eq!(
-        read.pointer("/metadata/name"),
-        Some(&json!("unrestricted")),
-        "name"
     );
     let pod = json!({"apiVersion":"v1","kind":"Pod","metadata":{"name":"bad-pod"},"spec":{"containers":[{"name":"web","image":"example.invalid/web:v1","securityContext":{"privileged":true}}]}});
     let (code, rejected) = s
