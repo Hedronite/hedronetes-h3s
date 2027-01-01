@@ -1,5 +1,5 @@
 //! Server-side `meta.k8s.io/v1` (and `v1beta1`) `Table` negotiation and rendering.
-use crate::json_at;
+use crate::{json_at, Failure, Result};
 use axum::http::HeaderValue;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
@@ -322,14 +322,58 @@ fn columns_for(kind: &str) -> &'static [ColDef] {
 }
 
 /// Negotiates server-side `Table` output from the HTTP `Accept` header and query params.
+///
+/// # Errors
+/// Returns 406 NotAcceptable for an explicit unsupported Table request without fallback.
 pub(crate) fn negotiate(
     accept: Option<&HeaderValue>,
     params: &BTreeMap<String, String>,
-) -> Option<TableRequest> {
-    let header = accept?.to_str().ok()?;
-    let version = negotiate_version(header)?;
+) -> Result<Option<TableRequest>> {
+    let Some(header) = accept.and_then(|value| value.to_str().ok()) else {
+        return Ok(None);
+    };
     let include = parse_include(params.get("includeObject").map(String::as_str));
-    Some(TableRequest { version, include })
+    if let Some(version) = negotiate_version(header) {
+        return Ok(Some(TableRequest { version, include }));
+    }
+    if explicit_table_request(header) && !has_fallback(header) {
+        return Err(Failure::new(
+            406,
+            "NotAcceptable",
+            "requested Table output is not supported",
+        ));
+    }
+    Ok(None)
+}
+
+fn explicit_table_request(header: &str) -> bool {
+    header.split(',').any(|entry| {
+        let mut parts = entry.split(';').map(str::trim);
+        let Some(media) = parts.next() else {
+            return false;
+        };
+        media.eq_ignore_ascii_case("application/json") && parse_media_params(parts).as_table
+    })
+}
+
+fn has_fallback(header: &str) -> bool {
+    const FALLBACK_MEDIA: &[&str] = &["application/vnd.kubernetes.protobuf", "*/*"];
+    header.split(',').any(|entry| {
+        let mut parts = entry.split(';').map(str::trim);
+        let Some(media) = parts.next() else {
+            return false;
+        };
+        let parsed = parse_media_params(parts);
+        if parsed.q <= 0.0 {
+            return false;
+        }
+        if media.eq_ignore_ascii_case("application/json") {
+            return !parsed.as_table;
+        }
+        FALLBACK_MEDIA
+            .iter()
+            .any(|allowed| media.eq_ignore_ascii_case(allowed))
+    })
 }
 
 fn parse_include(raw: Option<&str>) -> IncludeObject {
@@ -1195,7 +1239,7 @@ mod tests {
         let kubectl = HeaderValue::from_static(
             "application/json;as=Table;v=v1;g=meta.k8s.io,application/json;as=Table;g=meta.k8s.io;v=v1beta1,application/json",
         );
-        let got = negotiate(Some(&kubectl), &BTreeMap::new());
+        let got = negotiate(Some(&kubectl), &BTreeMap::new()).ok().flatten();
         assert_eq!(
             got,
             Some(TableRequest {
@@ -1210,7 +1254,7 @@ mod tests {
         let mut params = BTreeMap::new();
         params.insert("includeObject".into(), "Metadata".into());
         assert_eq!(
-            negotiate(Some(&beta), &params),
+            negotiate(Some(&beta), &params).ok().flatten(),
             Some(TableRequest {
                 version: TableVersion::V1Beta1,
                 include: IncludeObject::Metadata
@@ -1219,7 +1263,10 @@ mod tests {
         );
         params.insert("includeObject".into(), "None".into());
         assert_eq!(
-            negotiate(Some(&kubectl), &params).map(|r| r.include),
+            negotiate(Some(&kubectl), &params)
+                .ok()
+                .flatten()
+                .map(|r| r.include),
             Some(IncludeObject::None),
             "none"
         );
@@ -1232,13 +1279,25 @@ mod tests {
         let bad_q = HeaderValue::from_static("application/json;as=Table;g=meta.k8s.io;v=v1;q=bad");
         let text = HeaderValue::from_static("text/plain;as=Table;g=meta.k8s.io;v=v1");
         let plain = HeaderValue::from_static("application/json");
-        assert!(negotiate(Some(&bad_q), &BTreeMap::new()).is_none(), "bad q");
+        assert_eq!(
+            negotiate(Some(&bad_q), &BTreeMap::new())
+                .err()
+                .map(|failure| failure.code),
+            Some(406),
+            "bad q"
+        );
         assert!(
-            negotiate(Some(&text), &BTreeMap::new()).is_none(),
+            matches!(negotiate(Some(&text), &BTreeMap::new()), Ok(None)),
             "non-json"
         );
-        assert!(negotiate(Some(&plain), &BTreeMap::new()).is_none(), "plain");
-        assert!(negotiate(None, &BTreeMap::new()).is_none(), "absent");
+        assert!(
+            matches!(negotiate(Some(&plain), &BTreeMap::new()), Ok(None)),
+            "plain"
+        );
+        assert!(
+            matches!(negotiate(None, &BTreeMap::new()), Ok(None)),
+            "absent"
+        );
         assert_eq!(parse_table_version("v2"), None, "unknown v");
     }
 
@@ -1873,5 +1932,31 @@ mod tests {
             PODTEMPLATE_COLS.len(),
             "columns"
         );
+    }
+    /// # Panics
+    /// Panics when unsupported Table Accept negotiation or fallback classification drifts.
+    #[test]
+    fn negotiate_distinguishes_table_fallbacks_and_not_acceptable() {
+        let unsupported = HeaderValue::from_static("application/json;as=Table;v=v9;g=meta.k8s.io");
+        let wrong_group = HeaderValue::from_static("application/json;as=Table;v=v1;g=other.io");
+        let zero_q = HeaderValue::from_static("application/json;as=Table;v=v1;g=meta.k8s.io;q=0");
+        let json_fallback = HeaderValue::from_static(
+            "application/json;as=Table;v=v9;g=meta.k8s.io,application/json",
+        );
+        let wildcard = HeaderValue::from_static("application/json;as=Table;v=v9;g=meta.k8s.io,*/*");
+        for header in [&unsupported, &wrong_group, &zero_q] {
+            let failure = negotiate(Some(header), &BTreeMap::new()).unwrap_err();
+            assert_eq!(failure.code, 406, "unsupported Table header");
+            assert_eq!(failure.reason, "NotAcceptable", "reason");
+        }
+        for header in [&json_fallback, &wildcard] {
+            assert!(
+                negotiate(Some(header), &BTreeMap::new())
+                    .ok()
+                    .flatten()
+                    .is_none(),
+                "fallback returns plain response"
+            );
+        }
     }
 }

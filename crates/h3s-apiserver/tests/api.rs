@@ -1713,3 +1713,134 @@ async fn unconditional_update_keeps_conflicts_and_pod_cas() {
         .await;
     assert_eq!(code, 400, "{rejected}");
 }
+
+/// # Panics
+/// Panics when an explicit Accept GET fixture fails to decode.
+async fn get_accept(s: &Server, path: &str, accept: &str) -> (u16, Value) {
+    let response = s
+        .raw(s.admin(), "GET", path, json!({}), &[("accept", accept)])
+        .await;
+    let code = response.status().as_u16();
+    let Ok(collected) = response.into_body().collect().await else {
+        return (code, Value::Null);
+    };
+    (
+        code,
+        serde_json::from_slice(&collected.to_bytes()).unwrap_or(Value::Null),
+    )
+}
+
+/// # Panics
+/// Panics when unsupported Table Accept requests do not return 406 NotAcceptable.
+#[tokio::test]
+async fn table_accept_rejects_unsupported_versions_groups_and_q_zero() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = Server::start(dir.path()).await;
+    s.namespace("team-a").await;
+    let list = "/api/v1/namespaces/team-a/configmaps";
+    for accept in [
+        "application/json;as=Table;v=v9;g=meta.k8s.io",
+        "application/json;as=Table;v=v1;g=other.io",
+        "application/json;as=Table;v=v1;g=meta.k8s.io;q=0",
+    ] {
+        let (code, body) = get_accept(&s, list, accept).await;
+        assert_eq!(code, 406, "{accept}: {body}");
+        assert_eq!(
+            body.pointer("/reason"),
+            Some(&json!("NotAcceptable")),
+            "{accept}: {body}"
+        );
+    }
+}
+
+/// # Panics
+/// Panics when valid Table or fallback Accept requests stop working.
+#[tokio::test]
+async fn table_accept_preserves_valid_versions_and_fallbacks() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = Server::start(dir.path()).await;
+    s.namespace("team-a").await;
+    s.configmap("settings", "one").await;
+    let list = "/api/v1/namespaces/team-a/configmaps";
+    let (code, table) = get_accept(&s, list, "application/json;as=Table;v=v1;g=meta.k8s.io").await;
+    assert_eq!(code, 200, "{table}");
+    assert_eq!(table.pointer("/kind"), Some(&json!("Table")), "v1 kind");
+    let (code, beta) = get_accept(
+        &s,
+        list,
+        "application/json;as=Table;g=meta.k8s.io;v=v1beta1",
+    )
+    .await;
+    assert_eq!(code, 200, "{beta}");
+    assert_eq!(
+        beta.pointer("/apiVersion"),
+        Some(&json!("meta.k8s.io/v1beta1")),
+        "beta version"
+    );
+    let (code, fallback) = get_accept(
+        &s,
+        list,
+        "application/json;as=Table;v=v9;g=meta.k8s.io,application/json",
+    )
+    .await;
+    assert_eq!(code, 200, "{fallback}");
+    assert_eq!(
+        fallback.pointer("/kind"),
+        Some(&json!("ConfigMapList")),
+        "json fallback"
+    );
+    let (code, wildcard) =
+        get_accept(&s, list, "application/json;as=Table;v=v9;g=meta.k8s.io,*/*").await;
+    assert_eq!(code, 200, "{wildcard}");
+    assert_eq!(
+        wildcard.pointer("/kind"),
+        Some(&json!("ConfigMapList")),
+        "wildcard fallback"
+    );
+}
+
+/// # Panics
+/// Panics when a missing object with Table Accept does not return 404 NotFound.
+#[tokio::test]
+async fn table_accept_missing_object_returns_404() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = Server::start(dir.path()).await;
+    s.namespace("team-a").await;
+    let path = "/api/v1/namespaces/team-a/configmaps/missing";
+    let (code, body) = get_accept(&s, path, "application/json;as=Table;v=v1;g=meta.k8s.io").await;
+    assert_eq!(code, 404, "{body}");
+    assert_eq!(
+        body.pointer("/reason"),
+        Some(&json!("NotFound")),
+        "missing object reason: {body}"
+    );
+}
+
+/// # Panics
+/// Panics when kubectl proxy version discovery paths with trailing slash fail.
+#[tokio::test]
+async fn kubectl_proxy_api_version_trailing_slash_is_served() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = Server::start(dir.path()).await;
+    let (code, api) = s.json(s.admin(), "GET", "/api/", json!({})).await;
+    assert_eq!(code, 200, "{api}");
+    assert_eq!(
+        api.pointer("/kind"),
+        Some(&json!("APIVersions")),
+        "/api/ kind: {api}"
+    );
+    let (code, groups) = s.json(s.admin(), "GET", "/apis/", json!({})).await;
+    assert_eq!(code, 200, "{groups}");
+    assert_eq!(
+        groups.pointer("/kind"),
+        Some(&json!("APIGroupList")),
+        "/apis/ kind: {groups}"
+    );
+    let (code, resources) = s.json(s.admin(), "GET", "/api/v1/", json!({})).await;
+    assert_eq!(code, 200, "{resources}");
+    assert_eq!(
+        resources.pointer("/groupVersion"),
+        Some(&json!("v1")),
+        "/api/v1/ groupVersion: {resources}"
+    );
+}
