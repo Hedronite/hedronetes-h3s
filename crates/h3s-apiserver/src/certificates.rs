@@ -45,16 +45,17 @@ fn validate_signer_and_usages(value: &Value) -> Result<()> {
         return Ok(());
     };
     for usage in usages {
-        if !usage
+        if usage
             .as_str()
             .is_some_and(|name| VALID_USAGES.contains(&name))
         {
-            return Err(Failure::new(
-                422,
-                "Invalid",
-                "spec.usages contains an unsupported usage",
-            ));
+            continue;
         }
+        return Err(Failure::new(
+            422,
+            "Invalid",
+            "spec.usages contains an unsupported usage",
+        ));
     }
     Ok(())
 }
@@ -79,16 +80,20 @@ fn validate_request(value: &Value) -> Result<()> {
         )
     })?;
     let pem = pem.trim();
-    if !pem.starts_with("-----BEGIN CERTIFICATE REQUEST-----")
-        || rcgen::CertificateSigningRequestParams::from_pem(pem).is_err()
-    {
-        return Err(Failure::new(
-            422,
-            "Invalid",
-            "spec.request must contain a valid PEM CERTIFICATE REQUEST",
-        ));
+    if matches!(
+        (
+            pem.starts_with("-----BEGIN CERTIFICATE REQUEST-----"),
+            rcgen::CertificateSigningRequestParams::from_pem(pem).is_ok(),
+        ),
+        (true, true)
+    ) {
+        return Ok(());
     }
-    Ok(())
+    Err(Failure::new(
+        422,
+        "Invalid",
+        "spec.request must contain a valid PEM CERTIFICATE REQUEST",
+    ))
 }
 
 /// # Errors
@@ -125,5 +130,66 @@ pub(crate) fn prepare(
     match subresource {
         Some(_) => Ok(()),
         None => prepare_spec(value, old, user),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    /// # Panics
+    /// Panics when request validation accepts malformed base64, text, or PEM.
+    #[test]
+    fn validate_request_rejects_bad_base64_utf8_and_pem() {
+        let bad_base64 = json!({"spec": {"request": "not-base64!!!"}});
+        assert_eq!(
+            validate_request(&bad_base64).err().map(|error| error.code),
+            Some(422),
+            "base64"
+        );
+        let bad_utf8 = json!({"spec": {"request": STANDARD.encode([0xff_u8, 0xfe])}});
+        assert_eq!(
+            validate_request(&bad_utf8).err().map(|error| error.code),
+            Some(422),
+            "utf8"
+        );
+        let bad_pem = json!({
+            "spec": {"request": STANDARD.encode("-----BEGIN CERTIFICATE REQUEST-----\n@@@\n-----END CERTIFICATE REQUEST-----\n")}
+        });
+        assert_eq!(
+            validate_request(&bad_pem).err().map(|error| error.code),
+            Some(422),
+            "pem"
+        );
+    }
+
+    /// # Panics
+    /// Panics when signer/usages validation accepts invalid usage shapes.
+    #[test]
+    fn validate_signer_and_usages_rejects_invalid_shapes() {
+        let missing = json!({"spec": {"signerName": "example.com/signer"}});
+        assert!(
+            validate_signer_and_usages(&missing).is_ok(),
+            "missing usages"
+        );
+        let empty = json!({"spec": {"signerName": "example.com/signer", "usages": []}});
+        assert!(validate_signer_and_usages(&empty).is_ok(), "empty usages");
+        let non_string = json!({"spec": {"signerName": "example.com/signer", "usages": [123]}});
+        assert_eq!(
+            validate_signer_and_usages(&non_string)
+                .err()
+                .map(|error| error.code),
+            Some(422),
+            "non-string usage"
+        );
+        let unknown = json!({"spec": {"signerName": "example.com/signer", "usages": ["unknown"]}});
+        assert_eq!(
+            validate_signer_and_usages(&unknown)
+                .err()
+                .map(|error| error.code),
+            Some(422),
+            "unknown usage"
+        );
     }
 }

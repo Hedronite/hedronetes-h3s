@@ -3527,9 +3527,13 @@ async fn csr_create_rejects_invalid_request_pem() {
     let invalid = [
         "not-base64!!!".to_owned(),
         STANDARD.encode("not a PEM block"),
+        STANDARD.encode([0xff_u8, 0xfe]),
         STANDARD.encode("-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n"),
         STANDARD.encode(
             "-----BEGIN CERTIFICATE REQUEST-----\nAAAA\n-----END CERTIFICATE REQUEST-----\n",
+        ),
+        STANDARD.encode(
+            "-----BEGIN CERTIFICATE REQUEST-----\n@@@\n-----END CERTIFICATE REQUEST-----\n",
         ),
         String::new(),
     ];
@@ -3567,6 +3571,16 @@ async fn csr_create_requires_signer_and_valid_usages() {
     }
     let (code, created) = s.json(s.admin(), "POST", CSR_BASE, no_usages).await;
     assert_eq!(code, 201, "optional usages: {created}");
+    let empty_usage = with_spec_field(&csr_body("empty-usage", &request), "usages", json!([]));
+    let (code, created) = s.json(s.admin(), "POST", CSR_BASE, empty_usage).await;
+    assert_eq!(code, 201, "empty usages: {created}");
+    let non_string = with_spec_field(
+        &csr_body("non-string-usage", &request),
+        "usages",
+        json!([123]),
+    );
+    let (code, rejected) = s.json(s.admin(), "POST", CSR_BASE, non_string).await;
+    assert_eq!(code, 422, "non-string usage: {rejected}");
 }
 
 /// # Panics

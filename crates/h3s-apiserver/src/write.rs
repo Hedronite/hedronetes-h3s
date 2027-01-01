@@ -713,6 +713,27 @@ fn immutable_metadata(old: &Value, value: &mut Value) -> Result<()> {
     Ok(())
 }
 
+/// # Errors
+/// Returns 400 when Secret stringData is not a string map or has non-string values.
+fn fold_string_data(value: &mut Value) -> Result<()> {
+    let Some(strings) = value.as_object_mut().and_then(|v| v.remove("stringData")) else {
+        return Ok(());
+    };
+    let strings = strings
+        .as_object()
+        .ok_or_else(|| bad("stringData must be a string map"))?;
+    if !value.get("data").is_some_and(Value::is_object) {
+        crate::json_set(value, &["data"], json!({}));
+    }
+    for (k, v) in strings {
+        let plain = v
+            .as_str()
+            .ok_or_else(|| bad("stringData values must be strings"))?;
+        crate::json_set(value, &["data", k.as_str()], STANDARD.encode(plain).into());
+    }
+    Ok(())
+}
+
 impl Write<'_> {
     /// # Errors
     /// Returns an error when the operation or validation fails.
@@ -823,31 +844,24 @@ impl Write<'_> {
     /// Kind strategy: defaults, validation and immutability against the
     /// stored object. Secret stringData folds into data first.
     fn prepare(&self, mut value: Value, old: Option<&Value>) -> Result<Value> {
-        if self.target.resource.kind == "CertificateSigningRequest" {
-            certificates::prepare(&mut value, old, self.user, self.target.subresource)?;
-        }
-        if self.target.resource.kind == "Secret" {
-            if let Some(strings) = value.as_object_mut().and_then(|v| v.remove("stringData")) {
-                let strings = strings
-                    .as_object()
-                    .ok_or_else(|| bad("stringData must be a string map"))?;
-                if !value["data"].is_object() {
-                    value["data"] = json!({});
-                }
-                for (k, v) in strings {
-                    let plain = v
-                        .as_str()
-                        .ok_or_else(|| bad("stringData values must be strings"))?;
-                    value["data"][k] = STANDARD.encode(plain).into();
-                }
-            }
-        }
+        self.pre_prepare(&mut value, old)?;
         strategy::prepare(
             self.target.resource,
             value,
             old,
             self.target.subresource.is_some(),
         )
+    }
+    /// # Errors
+    /// Returns 422 for invalid CSR specs and 400 for invalid Secret stringData.
+    fn pre_prepare(&self, value: &mut Value, old: Option<&Value>) -> Result<()> {
+        if self.target.resource.kind == "CertificateSigningRequest" {
+            return certificates::prepare(value, old, self.user, self.target.subresource);
+        }
+        if self.target.resource.kind == "Secret" {
+            return fold_string_data(value);
+        }
+        Ok(())
     }
     /// # Errors
     /// Returns an error when the operation or validation fails.
