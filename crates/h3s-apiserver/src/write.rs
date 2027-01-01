@@ -519,10 +519,39 @@ fn cluster_namespace(value: &mut Value) -> Result<Option<Value>> {
     Ok(None)
 }
 
+fn default_service_status_transition_times(target: &Target, verb: &str, value: &mut Value) {
+    if !matches!(
+        (target.resource.kind, target.subresource, verb),
+        ("Service", Some("status"), "update" | "patch")
+    ) {
+        return;
+    }
+    let Some(conditions) = value
+        .pointer_mut("/status/conditions")
+        .and_then(Value::as_array_mut)
+    else {
+        return;
+    };
+    let fallback = now();
+    for condition in conditions {
+        let Some(object) = condition.as_object_mut() else {
+            continue;
+        };
+        if object
+            .get("lastTransitionTime")
+            .and_then(Value::as_str)
+            .is_none_or(str::is_empty)
+        {
+            object.insert("lastTransitionTime".to_owned(), json!(fallback));
+        }
+    }
+}
+
 /// # Errors
 /// Returns an error when the operation or validation fails.
-fn normalize_request(target: &Target, verb: &str, value: Value) -> Result<(Value, String)> {
+fn normalize_request(target: &Target, verb: &str, mut value: Value) -> Result<(Value, String)> {
     validate_gvk(target, &value)?;
+    default_service_status_transition_times(target, verb, &mut value);
     let mut value = target.resource.normalize(value)?;
     let name = normalized_name(verb, &mut value)?;
     validate_name(target, &name)?;
@@ -1864,5 +1893,65 @@ mod tests {
             decode_scale_payload("patch", "application/json-patch+json", fail_jp, &cur).is_err()
         );
         assert!(decode_scale_payload("patch", "text/plain", b"{}", &cur).is_err());
+    }
+
+    /// # Panics
+    /// Panics when Service status condition timestamp defaulting misses or mutates other writes.
+    #[test]
+    fn service_status_condition_transition_times_default_before_validation() {
+        let service = *crate::resources::RESOURCES
+            .iter()
+            .find(|resource| resource.kind == "Service")
+            .expect("Service resource");
+        let target = |subresource| Target {
+            resource: service,
+            namespace: Some("default".into()),
+            name: Some("web".into()),
+            subresource,
+        };
+        let mut body = json!({"status":{"conditions":[
+            {"type":"A","status":"True"},
+            {"type":"B","status":"False","lastTransitionTime":null},
+            {"type":"C","status":"True","lastTransitionTime":""},
+            {"type":"D","status":"True","lastTransitionTime":"2020-01-01T00:00:00Z"},
+            "not-object"
+        ]}});
+        default_service_status_transition_times(&target(Some("status")), "update", &mut body);
+        let conditions = body
+            .pointer("/status/conditions")
+            .and_then(Value::as_array)
+            .expect("conditions");
+        for (index, condition) in conditions.iter().take(3).enumerate() {
+            let time = condition
+                .get("lastTransitionTime")
+                .and_then(Value::as_str)
+                .expect("stamped");
+            assert!(
+                time::OffsetDateTime::parse(time, &time::format_description::well_known::Rfc3339)
+                    .is_ok(),
+                "condition {index} time {time}"
+            );
+        }
+        assert_eq!(
+            conditions
+                .get(3)
+                .and_then(|condition| condition.get("lastTransitionTime")),
+            Some(&json!("2020-01-01T00:00:00Z")),
+            "existing time preserved"
+        );
+        let mut patched = json!({"status":{"conditions":[{"type":"A","status":"True"}]}});
+        default_service_status_transition_times(&target(Some("status")), "patch", &mut patched);
+        assert!(patched
+            .pointer("/status/conditions/0/lastTransitionTime")
+            .is_some());
+        let mut plain = json!({"status":{"conditions":[{"type":"A","status":"True"}]}});
+        default_service_status_transition_times(&target(None), "update", &mut plain);
+        default_service_status_transition_times(&target(Some("status")), "create", &mut plain);
+        assert!(plain
+            .pointer("/status/conditions/0/lastTransitionTime")
+            .is_none());
+        let mut empty = json!({});
+        default_service_status_transition_times(&target(Some("status")), "update", &mut empty);
+        assert_eq!(empty, json!({}), "missing conditions untouched");
     }
 }

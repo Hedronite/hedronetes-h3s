@@ -4296,3 +4296,131 @@ async fn delete_options_protobuf_decodes_for_empty_and_supported_versions() {
         assert_eq!(missing, 404, "{version:?} removed");
     }
 }
+
+/// # Panics
+/// Panics when Service status condition transition timestamps fail to default before validation.
+#[tokio::test]
+async fn service_status_condition_times_default_on_update_and_patch() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = Server::start(dir.path()).await;
+    s.namespace("team-a").await;
+    let base = "/api/v1/namespaces/team-a/services";
+    let (code, created) = s
+        .json(
+            s.admin(),
+            "POST",
+            base,
+            json!({"apiVersion":"v1","kind":"Service","metadata":{"name":"status-default"},"spec":{"ports":[{"port":80}]}}),
+        )
+        .await;
+    assert_eq!(code, 201, "{created}");
+    let mut status = created.clone();
+    status.as_object_mut().unwrap().insert(
+        "status".into(),
+        json!({"conditions":[
+            {"type":"Pending","status":"True"},
+            {"type":"Existing","status":"True","lastTransitionTime":"2020-01-01T00:00:00Z"}
+        ]}),
+    );
+    let status_path = format!("{base}/status-default/status");
+    let (code, updated) = s.json(s.admin(), "PUT", &status_path, status).await;
+    assert_eq!(code, 200, "{updated}");
+    let pending = updated
+        .pointer("/status/conditions/0/lastTransitionTime")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    assert!(
+        time::OffsetDateTime::parse(pending, &time::format_description::well_known::Rfc3339)
+            .is_ok(),
+        "defaulted timestamp {pending:?}"
+    );
+    assert_eq!(
+        updated.pointer("/status/conditions/1/lastTransitionTime"),
+        Some(&json!("2020-01-01T00:00:00Z")),
+        "existing timestamp preserved"
+    );
+    let (code, patched) = s
+        .patch(
+            s.admin(),
+            &status_path,
+            "application/merge-patch+json",
+            json!({"status":{"conditions":[{"type":"Patched","status":"True"}]}}),
+        )
+        .await;
+    assert_eq!(code, 200, "{patched}");
+    assert!(
+        patched
+            .pointer("/status/conditions/0/lastTransitionTime")
+            .and_then(Value::as_str)
+            .is_some_and(|value| !value.is_empty()),
+        "patched condition stamped: {patched}"
+    );
+}
+
+/// # Panics
+/// Panics when Ingress status metadata merge drops annotations or labels.
+#[tokio::test]
+async fn ingress_status_patch_preserves_metadata_labels_and_annotations() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = Server::start(dir.path()).await;
+    s.namespace("team-a").await;
+    let base = "/apis/networking.k8s.io/v1/namespaces/team-a/ingresses";
+    let (code, created) = s
+        .json(
+            s.admin(),
+            "POST",
+            base,
+            json!({"apiVersion":"networking.k8s.io/v1","kind":"Ingress","metadata":{"name":"status-ing"},"spec":{"ingressClassName":"nginx"}}),
+        )
+        .await;
+    assert_eq!(code, 201, "{created}");
+    let path = format!("{base}/status-ing/status");
+    let (code, patched) = s
+        .patch(
+            s.admin(),
+            &path,
+            "application/merge-patch+json",
+            json!({"metadata":{"annotations":{"patchedstatus":"true"},"labels":{"tier":"edge"}},"status":{"loadBalancer":{"ingress":[{"ip":"192.0.2.10"}]}}}),
+        )
+        .await;
+    assert_eq!(code, 200, "{patched}");
+    assert_eq!(
+        patched.pointer("/metadata/annotations/patchedstatus"),
+        Some(&json!("true")),
+        "status annotation"
+    );
+    assert_eq!(
+        patched.pointer("/metadata/labels/tier"),
+        Some(&json!("edge")),
+        "status label"
+    );
+}
+
+/// # Panics
+/// Panics when virtual auth reviews return 200 for Table or reject JSON.
+#[tokio::test]
+async fn virtual_auth_reviews_reject_table_accept_with_406() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = Server::start(dir.path()).await;
+    let table = "application/json;as=Table;v=v1;g=meta.k8s.io";
+    let cases = [
+        (
+            "/apis/authorization.k8s.io/v1/selfsubjectaccessreviews",
+            json!({"apiVersion":"authorization.k8s.io/v1","kind":"SelfSubjectAccessReview","spec":{"nonResourceAttributes":{"path":"/","verb":"get"}}}),
+        ),
+        (
+            "/apis/authentication.k8s.io/v1/tokenreviews",
+            json!({"apiVersion":"authentication.k8s.io/v1","kind":"TokenReview","spec":{"token":"invalid-token"}}),
+        ),
+    ];
+    for (path, body) in cases {
+        let response = s
+            .raw(s.admin(), "POST", path, body, &[("accept", table)])
+            .await;
+        let code = response.status().as_u16();
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        let value: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(code, 406, "{path}: {value}");
+        assert_eq!(value.get("reason"), Some(&json!("NotAcceptable")), "{path}");
+    }
+}

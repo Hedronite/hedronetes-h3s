@@ -338,6 +338,31 @@ fn columns_for(kind: &str) -> &'static [ColDef] {
 /// Negotiates server-side `Table` output from the HTTP `Accept` header and query params.
 ///
 /// # Errors
+/// Returns 406 NotAcceptable when a request asks for Table output or an unsupported Table version.
+pub(crate) fn reject_table(accept: Option<&HeaderValue>) -> Result<()> {
+    if negotiate(accept, &BTreeMap::new())?.is_some() {
+        return Err(Failure::new(
+            406,
+            "NotAcceptable",
+            "requested Table output is not supported",
+        ));
+    }
+    Ok(())
+}
+
+/// # Errors
+/// Returns 405 unless the request is a POST and 406 when it asks for Table output.
+pub(crate) fn ensure_post_json(
+    request: &axum::http::Request<axum::body::Body>,
+    method_message: &'static str,
+) -> Result<()> {
+    if request.method().as_str() != "POST" {
+        return Err(Failure::new(405, "MethodNotAllowed", method_message));
+    }
+    reject_table(request.headers().get(axum::http::header::ACCEPT))
+}
+
+/// # Errors
 /// Returns 406 NotAcceptable for an explicit unsupported Table request without fallback.
 pub(crate) fn negotiate(
     accept: Option<&HeaderValue>,
@@ -2036,5 +2061,57 @@ mod tests {
             CSR_COLS.len(),
             "columns"
         );
+    }
+
+    /// # Panics
+    /// Panics when auth-review Table rejection accepts Table or rejects JSON fallback.
+    #[test]
+    fn reject_table_accepts_json_and_rejects_table_requests() {
+        for header in [
+            "application/json;as=Table;v=v1;g=meta.k8s.io",
+            "application/json;as=Table;v=v9;g=meta.k8s.io",
+        ] {
+            let value = HeaderValue::from_str(header).unwrap();
+            let failure = reject_table(Some(&value)).unwrap_err();
+            assert_eq!(failure.code, 406, "{header}");
+            assert_eq!(failure.reason, "NotAcceptable", "{header}");
+        }
+        for header in [
+            "application/json",
+            "application/vnd.kubernetes.protobuf",
+            "application/json;as=Table;v=v9;g=meta.k8s.io,application/json",
+        ] {
+            let value = HeaderValue::from_str(header).unwrap();
+            assert!(reject_table(Some(&value)).is_ok(), "{header}");
+        }
+        assert!(reject_table(None).is_ok(), "no Accept header");
+    }
+
+    /// # Panics
+    /// Panics when auth-review POST gating misclassifies methods or Table Accept headers.
+    #[test]
+    fn ensure_post_json_enforces_post_and_json_only() {
+        let request = |method: &str, accept: &str| {
+            axum::http::Request::builder()
+                .method(method)
+                .header("accept", accept)
+                .body(axum::body::Body::empty())
+                .unwrap()
+        };
+        assert!(
+            ensure_post_json(&request("POST", "application/json"), "reviews POST only").is_ok()
+        );
+        let get =
+            ensure_post_json(&request("GET", "application/json"), "reviews POST only").unwrap_err();
+        assert_eq!(
+            (get.code, get.reason, get.message.as_str()),
+            (405, "MethodNotAllowed", "reviews POST only")
+        );
+        let table = ensure_post_json(
+            &request("POST", "application/json;as=Table;v=v1;g=meta.k8s.io"),
+            "reviews POST only",
+        )
+        .unwrap_err();
+        assert_eq!((table.code, table.reason), (406, "NotAcceptable"));
     }
 }

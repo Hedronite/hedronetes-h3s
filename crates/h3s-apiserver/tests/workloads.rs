@@ -367,8 +367,8 @@ async fn spec_status_and_generation_have_separate_write_boundaries() {
     assert_eq!(reported["status"]["availableReplicas"], 2);
     assert_eq!(reported["spec"], changed["spec"]);
     assert_eq!(
-        reported["metadata"]["labels"],
-        changed["metadata"]["labels"]
+        reported.pointer("/metadata/labels"),
+        Some(&json!({"forged":"yes"}))
     );
     assert_eq!(reported["metadata"]["generation"], 2);
     assert_eq!(

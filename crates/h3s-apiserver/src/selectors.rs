@@ -450,6 +450,7 @@ fn supported_field_selector(kind: &str, key: &str) -> bool {
         ("Event", "reason"),
         ("Event", "reportingComponent"),
         ("Event", "type"),
+        ("CertificateSigningRequest", "spec.signerName"),
     ];
     COMMON.contains(&key) || PAIRS.contains(&(kind, key))
 }
@@ -614,5 +615,29 @@ mod tests {
         }
         let miss = Selection::parse("", "involvedObject.name=other", "Event").unwrap();
         assert!(!miss.matches(&event));
+    }
+
+    /// # Panics
+    /// Panics when CertificateSigningRequest signerName field selectors are unsupported.
+    #[test]
+    fn csr_signer_name_field_selector_is_supported() {
+        let csr = json!({"spec":{"signerName":"kubernetes.io/kube-apiserver-client"}});
+        let selected = Selection::parse(
+            "",
+            "spec.signerName=kubernetes.io/kube-apiserver-client",
+            "CertificateSigningRequest",
+        )
+        .unwrap();
+        assert!(selected.matches(&csr), "matching signer");
+        assert!(
+            !Selection::parse("", "spec.signerName=other", "CertificateSigningRequest")
+                .unwrap()
+                .matches(&csr),
+            "non-matching signer"
+        );
+        assert!(
+            Selection::parse("", "spec.signerName=other", "Pod").is_err(),
+            "kind-scoped selector"
+        );
     }
 }

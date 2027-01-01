@@ -753,28 +753,23 @@ mod tests {
             }
         }
         for resource in RESOURCES {
-            // Kinds served without a pinned upstream strategic schema are
-            // reachable through JSON merge and PUT only; a strategic patch for
-            // them is an explicit error, not a guess.
-            if matches!(
-                resource.kind,
-                "PersistentVolume"
-                    | "PersistentVolumeClaim"
-                    | "StorageClass"
-                    | "Ingress"
-                    | "DaemonSet"
-                    | "StatefulSet"
-                    | "Job"
-                    | "CronJob"
-                    | "NetworkPolicy"
-                    | "Event"
-                    | "IngressClass"
-                    | "PodTemplate"
-                    | "CertificateSigningRequest"
-            ) {
-                assert!(schemas()["roots"][resource.kind].is_null());
+            // Virtual auth-review resources have no stored schema; every
+            // persisted resource kind carries a pinned upstream root.
+            if matches!(resource.kind, "TokenReview" | "SubjectAccessReview") {
+                assert!(schemas()
+                    .get("roots")
+                    .and_then(|roots| roots.get(resource.kind))
+                    .is_none_or(Value::is_null));
             } else {
-                assert!(schemas()["roots"][resource.kind].is_string());
+                assert!(
+                    schemas()
+                        .get("roots")
+                        .and_then(|roots| roots.get(resource.kind))
+                        .and_then(Value::as_str)
+                        .is_some(),
+                    "{} root missing",
+                    resource.kind
+                );
             }
         }
     }

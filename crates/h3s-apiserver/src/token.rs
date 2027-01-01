@@ -633,13 +633,7 @@ async fn review_status(api: &Api, token: &str, requested: &[String]) -> Result<V
 /// # Errors
 /// Returns method, authorization, decoding, or storage failures for TokenReview.
 pub(crate) async fn review(api: &Api, user: &User, request: Request<Body>) -> Result<Response> {
-    if request.method().as_str() != "POST" {
-        return Err(Failure::new(
-            405,
-            "MethodNotAllowed",
-            "tokenreviews supports only POST",
-        ));
-    }
+    crate::table::ensure_post_json(&request, "tokenreviews supports only POST")?;
     authorize_token_review(api, user).await?;
     let value = read_token_body(request).await?;
     let token = value

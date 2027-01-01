@@ -288,11 +288,14 @@ async fn pod_update_and_patch_cannot_bypass_policy_and_status_remains_isolated()
             s.admin(),
             &format!("{path}/status"),
             "application/merge-patch+json",
-            json!({"metadata":{"annotations":annotation},"status":{"phase":"Running"}}),
+            json!({"metadata":{"annotations":annotation,"labels":{"forged":"yes"}},"status":{"phase":"Running"}}),
         )
         .await;
     assert_eq!(code, 200, "{reported}");
     assert!(reported["metadata"]["annotations"].is_null());
+    assert!(reported
+        .pointer("/metadata/labels")
+        .is_none_or(serde_json::Value::is_null));
 }
 
 #[tokio::test]
