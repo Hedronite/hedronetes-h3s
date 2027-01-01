@@ -304,6 +304,9 @@ fn push_optional_subresources(entries: &mut Vec<Value>, resource: &crate::resour
     if resource.has_scale() {
         entries.push(json!({"name":format!("{}/scale",resource.plural),"singularName":"","namespaced":true,"group":"autoscaling","version":"v1","kind":"Scale","verbs":["get","patch","update"]}));
     }
+    if let "Namespace" = resource.kind {
+        entries.push(json!({"name":format!("{}/finalize",resource.plural),"singularName":"","namespaced":false,"kind":"Namespace","verbs":["update"]}));
+    }
 }
 
 fn resource_entries(resources: &[&crate::resources::Resource]) -> Vec<Value> {

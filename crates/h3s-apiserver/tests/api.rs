@@ -180,10 +180,9 @@ async fn helm_release_put_without_resource_version_updates_latest() {
     assert_eq!(upgraded["metadata"]["labels"]["version"], "2");
     assert_eq!(s.json(s.admin(), "PUT", path, created).await.0, 409);
 
-    // A ConfigMap that only claims Helm's ownership label is an ordinary
-    // object: it must still name the observed revision, and it takes a
-    // different name than Helm's own release storage.
-    let plain = s.configmap("release", "plain").await;
+    // ConfigMaps permit unconditional update, including ones that merely
+    // claim Helm's ownership label.
+    let _plain = s.configmap("release", "plain").await;
     let plain_path = "/api/v1/namespaces/team-a/configmaps/release";
     let claims = json!({
         "apiVersion":"v1",
@@ -195,11 +194,7 @@ async fn helm_release_put_without_resource_version_updates_latest() {
         },
         "data":{"value":"forged"}
     });
-    let (code, refused) = s.json(s.admin(), "PUT", plain_path, claims.clone()).await;
-    assert_eq!(code, 400, "{refused}");
-    let mut observed = claims;
-    observed["metadata"]["resourceVersion"] = plain["metadata"]["resourceVersion"].clone();
-    let (code, updated) = s.json(s.admin(), "PUT", plain_path, observed).await;
+    let (code, updated) = s.json(s.admin(), "PUT", plain_path, claims).await;
     assert_eq!(code, 200, "{updated}");
     assert_eq!(updated["data"]["value"], "forged");
 
@@ -247,7 +242,7 @@ async fn helm_release_put_without_resource_version_updates_latest() {
 
     let plain_path = "/api/v1/namespaces/team-a/configmaps/plain";
     s.configmap("plain", "one").await;
-    let (code, error) = s
+    let (code, updated) = s
         .json(
             s.admin(),
             "PUT",
@@ -260,8 +255,12 @@ async fn helm_release_put_without_resource_version_updates_latest() {
             }),
         )
         .await;
-    assert_eq!(code, 400, "{error}");
-    assert_eq!(error["message"], "update requires metadata.resourceVersion");
+    assert_eq!(code, 200, "{updated}");
+    assert_eq!(
+        updated.pointer("/data/value"),
+        Some(&json!("two")),
+        "configmap value"
+    );
 
     let account_path = "/api/v1/namespaces/team-a/serviceaccounts/default";
     let account_update = json!({
@@ -269,9 +268,13 @@ async fn helm_release_put_without_resource_version_updates_latest() {
         "kind":"ServiceAccount",
         "metadata":{"name":"default","namespace":"team-a"}
     });
-    let (code, error) = s.json(s.admin(), "PUT", account_path, account_update).await;
-    assert_eq!(code, 400, "{error}");
-    assert_eq!(error["message"], "update requires metadata.resourceVersion");
+    let (code, account) = s.json(s.admin(), "PUT", account_path, account_update).await;
+    assert_eq!(code, 200, "{account}");
+    assert_eq!(
+        account.pointer("/metadata/name"),
+        Some(&json!("default")),
+        "serviceaccount name"
+    );
 }
 
 #[tokio::test]
@@ -1631,4 +1634,82 @@ async fn dns_subdomain_names_and_generate_name_truncation() {
         .and_then(Value::as_str)
         .unwrap_or("");
     assert_eq!(name.len(), 63, "generated name length: {created}");
+}
+
+/// # Panics
+/// Panics when unconditional update is not applied to ConfigMap and Secret.
+#[tokio::test]
+async fn unconditional_update_applies_to_configmap_and_secret() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = Server::start(dir.path()).await;
+    s.namespace("team-a").await;
+    let mut update = s.configmap("settings", "one").await;
+    let path = "/api/v1/namespaces/team-a/configmaps/settings";
+    if let Some(meta) = update.get_mut("metadata").and_then(Value::as_object_mut) {
+        meta.remove("resourceVersion");
+    }
+    if let Some(value) = update.pointer_mut("/data/value") {
+        *value = json!("two");
+    }
+    let (code, saved) = s.json(s.admin(), "PUT", path, update).await;
+    assert_eq!(code, 200, "{saved}");
+    assert_eq!(
+        saved.pointer("/data/value"),
+        Some(&json!("two")),
+        "configmap updated"
+    );
+    let secret = json!({"apiVersion":"v1","kind":"Secret","metadata":{"name":"token"},"data":{"key":"eA=="}});
+    let mut update = create_ok(&s, "/api/v1/namespaces/team-a/secrets", secret).await;
+    if let Some(meta) = update.get_mut("metadata").and_then(Value::as_object_mut) {
+        meta.remove("resourceVersion");
+    }
+    if let Some(data) = update.get_mut("data").and_then(Value::as_object_mut) {
+        data.insert("key".into(), json!("eQ=="));
+    }
+    let (code, saved) = s
+        .json(
+            s.admin(),
+            "PUT",
+            "/api/v1/namespaces/team-a/secrets/token",
+            update,
+        )
+        .await;
+    assert_eq!(code, 200, "{saved}");
+    assert_eq!(
+        saved.pointer("/data/key"),
+        Some(&json!("eQ==")),
+        "secret updated"
+    );
+}
+
+/// # Panics
+/// Panics when unconditional update weakens conflicts or Pod CAS.
+#[tokio::test]
+async fn unconditional_update_keeps_conflicts_and_pod_cas() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = Server::start(dir.path()).await;
+    s.namespace("team-a").await;
+    let original = s.configmap("settings", "one").await;
+    let path = "/api/v1/namespaces/team-a/configmaps/settings";
+    let mut stale = original;
+    if let Some(meta) = stale.get_mut("metadata").and_then(Value::as_object_mut) {
+        meta.insert("resourceVersion".into(), json!("999"));
+    }
+    let (code, conflict) = s.json(s.admin(), "PUT", path, stale).await;
+    assert_eq!(code, 409, "{conflict}");
+    let pod = restricted_pod("cas-pod", &json!({}));
+    let created = create_ok(&s, "/api/v1/namespaces/team-a/pods", pod).await;
+    let mut update = created;
+    if let Some(meta) = update.get_mut("metadata").and_then(Value::as_object_mut) {
+        meta.remove("resourceVersion");
+    }
+    let (code, rejected) = s
+        .json(
+            s.admin(),
+            "PUT",
+            "/api/v1/namespaces/team-a/pods/cas-pod",
+            update,
+        )
+        .await;
+    assert_eq!(code, 400, "{rejected}");
 }

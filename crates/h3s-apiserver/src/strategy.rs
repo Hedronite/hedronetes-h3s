@@ -53,20 +53,6 @@ fn one_of(value: &Value, choices: &[&str], field: &str) -> Result<()> {
     Ok(())
 }
 
-/// Helm's release driver rebuilds its storage objects with a blind PUT, so
-/// those objects must not need a resourceVersion. Only what Helm itself stores
-/// may skip the precondition: Helm's release-storage name, its ownership label,
-/// and for Secrets its release type. A ConfigMap or Secret that merely claims
-/// the label stays an ordinary object under CAS.
-pub(crate) fn helm_owned(value: &Value, kind: &str) -> bool {
-    let Some(name) = value["metadata"]["name"].as_str() else {
-        return false;
-    };
-    name.starts_with("sh.helm.release.v1.")
-        && value["metadata"]["labels"]["owner"].as_str() == Some("helm")
-        && (kind == "ConfigMap" || value["type"].as_str() == Some("helm.sh/release.v1"))
-}
-
 /// Copy `key` from `from`, leaving it absent rather than null when unset so
 /// the once-normalized object stays canonical without another round-trip.
 fn copy(value: &mut Value, key: &str, from: &Value) {
@@ -90,6 +76,10 @@ pub(crate) fn prepare(
     status: bool,
 ) -> Result<Value> {
     if status {
+        if let ("Namespace", Some(old)) = (resource.kind, old) {
+            prepare_namespace_status(&mut value, old)?;
+            return Ok(value);
+        }
         prepare_status(&mut value, old, resource.kind)?;
         return Ok(value);
     }
@@ -112,6 +102,22 @@ fn prepare_non_status(resource: &Resource, value: &mut Value, old: Option<&Value
     prepare_kind(*resource, value, old)?;
     check_existing(value, old, resource.kind)?;
     update_generation(*resource, value, old)
+}
+
+/// # Errors
+/// Returns 422 when Namespace status metadata carries an invalid PSA setting.
+fn prepare_namespace_status(value: &mut Value, old: &Value) -> Result<()> {
+    let rv = crate::json_at(value, &["metadata", "resourceVersion"]).clone();
+    let mut metadata = crate::json_at(old, &["metadata"]).clone();
+    for field in ["labels", "annotations"] {
+        if let Some(incoming) = value.get("metadata").and_then(|meta| meta.get(field)) {
+            crate::json_set(&mut metadata, &[field], incoming.clone());
+        }
+    }
+    crate::json_set(&mut metadata, &["resourceVersion"], rv);
+    crate::json_set(value, &["metadata"], metadata);
+    copy(value, "spec", old);
+    crate::admission::namespace(value)
 }
 
 /// # Errors

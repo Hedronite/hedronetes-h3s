@@ -337,6 +337,19 @@ async fn delete_collection_write(write: &Write<'_>, query: &Query) -> Result<Res
     .into_response())
 }
 
+fn apply_namespace_finalize(old: &Value, incoming: &Value) -> Value {
+    let mut value = old.clone();
+    let finalizers: Vec<Value> = crate::json_at(incoming, &["spec", "finalizers"])
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    crate::json_set(&mut value, &["spec", "finalizers"], json!(finalizers));
+    if finalizers.is_empty() {
+        crate::json_set(&mut value, &["metadata", "finalizers"], json!([]));
+    }
+    value
+}
+
 /// # Errors
 /// Returns an error when the operation or validation fails.
 async fn update_write(write: &Write<'_>, bytes: &[u8], content_type: &str) -> Result<Response> {
@@ -346,7 +359,12 @@ async fn update_write(write: &Write<'_>, bytes: &[u8], content_type: &str) -> Re
         namespace,
     } = write.decode(bytes, content_type).await?;
     let (expected, old) = write.concurrency(&key, &mut value).await?;
-    let mut value = write.prepare(value, old.as_ref())?;
+    let mut value =
+        if let (Some("finalize"), Some(current)) = (write.target.subresource, old.as_ref()) {
+            apply_namespace_finalize(current, &value)
+        } else {
+            write.prepare(value, old.as_ref())?
+        };
     let _admission_guard = write.api.admission_writes.lock().await;
     write
         .admit(&key, &mut value, old.as_ref(), namespace.as_ref())
@@ -646,15 +664,34 @@ fn check_observed_revision(old: &StoredObject, revision: u64) -> Result<u64> {
     Ok(revision)
 }
 
+fn allow_unconditional_update(kind: &str) -> bool {
+    const KINDS: &[&str] = &[
+        "ConfigMap",
+        "Secret",
+        "ServiceAccount",
+        "Service",
+        "Endpoints",
+        "EndpointSlice",
+        "Ingress",
+        "IngressClass",
+        "NetworkPolicy",
+        "PodTemplate",
+        "Role",
+        "RoleBinding",
+        "ClusterRole",
+        "ClusterRoleBinding",
+        "Event",
+    ];
+    KINDS.contains(&kind)
+}
+
 /// # Errors
 /// Returns an error when the operation or validation fails.
 fn update_revision(old: &StoredObject, value: &Value, kind: &str) -> Result<u64> {
-    // Only Helm-owned ConfigMaps and Secrets accept unconditional PUT.
-    // Other writes must carry the revision they observed.
     if let Some(revision) = observed_revision(value)? {
         return check_observed_revision(old, revision);
     }
-    if matches!(kind, "ConfigMap" | "Secret") && strategy::helm_owned(value, kind) {
+    if allow_unconditional_update(kind) {
         return Ok(old.revision);
     }
     Err(bad("update requires metadata.resourceVersion"))
