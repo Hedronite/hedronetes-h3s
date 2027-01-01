@@ -309,6 +309,13 @@ fn push_optional_subresources(entries: &mut Vec<Value>, resource: &crate::resour
     if let "Namespace" = resource.kind {
         entries.push(json!({"name":format!("{}/finalize",resource.plural),"singularName":"","namespaced":false,"kind":"Namespace","verbs":["update"]}));
     }
+    push_csr_approval(entries, resource);
+}
+
+fn push_csr_approval(entries: &mut Vec<Value>, resource: &crate::resources::Resource) {
+    if let "CertificateSigningRequest" = resource.kind {
+        entries.push(json!({"name":format!("{}/approval",resource.plural),"singularName":"","namespaced":false,"kind":resource.kind,"verbs":["get","update","patch"]}));
+    }
 }
 
 fn resource_entries(resources: &[&crate::resources::Resource]) -> Vec<Value> {

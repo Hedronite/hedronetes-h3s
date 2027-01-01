@@ -119,6 +119,55 @@ fn prepare_spec(value: &mut Value, old: Option<&Value>, user: &User) -> Result<(
     Ok(())
 }
 
+fn contradictory_conditions(conditions: &Value) -> bool {
+    let Some(conditions) = conditions.as_array() else {
+        return false;
+    };
+    let approved = conditions.iter().any(|condition| {
+        matches!(
+            (
+                condition.get("type").and_then(Value::as_str),
+                condition.get("status").and_then(Value::as_str),
+            ),
+            (Some("Approved"), Some("True"))
+        )
+    });
+    let denied = conditions.iter().any(|condition| {
+        matches!(
+            (
+                condition.get("type").and_then(Value::as_str),
+                condition.get("status").and_then(Value::as_str),
+            ),
+            (Some("Denied"), Some("True"))
+        )
+    });
+    approved && denied
+}
+
+/// # Errors
+/// Returns 422 when approval conditions contradict or no stored object exists.
+fn prepare_approval(value: &mut Value, old: Option<&Value>) -> Result<()> {
+    let Some(old) = old else {
+        return Err(Failure::new(
+            422,
+            "Invalid",
+            "approval requires an existing object",
+        ));
+    };
+    let conditions = json_at(value, &["status", "conditions"]).clone();
+    if contradictory_conditions(&conditions) {
+        return Err(Failure::new(
+            422,
+            "Invalid",
+            "Approved and Denied conditions are mutually exclusive",
+        ));
+    }
+    let mut status = json_at(old, &["status"]).clone();
+    crate::json_set(&mut status, &["conditions"], conditions);
+    crate::json_set(value, &["status"], status);
+    Ok(())
+}
+
 /// # Errors
 /// Returns 422 for invalid CSR content or immutable spec updates.
 pub(crate) fn prepare(
@@ -128,9 +177,18 @@ pub(crate) fn prepare(
     subresource: Option<&str>,
 ) -> Result<()> {
     match subresource {
-        Some(_) => Ok(()),
+        Some(sub) => prepare_subresource(sub, value, old),
         None => prepare_spec(value, old, user),
     }
+}
+
+/// # Errors
+/// Returns 422 when an approval subresource payload is invalid.
+fn prepare_subresource(subresource: &str, value: &mut Value, old: Option<&Value>) -> Result<()> {
+    if subresource == "approval" {
+        return prepare_approval(value, old);
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -191,5 +249,74 @@ mod tests {
             Some(422),
             "unknown usage"
         );
+    }
+
+    /// # Panics
+    /// Panics when approval conditions contradict detection drifts.
+    #[test]
+    fn contradictory_conditions_requires_true_approved_and_denied() {
+        assert!(!contradictory_conditions(&json!({})), "non-array");
+        assert!(!contradictory_conditions(&json!([])), "empty");
+        let approved_denied = json!([
+            {"type": "Approved", "status": "True"},
+            {"type": "Denied", "status": "True"}
+        ]);
+        assert!(contradictory_conditions(&approved_denied), "both true");
+        assert!(
+            !contradictory_conditions(&json!([
+                {"type": "Approved", "status": "True"},
+                {"type": "Denied", "status": "False"}
+            ])),
+            "denied false"
+        );
+        assert!(
+            !contradictory_conditions(&json!([
+                {"type": "Denied", "status": "True"},
+                {"type": "Failed", "status": "True"}
+            ])),
+            "failed is not approved"
+        );
+    }
+
+    /// # Panics
+    /// Panics when approval preparation fails to preserve certificate/spec/fails to reject.
+    #[test]
+    fn prepare_approval_preserves_certificate_and_rejects_contradictions() {
+        let old = json!({
+            "spec": {"signerName": "example.com/signer"},
+            "status": {"certificate": "Y2VydA==", "conditions": []}
+        });
+        let mut value = json!({
+            "status": {
+                "certificate": "Zm9yZ2Vk",
+                "conditions": [{"type": "Approved", "status": "True"}]
+            }
+        });
+        assert!(prepare_approval(&mut value, Some(&old)).is_ok(), "approval");
+        assert_eq!(
+            value.pointer("/status/certificate"),
+            Some(&json!("Y2VydA==")),
+            "cert"
+        );
+        assert_eq!(
+            value.pointer("/status/conditions/0/type"),
+            Some(&json!("Approved")),
+            "condition"
+        );
+        let mut no_old = json!({});
+        assert_eq!(
+            prepare_approval(&mut no_old, None).err().map(|e| e.code),
+            Some(422),
+            "existing required"
+        );
+        let mut bad = json!({
+            "status": {"conditions": [
+                {"type": "Approved", "status": "True"},
+                {"type": "Denied", "status": "True"}
+            ]}
+        });
+        let error = prepare_approval(&mut bad, Some(&old)).err();
+        assert_eq!(error.as_ref().map(|e| e.code), Some(422), "code");
+        assert_eq!(error.as_ref().map(|e| e.reason), Some("Invalid"), "reason");
     }
 }

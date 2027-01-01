@@ -240,6 +240,11 @@ const SUBRESOURCE_VERBS: &[(&str, &[&str], &str)] = &[
         "status supports get, update and patch",
     ),
     (
+        "approval",
+        &["get", "update", "patch"],
+        "approval supports get, update and patch",
+    ),
+    (
         "scale",
         &["get", "update", "patch"],
         "scale supports get, update and patch",

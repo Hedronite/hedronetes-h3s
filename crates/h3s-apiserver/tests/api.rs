@@ -3370,9 +3370,9 @@ async fn csr_discovery_lists_resource_short_name() {
 }
 
 /// # Panics
-/// Panics when CSR discovery omits status subresource or group.
+/// Panics when CSR discovery omits status/approval subresources or group.
 #[tokio::test]
-async fn csr_discovery_advertises_group_and_status_subresource() {
+async fn csr_discovery_advertises_group_and_subresources() {
     let Ok(dir) = tempfile::tempdir() else {
         return;
     };
@@ -3385,12 +3385,17 @@ async fn csr_discovery_advertises_group_and_status_subresource() {
         .get("resources")
         .and_then(Value::as_array)
         .map_or(&[][..], Vec::as_slice);
-    assert!(
-        resources
-            .iter()
-            .any(|r| r.pointer("/name") == Some(&json!("certificatesigningrequests/status"))),
-        "discovery includes status subresource"
-    );
+    for name in [
+        "certificatesigningrequests/status",
+        "certificatesigningrequests/approval",
+    ] {
+        assert!(
+            resources
+                .iter()
+                .any(|r| r.pointer("/name") == Some(&json!(name))),
+            "discovery includes {name}"
+        );
+    }
     let (code, groups) = s.json(s.admin(), "GET", "/apis", json!({})).await;
     assert_eq!(code, 200, "{groups}");
     assert!(
@@ -3828,4 +3833,343 @@ async fn csr_table_renders_columns_and_cells() {
     ] {
         assert_eq!(cells.get(index), Some(&json!(expected)), "cell {index}");
     }
+}
+
+fn with_conditions(base: &Value, conditions: &Value) -> Value {
+    with_status(base, json!({"conditions": conditions}))
+}
+
+fn with_label(base: &Value, key: &str, value: &str) -> Value {
+    let mut changed = base.clone();
+    if let Some(metadata) = changed.get_mut("metadata").and_then(Value::as_object_mut) {
+        metadata.insert(key.into(), json!(value));
+    }
+    changed
+}
+
+/// # Panics
+/// Panics when the initial status certificate update fails.
+async fn csr_with_certificate(s: &Server, name: &str, cert: &str) -> Option<(String, Value)> {
+    let request = encoded_csr()?;
+    let created = create_ok(s, CSR_BASE, csr_body(name, &request)).await;
+    let item = format!("{CSR_BASE}/{name}");
+    let body = with_status(&created, json!({"certificate": cert}));
+    let (code, updated) = s
+        .json(s.admin(), "PUT", &format!("{item}/status"), body)
+        .await;
+    assert_eq!(code, 200, "initial status: {updated}");
+    Some((item, updated))
+}
+
+/// # Panics
+/// Panics when preserved approval fields drift from the contract.
+fn assert_approval_preserved(approved: &Value, base: &Value, cert: &str) {
+    assert_eq!(
+        approved.pointer("/spec/signerName"),
+        Some(&json!(CSR_SIGNER)),
+        "spec"
+    );
+    assert_eq!(
+        approved.pointer("/status/certificate"),
+        Some(&json!(cert)),
+        "cert"
+    );
+    assert_eq!(
+        approved.pointer("/status/conditions/0/type"),
+        Some(&json!("Approved")),
+        "condition"
+    );
+    assert!(
+        approved.pointer("/metadata/labels").is_none(),
+        "metadata frozen"
+    );
+    assert_ne!(
+        approved.pointer("/metadata/resourceVersion"),
+        base.pointer("/metadata/resourceVersion"),
+        "resourceVersion advances"
+    );
+}
+
+/// # Panics
+/// Panics when CSR creation auto-approves or auto-signs a certificate.
+#[tokio::test]
+async fn csr_create_does_not_auto_approve_or_sign() {
+    let Ok(dir) = tempfile::tempdir() else {
+        return;
+    };
+    let s = Server::start(dir.path()).await;
+    let Some(request) = encoded_csr() else {
+        return;
+    };
+    let created = create_ok(&s, CSR_BASE, csr_body("not-auto", &request)).await;
+    assert!(
+        created.pointer("/status/conditions").is_none(),
+        "no auto approve"
+    );
+    assert!(
+        created.pointer("/status/certificate").is_none(),
+        "no automatic signer"
+    );
+    let item = format!("{CSR_BASE}/not-auto");
+    let (code, read) = s.json(s.admin(), "GET", &item, json!({})).await;
+    assert_eq!(code, 200, "{read}");
+    assert!(
+        read.pointer("/status/conditions/0").is_none(),
+        "still pending"
+    );
+    assert!(
+        read.pointer("/status/certificate").is_none(),
+        "still unsigned"
+    );
+}
+
+/// # Panics
+/// Panics when approval PUT mutates spec, metadata, or status certificate.
+#[tokio::test]
+async fn csr_approval_put_preserves_spec_metadata_and_certificate() {
+    let Ok(dir) = tempfile::tempdir() else {
+        return;
+    };
+    let s = Server::start(dir.path()).await;
+    let cert = STANDARD.encode("-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n");
+    let Some((item, base)) = csr_with_certificate(&s, "approve-put", &cert).await else {
+        return;
+    };
+    let forged = with_spec_field(&base, "signerName", json!("forged.example.com/signer"));
+    let body = with_status(
+        &with_label(&forged, "forged", "yes"),
+        json!({
+            "certificate": STANDARD.encode("forged"),
+            "conditions": [{"type": "Approved", "status": "True", "reason": "ApprovedByAdmin"}]
+        }),
+    );
+    let (code, approved) = s
+        .json(s.admin(), "PUT", &format!("{item}/approval"), body)
+        .await;
+    assert_eq!(code, 200, "{approved}");
+    assert_approval_preserved(&approved, &base, &cert);
+    let (code, read) = s
+        .json(s.admin(), "GET", &format!("{item}/approval"), json!({}))
+        .await;
+    assert_eq!(code, 200, "{read}");
+}
+
+/// # Panics
+/// Panics when approval PATCH cannot set Denied or Failed conditions.
+#[tokio::test]
+async fn csr_approval_patch_sets_denied_and_failed() {
+    let Ok(dir) = tempfile::tempdir() else {
+        return;
+    };
+    let s = Server::start(dir.path()).await;
+    let Some(request) = encoded_csr() else {
+        return;
+    };
+    for (name, kind) in [("patch-denied", "Denied"), ("patch-failed", "Failed")] {
+        let created = create_ok(&s, CSR_BASE, csr_body(name, &request)).await;
+        let path = format!("{CSR_BASE}/{name}/approval");
+        let patch = json!({"status": {"conditions": [{"type": kind, "status": "True"}]}});
+        let (code, updated) = s
+            .patch(s.admin(), &path, "application/merge-patch+json", patch)
+            .await;
+        assert_eq!(code, 200, "{name}: {updated}");
+        assert_eq!(
+            updated.pointer("/status/conditions/0/type"),
+            Some(&json!(kind)),
+            "condition {name}"
+        );
+        assert_eq!(
+            updated.pointer("/spec/request"),
+            created.pointer("/spec/request"),
+            "spec preserved {name}"
+        );
+        assert!(
+            updated.pointer("/status/certificate").is_none(),
+            "no automatic signer {name}"
+        );
+    }
+}
+
+/// # Panics
+/// Panics when contradictory Approved+Denied True PUT approval is accepted.
+#[tokio::test]
+async fn csr_approval_put_rejects_contradictory_conditions() {
+    let Ok(dir) = tempfile::tempdir() else {
+        return;
+    };
+    let s = Server::start(dir.path()).await;
+    let Some(request) = encoded_csr() else {
+        return;
+    };
+    let created = create_ok(&s, CSR_BASE, csr_body("contradictory-put", &request)).await;
+    let conditions = json!([
+        {"type": "Approved", "status": "True"},
+        {"type": "Denied", "status": "True"}
+    ]);
+    let path = format!("{CSR_BASE}/contradictory-put/approval");
+    let body = with_conditions(&created, &conditions);
+    let (code, rejected) = s.json(s.admin(), "PUT", &path, body).await;
+    assert_eq!(code, 422, "{rejected}");
+    assert_eq!(
+        rejected.pointer("/reason"),
+        Some(&json!("Invalid")),
+        "reason"
+    );
+    let item = format!("{CSR_BASE}/contradictory-put");
+    let (code, read) = s.json(s.admin(), "GET", &item, json!({})).await;
+    assert_eq!(code, 200, "{read}");
+    assert!(
+        read.pointer("/status/conditions/0").is_none(),
+        "nothing stored"
+    );
+}
+
+/// # Panics
+/// Panics when contradictory Approved+Denied True PATCH approval is accepted.
+#[tokio::test]
+async fn csr_approval_patch_rejects_contradictory_conditions() {
+    let Ok(dir) = tempfile::tempdir() else {
+        return;
+    };
+    let s = Server::start(dir.path()).await;
+    let Some(request) = encoded_csr() else {
+        return;
+    };
+    let _created = create_ok(&s, CSR_BASE, csr_body("contradictory-patch", &request)).await;
+    let path = format!("{CSR_BASE}/contradictory-patch/approval");
+    let patch = json!({"status": {"conditions": [
+        {"type": "Approved", "status": "True"},
+        {"type": "Denied", "status": "True"}
+    ]}});
+    let (code, rejected) = s
+        .patch(s.admin(), &path, "application/merge-patch+json", patch)
+        .await;
+    assert_eq!(code, 422, "{rejected}");
+    assert_eq!(
+        rejected.pointer("/reason"),
+        Some(&json!("Invalid")),
+        "reason"
+    );
+}
+
+/// # Panics
+/// Panics when /approval is routed for a non-CSR resource.
+#[tokio::test]
+async fn csr_approval_subresource_is_exclusive_to_csr() {
+    let Ok(dir) = tempfile::tempdir() else {
+        return;
+    };
+    let s = Server::start(dir.path()).await;
+    s.namespace("team-a").await;
+    let _cm = s.configmap("cm", "value").await;
+    let path = "/api/v1/namespaces/team-a/configmaps/cm/approval";
+    let (code, body) = s.json(s.admin(), "GET", path, json!({})).await;
+    assert_eq!(code, 404, "{body}");
+    let (code, body) = s.json(s.admin(), "PUT", path, json!({})).await;
+    assert_eq!(code, 404, "{body}");
+}
+
+/// # Panics
+/// Panics when a caller without approval permission can approve a CSR.
+#[tokio::test]
+async fn csr_rbac_denies_ungranted_approval() {
+    let Ok(dir) = tempfile::tempdir() else {
+        return;
+    };
+    let s = Server::start(dir.path()).await;
+    let Some(request) = encoded_csr() else {
+        return;
+    };
+    let Some(client) = alice_client(&s).await else {
+        return;
+    };
+    assert!(
+        grant_csr(&s, "csr-approval-denied", &["certificatesigningrequests"]).await,
+        "grant create"
+    );
+    let body = csr_body("alice-approval-denied", &request);
+    let (code, created) = s.json(client.clone(), "POST", CSR_BASE, body).await;
+    assert_eq!(code, 201, "{created}");
+    let path = format!("{CSR_BASE}/alice-approval-denied/approval");
+    let approval = with_conditions(&created, &json!([{"type": "Approved", "status": "True"}]));
+    let (code, rejected) = s.json(client.clone(), "PUT", &path, approval).await;
+    assert_eq!(code, 403, "PUT approval: {rejected}");
+    let patch = json!({"status": {"conditions": [{"type": "Approved", "status": "True"}]}});
+    let (code, rejected) = s
+        .patch(client, &path, "application/merge-patch+json", patch)
+        .await;
+    assert_eq!(code, 403, "PATCH approval: {rejected}");
+}
+
+/// # Panics
+/// Panics when a caller granted approval RBAC cannot approve a CSR.
+#[tokio::test]
+async fn csr_rbac_allows_granted_approval() {
+    let Ok(dir) = tempfile::tempdir() else {
+        return;
+    };
+    let s = Server::start(dir.path()).await;
+    let Some(request) = encoded_csr() else {
+        return;
+    };
+    let Some(client) = alice_client(&s).await else {
+        return;
+    };
+    let resources = [
+        "certificatesigningrequests",
+        "certificatesigningrequests/approval",
+    ];
+    assert!(
+        grant_csr(&s, "csr-approval-allowed", &resources).await,
+        "grant approval"
+    );
+    let body = csr_body("alice-approval-allowed", &request);
+    let (code, created) = s.json(client.clone(), "POST", CSR_BASE, body).await;
+    assert_eq!(code, 201, "{created}");
+    let path = format!("{CSR_BASE}/alice-approval-allowed/approval");
+    let approval = with_conditions(&created, &json!([{"type": "Approved", "status": "True"}]));
+    let (code, approved) = s.json(client, "PUT", &path, approval).await;
+    assert_eq!(code, 200, "granted approval: {approved}");
+    assert_eq!(
+        approved.pointer("/status/conditions/0/type"),
+        Some(&json!("Approved")),
+        "condition set"
+    );
+}
+
+/// # Panics
+/// Panics when Table CONDITION does not reflect an /approval transition.
+#[tokio::test]
+async fn csr_table_condition_reflects_approval() {
+    let Ok(dir) = tempfile::tempdir() else {
+        return;
+    };
+    let s = Server::start(dir.path()).await;
+    let Some(request) = encoded_csr() else {
+        return;
+    };
+    let _created = create_ok(&s, CSR_BASE, csr_body("table-approved", &request)).await;
+    let path = format!("{CSR_BASE}/table-approved/approval");
+    let patch = json!({"status": {"conditions": [{"type": "Approved", "status": "True"}]}});
+    let (code, approved) = s
+        .patch(s.admin(), &path, "application/merge-patch+json", patch)
+        .await;
+    assert_eq!(code, 200, "{approved}");
+    let (code, table) =
+        get_accept(&s, CSR_BASE, "application/json;as=Table;v=v1;g=meta.k8s.io").await;
+    assert_eq!(code, 200, "{table}");
+    let cells = table
+        .pointer("/rows")
+        .and_then(Value::as_array)
+        .and_then(|rows| {
+            rows.iter()
+                .find(|row| row.pointer("/cells/0") == Some(&json!("table-approved")))
+        })
+        .and_then(|row| row.pointer("/cells"))
+        .and_then(Value::as_array);
+    assert_eq!(
+        cells.and_then(|cells| cells.get(5)),
+        Some(&json!("Approved")),
+        "table condition"
+    );
 }
