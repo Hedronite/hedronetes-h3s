@@ -1844,3 +1844,698 @@ async fn kubectl_proxy_api_version_trailing_slash_is_served() {
         "/api/v1/ groupVersion: {resources}"
     );
 }
+
+fn service_body(name: &str, spec: Value) -> Value {
+    json!({"apiVersion":"v1","kind":"Service","metadata":{"name":name},"spec":spec})
+}
+
+async fn replace_service_spec(
+    s: &Server,
+    path: &str,
+    current: &Value,
+    spec: Value,
+) -> (u16, Value) {
+    let mut next = current.clone();
+    if let Some(object) = next.as_object_mut() {
+        object.insert("spec".into(), spec);
+    }
+    s.json(s.admin(), "PUT", path, next).await
+}
+
+fn spec_string(service: &Value, field: &str) -> String {
+    service
+        .pointer(&format!("/spec/{field}"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_owned()
+}
+
+fn spec_node_port(service: &Value, index: usize) -> u64 {
+    service
+        .pointer(&format!("/spec/ports/{index}/nodePort"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0)
+}
+
+fn node_port_absent(service: &Value, index: usize) -> bool {
+    service
+        .pointer(&format!("/spec/ports/{index}/nodePort"))
+        .is_none_or(Value::is_null)
+}
+
+async fn external_service(s: &Server, base: &str, name: &str) -> Value {
+    let spec = json!({"type":"ExternalName","externalName":"example.invalid"});
+    create_ok(s, base, service_body(name, spec)).await
+}
+
+async fn nodeport_service(s: &Server, base: &str, name: &str, node_port: u64) -> Value {
+    let spec = json!({"type":"NodePort","ports":[{"name":"http","port":80,"nodePort":node_port}]});
+    create_ok(s, base, service_body(name, spec)).await
+}
+
+/// # Panics
+/// Panics when the ClusterIP to NodePort transition or ledger check fails.
+#[tokio::test]
+async fn service_clusterip_to_nodeport_keeps_ip_and_allocates_ports() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let s = Server::start(dir.path()).await;
+    s.namespace("team-a").await;
+    let base = "/api/v1/namespaces/team-a/services";
+    let path = format!("{base}/to-nodeport");
+    let created = create_ok(
+        &s,
+        base,
+        service_body("to-nodeport", json!({"ports":[{"name":"http","port":80}]})),
+    )
+    .await;
+    let ip = spec_string(&created, "clusterIP");
+    assert!(!ip.is_empty(), "created ClusterIP: {created}");
+    let spec = json!({"type":"NodePort","ports":[{"name":"http","port":80,"nodePort":30091},{"name":"admin","port":81}]});
+    let (code, updated) = replace_service_spec(&s, &path, &created, spec).await;
+    assert_eq!(code, 200, "{updated}");
+    assert_eq!(
+        spec_string(&updated, "clusterIP"),
+        ip,
+        "clusterIP preserved"
+    );
+    assert_eq!(
+        spec_node_port(&updated, 0),
+        30091,
+        "requested nodePort kept"
+    );
+    let auto = spec_node_port(&updated, 1);
+    assert!(
+        (30000..=32767).contains(&auto),
+        "automatic nodePort: {updated}"
+    );
+    assert_ne!(auto, 30091, "automatic nodePort distinct: {updated}");
+    let conflicting = service_body(
+        "claim-30091",
+        json!({"type":"NodePort","ports":[{"name":"http","port":80,"nodePort":30091}]}),
+    );
+    let (code, refusal) = s.json(s.admin(), "POST", base, conflicting).await;
+    assert_eq!(code, 422, "ledger recorded nodePort: {refusal}");
+}
+
+/// # Panics
+/// Panics when the ClusterIP to LoadBalancer transition fails.
+#[tokio::test]
+async fn service_clusterip_to_loadbalancer_allocates_nodeport() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let s = Server::start(dir.path()).await;
+    s.namespace("team-a").await;
+    let base = "/api/v1/namespaces/team-a/services";
+    let path = format!("{base}/to-lb");
+    let created = create_ok(
+        &s,
+        base,
+        service_body("to-lb", json!({"ports":[{"name":"http","port":80}]})),
+    )
+    .await;
+    let ip = spec_string(&created, "clusterIP");
+    assert!(!ip.is_empty(), "created ClusterIP: {created}");
+    let spec = json!({"type":"LoadBalancer","ports":[{"name":"http","port":80}]});
+    let (code, updated) = replace_service_spec(&s, &path, &created, spec).await;
+    assert_eq!(code, 200, "{updated}");
+    assert_eq!(
+        spec_string(&updated, "clusterIP"),
+        ip,
+        "clusterIP preserved"
+    );
+    let node_port = spec_node_port(&updated, 0);
+    assert!(
+        (30000..=32767).contains(&node_port),
+        "LoadBalancer nodePort: {updated}"
+    );
+}
+
+/// # Panics
+/// Panics when NodePort to ClusterIP fails to release and strip its nodePort.
+#[tokio::test]
+async fn service_nodeport_to_clusterip_releases_and_strips() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let s = Server::start(dir.path()).await;
+    s.namespace("team-a").await;
+    let base = "/api/v1/namespaces/team-a/services";
+    let path = format!("{base}/to-cip");
+    let created = create_ok(
+        &s,
+        base,
+        service_body(
+            "to-cip",
+            json!({"type":"NodePort","ports":[{"name":"http","port":80,"nodePort":30092}]}),
+        ),
+    )
+    .await;
+    let ip = spec_string(&created, "clusterIP");
+    assert_eq!(spec_node_port(&created, 0), 30092, "created nodePort");
+    let spec = json!({"type":"ClusterIP","clusterIP":ip,"ports":[{"name":"http","port":80,"nodePort":30092}]});
+    let (code, updated) = replace_service_spec(&s, &path, &created, spec).await;
+    assert_eq!(code, 200, "{updated}");
+    assert_eq!(
+        spec_string(&updated, "clusterIP"),
+        ip,
+        "clusterIP preserved"
+    );
+    assert!(
+        node_port_absent(&updated, 0),
+        "nodePort stripped: {updated}"
+    );
+    let reused = create_ok(
+        &s,
+        base,
+        service_body(
+            "reused-port",
+            json!({"type":"NodePort","ports":[{"name":"http","port":80,"nodePort":30092}]}),
+        ),
+    )
+    .await;
+    assert_eq!(spec_node_port(&reused, 0), 30092, "nodePort released");
+}
+
+/// # Panics
+/// Panics when a patched LoadBalancer to ClusterIP transition leaks fields.
+#[tokio::test]
+async fn service_loadbalancer_to_clusterip_via_patch_releases_nodeport() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let s = Server::start(dir.path()).await;
+    s.namespace("team-a").await;
+    let base = "/api/v1/namespaces/team-a/services";
+    let path = format!("{base}/lb-to-cip");
+    let created = create_ok(
+        &s,
+        base,
+        service_body(
+            "lb-to-cip",
+            json!({"type":"LoadBalancer","ports":[{"name":"http","port":80}]}),
+        ),
+    )
+    .await;
+    let ip = spec_string(&created, "clusterIP");
+    let node_port = spec_node_port(&created, 0);
+    assert!(
+        (30000..=32767).contains(&node_port),
+        "LoadBalancer nodePort: {created}"
+    );
+    let patch = json!({"spec":{"type":"ClusterIP"}});
+    let (code, updated) = s
+        .patch(s.admin(), &path, "application/merge-patch+json", patch)
+        .await;
+    assert_eq!(code, 200, "{updated}");
+    assert_eq!(
+        spec_string(&updated, "clusterIP"),
+        ip,
+        "clusterIP preserved"
+    );
+    assert!(
+        node_port_absent(&updated, 0),
+        "nodePort stripped: {updated}"
+    );
+    let reuse_spec =
+        json!({"type":"NodePort","ports":[{"name":"http","port":80,"nodePort":node_port}]});
+    let reused = create_ok(&s, base, service_body("reused-lb-port", reuse_spec)).await;
+    assert_eq!(spec_node_port(&reused, 0), node_port, "nodePort released");
+}
+
+/// # Panics
+/// Panics when NodePort and LoadBalancer transitions fail to preserve allocations.
+#[tokio::test]
+async fn service_workload_transitions_between_nodeport_and_loadbalancer() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let s = Server::start(dir.path()).await;
+    s.namespace("team-a").await;
+    let base = "/api/v1/namespaces/team-a/services";
+    let path = format!("{base}/swap");
+    let created = create_ok(
+        &s,
+        base,
+        service_body(
+            "swap",
+            json!({"type":"NodePort","ports":[{"name":"http","port":80,"nodePort":30080}]}),
+        ),
+    )
+    .await;
+    let ip = spec_string(&created, "clusterIP");
+    assert_eq!(spec_node_port(&created, 0), 30080, "created nodePort");
+    let lb_spec = json!({"type":"LoadBalancer","ports":[{"name":"http","port":80}]});
+    let (code, updated) = replace_service_spec(&s, &path, &created, lb_spec).await;
+    assert_eq!(code, 200, "{updated}");
+    assert_eq!(
+        spec_string(&updated, "clusterIP"),
+        ip,
+        "LoadBalancer keeps IP"
+    );
+    assert_eq!(
+        spec_node_port(&updated, 0),
+        30080,
+        "LoadBalancer keeps nodePort"
+    );
+    let np_spec = json!({"type":"NodePort","ports":[{"name":"http","port":80}]});
+    let (code, back) = replace_service_spec(&s, &path, &updated, np_spec).await;
+    assert_eq!(code, 200, "{back}");
+    assert_eq!(spec_string(&back, "clusterIP"), ip, "NodePort keeps IP");
+    assert_eq!(spec_node_port(&back, 0), 30080, "NodePort keeps nodePort");
+}
+
+/// # Panics
+/// Panics when NodePort to ExternalName leaks allocations or ledger entries.
+#[tokio::test]
+async fn service_nodeport_to_external_name_clears_and_releases() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let s = Server::start(dir.path()).await;
+    s.namespace("team-a").await;
+    let base = "/api/v1/namespaces/team-a/services";
+    let path = format!("{base}/np-ext");
+    let created = create_ok(
+        &s,
+        base,
+        service_body(
+            "np-ext",
+            json!({"type":"NodePort","ports":[{"name":"http","port":80,"nodePort":30095}]}),
+        ),
+    )
+    .await;
+    let ip = spec_string(&created, "clusterIP");
+    let spec = json!({"type":"ExternalName","externalName":"example.invalid","clusterIP":ip,"clusterIPs":[ip],"ports":[{"name":"http","port":80,"nodePort":30095}]});
+    let (code, updated) = replace_service_spec(&s, &path, &created, spec).await;
+    assert_eq!(code, 200, "{updated}");
+    assert!(
+        updated
+            .pointer("/spec/clusterIP")
+            .is_none_or(Value::is_null),
+        "clusterIP cleared: {updated}"
+    );
+    assert!(
+        updated
+            .pointer("/spec/clusterIPs")
+            .is_none_or(Value::is_null),
+        "clusterIPs cleared: {updated}"
+    );
+    assert!(node_port_absent(&updated, 0), "nodePort cleared: {updated}");
+    let reused_spec = json!({"type":"NodePort","clusterIP":ip,"ports":[{"name":"http","port":80,"nodePort":30095}]});
+    let reused = create_ok(&s, base, service_body("reused-ext", reused_spec)).await;
+    assert_eq!(spec_string(&reused, "clusterIP"), ip, "clusterIP released");
+    assert_eq!(spec_node_port(&reused, 0), 30095, "nodePort released");
+}
+
+/// # Panics
+/// Panics when ClusterIP to ExternalName fails to release its ClusterIP.
+#[tokio::test]
+async fn service_clusterip_to_external_name_releases_cluster_ip() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let s = Server::start(dir.path()).await;
+    s.namespace("team-a").await;
+    let base = "/api/v1/namespaces/team-a/services";
+    let path = format!("{base}/cip-ext");
+    let created = create_ok(
+        &s,
+        base,
+        service_body("cip-ext", json!({"ports":[{"name":"http","port":80}]})),
+    )
+    .await;
+    let ip = spec_string(&created, "clusterIP");
+    let spec = json!({"type":"ExternalName","externalName":"example.invalid","clusterIP":ip});
+    let (code, updated) = replace_service_spec(&s, &path, &created, spec).await;
+    assert_eq!(code, 200, "{updated}");
+    assert!(
+        updated
+            .pointer("/spec/clusterIP")
+            .is_none_or(Value::is_null),
+        "clusterIP cleared: {updated}"
+    );
+    let reused_spec = json!({"clusterIP":ip,"ports":[{"name":"http","port":80}]});
+    let reused = create_ok(&s, base, service_body("reused-cip", reused_spec)).await;
+    assert_eq!(spec_string(&reused, "clusterIP"), ip, "clusterIP released");
+}
+
+/// # Panics
+/// Panics when a patched LoadBalancer to ExternalName transition leaks fields.
+#[tokio::test]
+async fn service_loadbalancer_to_external_name_releases_allocations() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let s = Server::start(dir.path()).await;
+    s.namespace("team-a").await;
+    let base = "/api/v1/namespaces/team-a/services";
+    let path = format!("{base}/lb-ext");
+    let created = create_ok(
+        &s,
+        base,
+        service_body(
+            "lb-ext",
+            json!({"type":"LoadBalancer","ports":[{"name":"http","port":80}]}),
+        ),
+    )
+    .await;
+    let ip = spec_string(&created, "clusterIP");
+    let node_port = spec_node_port(&created, 0);
+    let patch = json!({"spec":{"type":"ExternalName","externalName":"example.invalid"}});
+    let (code, updated) = s
+        .patch(s.admin(), &path, "application/merge-patch+json", patch)
+        .await;
+    assert_eq!(code, 200, "{updated}");
+    assert!(
+        updated
+            .pointer("/spec/clusterIP")
+            .is_none_or(Value::is_null),
+        "clusterIP cleared: {updated}"
+    );
+    assert!(node_port_absent(&updated, 0), "nodePort cleared: {updated}");
+    let reused_spec = json!({"type":"NodePort","clusterIP":ip,"ports":[{"name":"http","port":80,"nodePort":node_port}]});
+    let reused = create_ok(&s, base, service_body("reused-lb-ext", reused_spec)).await;
+    assert_eq!(spec_string(&reused, "clusterIP"), ip, "clusterIP released");
+    assert_eq!(spec_node_port(&reused, 0), node_port, "nodePort released");
+}
+
+/// # Panics
+/// Panics when ExternalName to ClusterIP fails to allocate and record fresh IP.
+#[tokio::test]
+async fn service_external_name_to_clusterip_allocates_and_records() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let s = Server::start(dir.path()).await;
+    s.namespace("team-a").await;
+    let base = "/api/v1/namespaces/team-a/services";
+    let path = format!("{base}/ext-cip");
+    let created = create_ok(
+        &s,
+        base,
+        service_body(
+            "ext-cip",
+            json!({"type":"ExternalName","externalName":"example.invalid"}),
+        ),
+    )
+    .await;
+    let spec = json!({"type":"ClusterIP","ports":[{"name":"http","port":80}]});
+    let (code, updated) = replace_service_spec(&s, &path, &created, spec).await;
+    assert_eq!(code, 200, "{updated}");
+    let ip = spec_string(&updated, "clusterIP");
+    assert!(!ip.is_empty(), "fresh ClusterIP allocated: {updated}");
+    let conflict_spec = json!({"clusterIP":ip,"ports":[{"name":"http","port":80}]});
+    let (code, refusal) = s
+        .json(
+            s.admin(),
+            "POST",
+            base,
+            service_body("claim-ext-ip", conflict_spec),
+        )
+        .await;
+    assert_eq!(code, 422, "ledger recorded ClusterIP: {refusal}");
+}
+
+/// # Panics
+/// Panics when ExternalName to NodePort fails to allocate and record fresh fields.
+#[tokio::test]
+async fn service_external_name_to_nodeport_allocates_and_records() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let s = Server::start(dir.path()).await;
+    s.namespace("team-a").await;
+    let base = "/api/v1/namespaces/team-a/services";
+    let path = format!("{base}/ext-np");
+    let created = external_service(&s, base, "ext-np").await;
+    let spec = json!({"type":"NodePort","ports":[{"name":"http","port":80}]});
+    let (code, updated) = replace_service_spec(&s, &path, &created, spec).await;
+    assert_eq!(code, 200, "{updated}");
+    let ip = spec_string(&updated, "clusterIP");
+    assert!(!ip.is_empty(), "fresh ClusterIP allocated: {updated}");
+    let node_port = spec_node_port(&updated, 0);
+    assert!(
+        (30000..=32767).contains(&node_port),
+        "fresh nodePort allocated: {updated}"
+    );
+    let conflict_spec =
+        json!({"type":"NodePort","ports":[{"name":"http","port":80,"nodePort":node_port}]});
+    let (code, refusal) = s
+        .json(
+            s.admin(),
+            "POST",
+            base,
+            service_body("claim-ext-np", conflict_spec),
+        )
+        .await;
+    assert_eq!(code, 422, "ledger recorded nodePort: {refusal}");
+}
+
+/// # Panics
+/// Panics when ExternalName to LoadBalancer fails to allocate and record fields.
+#[tokio::test]
+async fn service_external_name_to_loadbalancer_allocates_and_records() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let s = Server::start(dir.path()).await;
+    s.namespace("team-a").await;
+    let base = "/api/v1/namespaces/team-a/services";
+    let path = format!("{base}/ext-lb");
+    let created = external_service(&s, base, "ext-lb").await;
+    let spec = json!({"type":"LoadBalancer","ports":[{"name":"http","port":80}]});
+    let (code, updated) = replace_service_spec(&s, &path, &created, spec).await;
+    assert_eq!(code, 200, "{updated}");
+    let ip = spec_string(&updated, "clusterIP");
+    assert!(!ip.is_empty(), "fresh ClusterIP allocated: {updated}");
+    let node_port = spec_node_port(&updated, 0);
+    assert!(
+        (30000..=32767).contains(&node_port),
+        "fresh nodePort allocated: {updated}"
+    );
+    let conflict_spec = json!({"type":"NodePort","clusterIP":ip,"ports":[{"name":"http","port":80,"nodePort":node_port}]});
+    let (code, refusal) = s
+        .json(
+            s.admin(),
+            "POST",
+            base,
+            service_body("claim-ext-lb", conflict_spec),
+        )
+        .await;
+    assert_eq!(code, 422, "ledger recorded allocations: {refusal}");
+}
+
+/// # Panics
+/// Panics when invalid or duplicate nodePort transitions are accepted.
+#[tokio::test]
+async fn service_transition_rejects_invalid_and_duplicate_nodeports() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let s = Server::start(dir.path()).await;
+    s.namespace("team-a").await;
+    let base = "/api/v1/namespaces/team-a/services";
+    let _holder = create_ok(
+        &s,
+        base,
+        service_body(
+            "holder",
+            json!({"type":"NodePort","ports":[{"name":"http","port":80,"nodePort":30096}]}),
+        ),
+    )
+    .await;
+    let path = format!("{base}/candidate");
+    let created = create_ok(
+        &s,
+        base,
+        service_body("candidate", json!({"ports":[{"name":"http","port":80}]})),
+    )
+    .await;
+    let ip = spec_string(&created, "clusterIP");
+    for spec in [
+        json!({"type":"NodePort","ports":[{"name":"http","port":80,"nodePort":29999}]}),
+        json!({"type":"NodePort","ports":[{"name":"http","port":80,"nodePort":30096}]}),
+        json!({"type":"NodePort","ports":[{"name":"http","port":80,"nodePort":30097},{"name":"alt","port":81,"nodePort":30097}]}),
+    ] {
+        let (code, refusal) = replace_service_spec(&s, &path, &created, spec).await;
+        assert_eq!(code, 422, "rejected nodePort transition: {refusal}");
+    }
+    let (code, stored) = s.json(s.admin(), "GET", &path, json!({})).await;
+    assert_eq!(code, 200, "{stored}");
+    assert_eq!(
+        spec_string(&stored, "type"),
+        "ClusterIP",
+        "stored type unchanged"
+    );
+    assert_eq!(spec_string(&stored, "clusterIP"), ip, "stored IP unchanged");
+}
+
+/// # Panics
+/// Panics when existing Services accept clusterIP or externalName mutations.
+#[tokio::test]
+async fn service_update_rejects_invalid_clusterip_and_external_name() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let s = Server::start(dir.path()).await;
+    s.namespace("team-a").await;
+    let base = "/api/v1/namespaces/team-a/services";
+    let path = format!("{base}/mutate");
+    let created = create_ok(
+        &s,
+        base,
+        service_body("mutate", json!({"ports":[{"name":"http","port":80}]})),
+    )
+    .await;
+    let ip = spec_string(&created, "clusterIP");
+    let mutated = json!({"clusterIP":"10.43.0.200","ports":[{"name":"http","port":80}]});
+    let (code, refusal) = replace_service_spec(&s, &path, &created, mutated).await;
+    assert_eq!(code, 422, "clusterIP mutation rejected: {refusal}");
+    let bad_ext = json!({"type":"ExternalName","externalName":"bad name","clusterIP":ip});
+    let (code, refusal) = replace_service_spec(&s, &path, &created, bad_ext).await;
+    assert_eq!(code, 422, "invalid externalName rejected: {refusal}");
+    let (code, stored) = s.json(s.admin(), "GET", &path, json!({})).await;
+    assert_eq!(code, 200, "{stored}");
+    assert_eq!(spec_string(&stored, "clusterIP"), ip, "stored IP unchanged");
+    assert_eq!(spec_string(&stored, "type"), "ClusterIP", "type unchanged");
+}
+
+/// # Panics
+/// Panics when dry-run transitions leak stored or ledger state.
+#[tokio::test]
+async fn service_dry_run_nodeport_to_clusterip_has_no_side_effects() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let s = Server::start(dir.path()).await;
+    s.namespace("team-a").await;
+    let base = "/api/v1/namespaces/team-a/services";
+    let path = format!("{base}/dry-transition");
+    let created = nodeport_service(&s, base, "dry-transition", 30098).await;
+    let ip = spec_string(&created, "clusterIP");
+    let spec = json!({"type":"ClusterIP","ports":[{"name":"http","port":80,"nodePort":30098}]});
+    let dry_path = format!("{path}?dryRun=All");
+    let (code, dry) = replace_service_spec(&s, &dry_path, &created, spec).await;
+    assert_eq!(code, 200, "{dry}");
+    assert_eq!(spec_string(&dry, "clusterIP"), ip, "dry-run keeps IP");
+    assert!(node_port_absent(&dry, 0), "dry-run strips nodePort: {dry}");
+    let (code, stored) = s.json(s.admin(), "GET", &path, json!({})).await;
+    assert_eq!(code, 200, "{stored}");
+    assert_eq!(
+        spec_string(&stored, "type"),
+        "NodePort",
+        "stored type intact"
+    );
+    assert_eq!(spec_node_port(&stored, 0), 30098, "stored nodePort intact");
+    let conflict_spec =
+        json!({"type":"NodePort","ports":[{"name":"http","port":80,"nodePort":30098}]});
+    let (code, refusal) = s
+        .json(
+            s.admin(),
+            "POST",
+            base,
+            service_body("claim-dry", conflict_spec),
+        )
+        .await;
+    assert_eq!(code, 422, "dry-run kept allocation reserved: {refusal}");
+}
+
+/// # Panics
+/// Panics when a dry-run ExternalName transition reserves a fresh ClusterIP.
+#[tokio::test]
+async fn service_dry_run_external_name_transition_does_not_reserve() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let s = Server::start(dir.path()).await;
+    s.namespace("team-a").await;
+    let base = "/api/v1/namespaces/team-a/services";
+    let path = format!("{base}/dry-ext");
+    let created = external_service(&s, base, "dry-ext").await;
+    let spec = json!({"type":"ClusterIP","ports":[{"name":"http","port":80}]});
+    let dry_path = format!("{path}?dryRun=All");
+    let (code, dry) = replace_service_spec(&s, &dry_path, &created, spec).await;
+    assert_eq!(code, 200, "{dry}");
+    let allocated = spec_string(&dry, "clusterIP");
+    assert!(!allocated.is_empty(), "dry-run allocates ClusterIP: {dry}");
+    let (code, stored) = s.json(s.admin(), "GET", &path, json!({})).await;
+    assert_eq!(code, 200, "{stored}");
+    assert_eq!(
+        spec_string(&stored, "type"),
+        "ExternalName",
+        "stored type intact"
+    );
+    let real = create_ok(
+        &s,
+        base,
+        service_body("after-dry", json!({"ports":[{"name":"http","port":80}]})),
+    )
+    .await;
+    assert_eq!(
+        spec_string(&real, "clusterIP"),
+        allocated,
+        "dry-run did not reserve ClusterIP"
+    );
+}
+
+/// # Panics
+/// Panics when a NodePort update accepts a clusterIP mutation.
+#[tokio::test]
+async fn service_nodeport_update_rejects_clusterip_mutation() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let s = Server::start(dir.path()).await;
+    s.namespace("team-a").await;
+    let base = "/api/v1/namespaces/team-a/services";
+    let path = format!("{base}/mutate-np");
+    let service = nodeport_service(&s, base, "mutate-np", 30094).await;
+    let ip = spec_string(&service, "clusterIP");
+    let spec = json!({"type":"NodePort","clusterIP":"10.43.0.201","ports":[{"name":"http","port":80,"nodePort":30094}]});
+    let (code, refusal) = replace_service_spec(&s, &path, &service, spec).await;
+    assert_eq!(code, 422, "NodePort clusterIP mutation rejected: {refusal}");
+    let (_, stored) = s.json(s.admin(), "GET", &path, json!({})).await;
+    assert_eq!(spec_string(&stored, "clusterIP"), ip, "NodePort IP intact");
+}
+
+/// # Panics
+/// Panics when a LoadBalancer update accepts a clusterIP mutation.
+#[tokio::test]
+async fn service_loadbalancer_update_rejects_clusterip_mutation() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let s = Server::start(dir.path()).await;
+    s.namespace("team-a").await;
+    let base = "/api/v1/namespaces/team-a/services";
+    let path = format!("{base}/mutate-lb");
+    let service = create_ok(
+        &s,
+        base,
+        service_body(
+            "mutate-lb",
+            json!({"type":"LoadBalancer","ports":[{"name":"http","port":80}]}),
+        ),
+    )
+    .await;
+    let ip = spec_string(&service, "clusterIP");
+    let node_port = spec_node_port(&service, 0);
+    let spec = json!({"type":"LoadBalancer","clusterIP":"10.43.0.202","ports":[{"name":"http","port":80,"nodePort":node_port}]});
+    let (code, refusal) = replace_service_spec(&s, &path, &service, spec).await;
+    assert_eq!(
+        code, 422,
+        "LoadBalancer clusterIP mutation rejected: {refusal}"
+    );
+    let (_, stored) = s.json(s.admin(), "GET", &path, json!({})).await;
+    assert_eq!(
+        spec_string(&stored, "clusterIP"),
+        ip,
+        "LoadBalancer IP intact"
+    );
+}
+
+/// # Panics
+/// Panics when a NodePort update accepts a duplicate or immutable nodePort.
+#[tokio::test]
+async fn service_nodeport_update_rejects_duplicate_and_immutable_ports() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let s = Server::start(dir.path()).await;
+    s.namespace("team-a").await;
+    let base = "/api/v1/namespaces/team-a/services";
+    let _holder = create_ok(
+        &s,
+        base,
+        service_body(
+            "holder-port",
+            json!({"type":"NodePort","ports":[{"name":"http","port":80,"nodePort":30093}]}),
+        ),
+    )
+    .await;
+    let path = format!("{base}/update-port");
+    let created = create_ok(
+        &s,
+        base,
+        service_body(
+            "update-port",
+            json!({"type":"NodePort","ports":[{"name":"http","port":80,"nodePort":30099}]}),
+        ),
+    )
+    .await;
+    for node_port in [30093, 30094] {
+        let spec =
+            json!({"type":"NodePort","ports":[{"name":"http","port":80,"nodePort":node_port}]});
+        let (code, refusal) = replace_service_spec(&s, &path, &created, spec).await;
+        assert_eq!(code, 422, "rejected nodePort {node_port}: {refusal}");
+    }
+    let (_, stored) = s.json(s.admin(), "GET", &path, json!({})).await;
+    assert_eq!(spec_node_port(&stored, 0), 30099, "stored nodePort intact");
+}
