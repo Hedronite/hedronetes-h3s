@@ -1196,10 +1196,6 @@ async fn delete_namespace(
     mark_namespace_terminating(api, k, current, obj).await
 }
 
-/// # Errors
-/// Returns an error when the operation or validation fails.
-/// `pods/{name}/binding`: the scheduler's one-shot assignment of a Pod to a
-/// Node. The Pod must be unbound, alive, and match any stated preconditions.
 fn persist_code(expected: Option<u64>) -> StatusCode {
     if expected.is_some() {
         StatusCode::OK
@@ -1208,6 +1204,10 @@ fn persist_code(expected: Option<u64>) -> StatusCode {
     }
 }
 
+/// # Errors
+/// Returns an error when the operation or validation fails.
+/// `pods/{name}/binding`: the scheduler's one-shot assignment of a Pod to a
+/// Node. The Pod must be unbound, alive, and match any stated preconditions.
 fn finish_persist(
     api: &Api,
     k: &StoreKey,
