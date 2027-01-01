@@ -165,6 +165,9 @@ pub(crate) async fn execute(
     query: Query,
     request: Request<Body>,
 ) -> Result<Response> {
+    if path == crate::token::TOKEN_REVIEW_PATH {
+        return crate::token::review(api, user, request).await;
+    }
     let target = parse_target(path)?;
     // `kubectl create token` and the kubelet's projected mount both reach this
     // subresource; the API is the only issuer and verifier of bound tokens.

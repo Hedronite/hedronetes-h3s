@@ -1,5 +1,6 @@
 use k8s_openapi::api::{
     apps::v1::{DaemonSet, Deployment, ReplicaSet, StatefulSet},
+    authentication::v1::TokenReview,
     batch::v1::{CronJob, Job},
     coordination::v1::Lease,
     core::v1::{
@@ -30,6 +31,15 @@ fn convert<T: serde::de::DeserializeOwned + serde::Serialize>(
 ) -> Result<Value, serde_json::Error> {
     serde_json::to_value(serde_json::from_value::<T>(value)?)
 }
+/// Virtual create-only TokenReview resource used for RBAC; never persisted.
+pub(crate) const TOKEN_REVIEW: Resource = Resource {
+    group: "authentication.k8s.io",
+    version: "v1",
+    plural: "tokenreviews",
+    kind: "TokenReview",
+    namespaced: false,
+    convert: convert::<TokenReview>,
+};
 pub(crate) const RESOURCES: &[Resource] = &[
     Resource {
         group: "",
