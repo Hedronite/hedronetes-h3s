@@ -302,3 +302,47 @@ async fn node_port_service_publishes_the_slice_it_dnat_needs() {
     assert_eq!(endpoints[0]["addresses"], json!(["10.42.0.9"]));
     assert_eq!(endpoints[0]["conditions"]["ready"], json!(true));
 }
+
+/// # Panics
+/// Panics when Endpoints strategic merge patch is rejected or drops fields.
+#[tokio::test]
+async fn endpoints_strategic_merge_patch_updates_subsets_and_metadata() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = Server::start(dir.path()).await;
+    s.namespace("team-a").await;
+    let base = "/api/v1/namespaces/team-a/endpoints";
+    let body = json!({"apiVersion":"v1","kind":"Endpoints","metadata":{"name":"web"},"subsets":[{"addresses":[{"ip":"10.0.0.1"}],"ports":[{"name":"http","port":80,"protocol":"TCP"}]}]});
+    let _created = request(&s, "POST", base, body).await;
+    let path = format!("{base}/web");
+    let patch = json!({"metadata":{"labels":{"patched":"yes"}},"subsets":[{"addresses":[{"ip":"10.0.0.2"}],"ports":[{"name":"https","port":443,"protocol":"TCP"}]}]});
+    let (code, patched) = s
+        .patch(
+            s.admin(),
+            &path,
+            "application/strategic-merge-patch+json",
+            patch,
+        )
+        .await;
+    assert_eq!(code, 200, "{patched}");
+    assert_eq!(
+        patched.pointer("/metadata/labels/patched"),
+        Some(&json!("yes")),
+        "patched label"
+    );
+    assert_eq!(
+        patched.pointer("/subsets/0/addresses/0/ip"),
+        Some(&json!("10.0.0.2")),
+        "patched address"
+    );
+    assert_eq!(
+        patched.pointer("/subsets/0/ports/0/port"),
+        Some(&json!(443)),
+        "patched port"
+    );
+    let (_, read) = s.json(s.admin(), "GET", &path, json!({})).await;
+    assert_eq!(
+        read.pointer("/subsets/0/addresses/0/ip"),
+        Some(&json!("10.0.0.2")),
+        "stored address"
+    );
+}

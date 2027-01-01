@@ -1254,3 +1254,148 @@ async fn netpol_watch_streams_initial_and_updated_snapshots() {
         "updated snapshot contains new policy: {text}"
     );
 }
+
+/// # Panics
+/// Panics when Namespace finalize does not clear finalizers and finish deletion.
+#[tokio::test]
+async fn namespace_finalize_updates_finalizers_and_removes_namespace() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = Server::start(dir.path()).await;
+    let create = json!({"apiVersion":"v1","kind":"Namespace","metadata":{"name":"team-fin"},"spec":{"finalizers":["example.com/hold"]}});
+    let (code, created) = s
+        .json(s.admin(), "POST", "/api/v1/namespaces", create)
+        .await;
+    assert_eq!(code, 201, "{created}");
+    let (code, terminating) = s
+        .json(
+            s.admin(),
+            "DELETE",
+            "/api/v1/namespaces/team-fin",
+            json!({}),
+        )
+        .await;
+    assert_eq!(code, 200, "{terminating}");
+    let rv = terminating
+        .pointer("/metadata/resourceVersion")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    assert!(!rv.is_empty(), "terminating resourceVersion: {terminating}");
+    let finalize = json!({"apiVersion":"v1","kind":"Namespace","metadata":{"name":"team-fin","resourceVersion":rv},"spec":{"finalizers":[]}});
+    let (code, finalized) = s
+        .json(
+            s.admin(),
+            "PUT",
+            "/api/v1/namespaces/team-fin/finalize",
+            finalize,
+        )
+        .await;
+    assert_eq!(code, 200, "{finalized}");
+    let (code, missing) = s
+        .json(s.admin(), "GET", "/api/v1/namespaces/team-fin", json!({}))
+        .await;
+    assert_eq!(code, 404, "{missing}");
+}
+
+/// # Panics
+/// Panics when discovery omits the Namespace finalize subresource.
+#[tokio::test]
+async fn discovery_advertises_namespace_finalize() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = Server::start(dir.path()).await;
+    let (code, doc) = s.json(s.admin(), "GET", "/api/v1", json!({})).await;
+    assert_eq!(code, 200, "{doc}");
+    let entries = doc
+        .get("resources")
+        .and_then(Value::as_array)
+        .map_or(&[][..], Vec::as_slice);
+    let entry = entries
+        .iter()
+        .find(|entry| entry.pointer("/name") == Some(&json!("namespaces/finalize")));
+    assert_eq!(
+        entry.and_then(|value| value.pointer("/verbs")),
+        Some(&json!(["update"])),
+        "finalize verbs: {doc}"
+    );
+    assert_eq!(
+        entry.and_then(|value| value.pointer("/kind")),
+        Some(&json!("Namespace")),
+        "finalize kind"
+    );
+}
+
+/// # Panics
+/// Panics when Namespace status metadata merge drops labels or annotations.
+#[tokio::test]
+async fn namespace_status_patch_merges_metadata() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = Server::start(dir.path()).await;
+    s.namespace("team-status").await;
+    let path = "/api/v1/namespaces/team-status/status";
+    let patch = json!({"metadata":{"annotations":{"note":"merged"},"labels":{"team":"ops"}},"status":{"phase":"Active"}});
+    let (code, patched) = s
+        .patch(s.admin(), path, "application/merge-patch+json", patch)
+        .await;
+    assert_eq!(code, 200, "{patched}");
+    assert_eq!(
+        patched.pointer("/metadata/annotations/note"),
+        Some(&json!("merged")),
+        "status annotation"
+    );
+    assert_eq!(
+        patched.pointer("/metadata/labels/team"),
+        Some(&json!("ops")),
+        "status label"
+    );
+    let (_, stored) = s
+        .json(
+            s.admin(),
+            "GET",
+            "/api/v1/namespaces/team-status",
+            json!({}),
+        )
+        .await;
+    assert_eq!(
+        stored.pointer("/metadata/annotations/note"),
+        Some(&json!("merged")),
+        "stored annotation"
+    );
+}
+
+/// # Panics
+/// Panics when Namespace status bypasses PSA label validation.
+#[tokio::test]
+async fn namespace_status_patch_rejects_invalid_psa_label() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = Server::start(dir.path()).await;
+    s.namespace("team-status").await;
+    let path = "/api/v1/namespaces/team-status/status";
+    let good = json!({"metadata":{"labels":{"team":"ops"}}});
+    let (code, patched) = s
+        .patch(s.admin(), path, "application/merge-patch+json", good)
+        .await;
+    assert_eq!(code, 200, "{patched}");
+    let bad = json!({"metadata":{"labels":{"pod-security.kubernetes.io/enforce":"bogus"}}});
+    let (code, rejected) = s
+        .patch(s.admin(), path, "application/merge-patch+json", bad)
+        .await;
+    assert_eq!(code, 422, "{rejected}");
+    let (_, after) = s
+        .json(
+            s.admin(),
+            "GET",
+            "/api/v1/namespaces/team-status",
+            json!({}),
+        )
+        .await;
+    assert_eq!(
+        after.pointer("/metadata/labels/team"),
+        Some(&json!("ops")),
+        "label preserved"
+    );
+    assert!(
+        after
+            .pointer("/metadata/labels/pod-security.kubernetes.io~1enforce")
+            .is_none(),
+        "bogus enforce label rejected: {after}"
+    );
+}

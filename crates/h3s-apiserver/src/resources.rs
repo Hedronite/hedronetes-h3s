@@ -328,6 +328,14 @@ pub(crate) struct Target {
 }
 impl Target {
     pub fn parse(path: &str) -> Option<Self> {
+        if let Some(base) = path.strip_suffix("/finalize") {
+            let mut target = Self::parse_resource(base, None)?;
+            if let ("Namespace", Some(_)) = (target.resource.kind, target.name.as_ref()) {
+                target.subresource = Some("finalize");
+                return Some(target);
+            }
+            return None;
+        }
         Self::parse_resource(path, None)
             .or_else(|| Self::parse_resource(path.strip_suffix("/status")?, Some("status")))
             .or_else(|| Self::parse_resource(path.strip_suffix("/binding")?, Some("binding")))

@@ -15,7 +15,7 @@ assert hashlib.sha256(source).hexdigest() == "d3b0cdc2fda15c753206d25ab459dc7c12
 definitions = json.loads(source)["definitions"]
 roots = {
     **{kind: "io.k8s.api.core.v1." + kind for kind in
-       ["Namespace", "ConfigMap", "Secret", "Pod", "Node", "Service", "ServiceAccount"]},
+       ["Namespace", "ConfigMap", "Secret", "Pod", "Node", "Service", "ServiceAccount", "Endpoints"]},
     **{kind: "io.k8s.api.apps.v1." + kind for kind in ["Deployment", "ReplicaSet"]},
     "EndpointSlice": "io.k8s.api.discovery.v1.EndpointSlice",
     "Lease": "io.k8s.api.coordination.v1.Lease",

@@ -238,6 +238,7 @@ const SUBRESOURCE_VERBS: &[(&str, &[&str], &str)] = &[
         &["get", "update", "patch"],
         "scale supports get, update and patch",
     ),
+    ("finalize", &["update"], "finalize supports update"),
     ("binding", &["create"], "binding supports create"),
     ("log", &["get"], "log supports get"),
     ("exec", &["create"], "exec supports create"),
