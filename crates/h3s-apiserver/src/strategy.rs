@@ -128,12 +128,12 @@ fn prepare_namespace_status(value: &mut Value, old: &Value) -> Result<()> {
 fn prepare_status(value: &mut Value, old: Option<&Value>, kind: &str) -> Result<()> {
     let old = old.ok_or_else(|| invalid("status updates require an existing object"))?;
     let rv = crate::json_at(value, &["metadata", "resourceVersion"]).clone();
-    // Node status writers (including Flannel) update labels/annotations.
-    // Node admission still enforces ownership and administrative labels.
-    // Other status resources retain the existing frozen metadata boundary.
+    // Node status writers (including Flannel) and Service status lifecycle
+    // updates may change labels/annotations. Node admission still enforces
+    // ownership and administrative labels; other status resources stay frozen.
     copy(value, "spec", old);
     if kind != "Node" {
-        value["metadata"] = old["metadata"].clone();
+        prepare_status_metadata(value, old, kind);
     }
     crate::json_set(value, &["metadata", "resourceVersion"], rv);
     if kind == "Pod" && !crate::json_at(value, &["status", "phase"]).is_null() {
@@ -144,6 +144,20 @@ fn prepare_status(value: &mut Value, old: Option<&Value>, kind: &str) -> Result<
         )?;
     }
     Ok(())
+}
+
+fn prepare_status_metadata(value: &mut Value, old: &Value, kind: &str) {
+    if kind != "Service" {
+        value["metadata"] = old["metadata"].clone();
+        return;
+    }
+    let mut metadata = old.get("metadata").cloned().unwrap_or_else(|| json!({}));
+    for field in ["labels", "annotations"] {
+        if let Some(incoming) = value.get("metadata").and_then(|meta| meta.get(field)) {
+            crate::json_set(&mut metadata, &[field], incoming.clone());
+        }
+    }
+    crate::json_set(value, &["metadata"], metadata);
 }
 
 /// # Errors

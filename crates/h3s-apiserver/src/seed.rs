@@ -293,6 +293,7 @@ async fn workload_controller_roles(api: &Api) -> Result {
             json!([
                 {"apiGroups":[""],"resources":["services"],"verbs":["get","list","watch"]},
                 {"apiGroups":[""],"resources":["pods"],"verbs":["list","watch"]},
+                {"apiGroups":[""],"resources":["endpoints"],"verbs":["get","list","watch","create","update","delete"]},
                 {"apiGroups":["discovery.k8s.io"],"resources":["endpointslices"],"verbs":["get","list","watch","create","update","delete"]}
             ]),
         ),
