@@ -374,6 +374,7 @@ fn spawn_leader_task(ctx: &BackgroundContext<'_>, shutdown: &CancellationToken) 
             node_name: ctx.node.as_ref().map(|(name, _)| name.clone()),
             servicelb: ctx.addons.servicelb,
             coredns: ctx.addons.coredns,
+            coredns_image: ctx.args.coredns_image.clone(),
             traefik: ctx
                 .addons
                 .traefik

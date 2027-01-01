@@ -17,8 +17,8 @@ use std::time::Duration;
 pub const COREDNS_ADDON_ID: &str = "system:h3s:coredns-controller";
 /// Reserved cluster DNS Service IP matching the API server reservation.
 pub const COREDNS_CLUSTER_IP: &str = "10.43.0.10";
-/// Pinned multi-arch CoreDNS container image.
-pub const COREDNS_IMAGE: &str = "registry.k8s.io/coredns/coredns:v1.11.3";
+/// Pinned multi-arch cap-free CoreDNS container image.
+pub const COREDNS_IMAGE: &str = "ghcr.io/hedronite/hedronetes-h3s/coredns:v1.11.3-nocap";
 /// Non-privileged DNS listener port satisfying the restricted-v1 pod profile.
 pub const COREDNS_PORT: i32 = 1053;
 
@@ -122,7 +122,7 @@ fn build_config_map() -> Result<ConfigMap, Error> {
     }))
 }
 
-fn build_pod_template() -> serde_json::Value {
+fn build_pod_template(image: &str) -> serde_json::Value {
     json!({
         "metadata": {"labels": {"k8s-app": SERVICE_NAME}},
         "spec": {
@@ -141,7 +141,7 @@ fn build_pod_template() -> serde_json::Value {
             ],
             "containers": [{
                 "name": NAME,
-                "image": COREDNS_IMAGE,
+                "image": image,
                 "imagePullPolicy": "IfNotPresent",
                 "args": ["-conf", "/etc/coredns/Corefile"],
                 "ports": [
@@ -164,7 +164,7 @@ fn build_pod_template() -> serde_json::Value {
 
 /// # Errors
 /// Returns serialization or API errors.
-fn build_deployment() -> Result<Deployment, Error> {
+fn build_deployment(image: &str) -> Result<Deployment, Error> {
     decode(json!({
         "apiVersion": "apps/v1",
         "kind": "Deployment",
@@ -176,7 +176,7 @@ fn build_deployment() -> Result<Deployment, Error> {
         "spec": {
             "replicas": 1,
             "selector": {"matchLabels": {"k8s-app": SERVICE_NAME}},
-            "template": build_pod_template()
+            "template": build_pod_template(image)
         }
     }))
 }
@@ -266,9 +266,9 @@ async fn ensure_rbac(client: &Client) -> Result<(), Error> {
 
 /// # Errors
 /// Returns serialization or non-`409` API errors.
-async fn ensure_workloads(client: &Client) -> Result<(), Error> {
+async fn ensure_workloads(client: &Client, image: &str) -> Result<(), Error> {
     ensure_namespaced(client, NAME, &build_config_map()?).await?;
-    ensure_namespaced(client, NAME, &build_deployment()?).await?;
+    ensure_namespaced(client, NAME, &build_deployment(image)?).await?;
     ensure_namespaced(client, SERVICE_NAME, &build_service()?).await
 }
 
@@ -276,17 +276,17 @@ async fn ensure_workloads(client: &Client) -> Result<(), Error> {
 ///
 /// # Errors
 /// Returns serialization or non-`409` Kubernetes API errors.
-pub async fn ensure_coredns(client: &Client) -> Result<(), Error> {
+pub async fn ensure_coredns(client: &Client, image: &str) -> Result<(), Error> {
     ensure_rbac(client).await?;
-    ensure_workloads(client).await
+    ensure_workloads(client, image).await
 }
 
 /// Bootstraps CoreDNS on the active leader with backoff, then idles without polling.
 ///
 /// # Errors
 /// Never returns normally under transient API failures; exits only when cancelled.
-pub async fn run_coredns_addon(client: Client) -> Result<(), Error> {
-    while ensure_coredns(&client).await.is_err() {
+pub async fn run_coredns_addon(client: Client, image: &str) -> Result<(), Error> {
+    while ensure_coredns(&client, image).await.is_err() {
         tokio::time::sleep(RETRY_BACKOFF).await;
     }
     std::future::pending::<()>().await;
@@ -408,9 +408,54 @@ mod tests {
             spec.and_then(|v| v.get("dnsPolicy")),
             Some(&json!("Default"))
         );
-        let cap_drop =
-            spec.and_then(|v| v.pointer("/containers/0/securityContext/capabilities/drop"));
-        assert_eq!(cap_drop, Some(&json!(["ALL"])));
+        assert_eq!(
+            spec.and_then(|v| v.pointer("/containers/0/image")),
+            Some(&json!(COREDNS_IMAGE)),
+            "default image"
+        );
+        assert_restricted_v1(spec);
+    }
+
+    /// # Panics
+    /// Panics if CoreDNS loses any restricted-v1 securityContext field.
+    fn assert_restricted_v1(spec: Option<&Value>) {
+        let pod = spec.and_then(|v| v.get("securityContext"));
+        let container = spec.and_then(|v| v.pointer("/containers/0/securityContext"));
+        assert_eq!(
+            pod.and_then(|v| v.get("runAsNonRoot")),
+            Some(&json!(true)),
+            "runAsNonRoot"
+        );
+        assert_eq!(
+            pod.and_then(|v| v.get("runAsUser")),
+            Some(&json!(65532)),
+            "runAsUser"
+        );
+        assert_eq!(
+            pod.and_then(|v| v.get("runAsGroup")),
+            Some(&json!(65532)),
+            "runAsGroup"
+        );
+        assert_eq!(
+            pod.and_then(|v| v.pointer("/seccompProfile/type")),
+            Some(&json!("RuntimeDefault")),
+            "seccompProfile"
+        );
+        assert_eq!(
+            container.and_then(|v| v.get("allowPrivilegeEscalation")),
+            Some(&json!(false)),
+            "allowPrivilegeEscalation"
+        );
+        assert_eq!(
+            container.and_then(|v| v.get("readOnlyRootFilesystem")),
+            Some(&json!(true)),
+            "readOnlyRootFilesystem"
+        );
+        assert_eq!(
+            container.and_then(|v| v.pointer("/capabilities/drop")),
+            Some(&json!(["ALL"])),
+            "capabilities.drop"
+        );
     }
 
     #[tokio::test]
@@ -419,7 +464,7 @@ mod tests {
     async fn ensure_coredns_creates_all_six_manifests_with_reserved_ip() {
         let api = MockApi::start().await;
         route_all(&api, 404, 201);
-        let r = ensure_coredns(&api.client).await;
+        let r = ensure_coredns(&api.client, COREDNS_IMAGE).await;
         assert!(r.is_ok(), "create ok: {r:?} reqs={:?}", api.requests());
         let reqs = api.requests();
         assert_eq!(
@@ -451,6 +496,51 @@ mod tests {
         assert_deployment_post(&reqs);
     }
 
+    #[test]
+    /// # Panics
+    /// Panics if the default CoreDNS image or pod template drifts.
+    fn coredns_image_constant_and_template_use_default_or_custom_image() {
+        assert_eq!(
+            COREDNS_IMAGE,
+            "ghcr.io/hedronite/hedronetes-h3s/coredns:v1.11.3-nocap"
+        );
+        let default = build_pod_template(COREDNS_IMAGE);
+        assert_eq!(
+            default.pointer("/spec/containers/0/image"),
+            Some(&json!(COREDNS_IMAGE)),
+            "default template image"
+        );
+        let custom = build_pod_template("registry.example.com/coredns:custom");
+        assert_eq!(
+            custom.pointer("/spec/containers/0/image"),
+            Some(&json!("registry.example.com/coredns:custom")),
+            "custom template image"
+        );
+        assert_restricted_v1(custom.get("spec"));
+    }
+
+    #[tokio::test]
+    /// # Panics
+    /// Panics if custom CoreDNS images do not reach the Deployment POST.
+    async fn ensure_coredns_propagates_custom_image_into_deployment() {
+        let api = MockApi::start().await;
+        route_all(&api, 404, 201);
+        let custom = "registry.example.com/coredns:test";
+        let result = ensure_coredns(&api.client, custom).await;
+        assert!(result.is_ok(), "custom create: {result:?}");
+        let dep = find_post(
+            &api.requests(),
+            "/apis/apps/v1/namespaces/kube-system/deployments",
+        );
+        assert_eq!(
+            dep.as_ref()
+                .and_then(|v| v.pointer("/spec/template/spec/containers/0/image")),
+            Some(&json!(custom)),
+            "custom image propagated"
+        );
+        assert_restricted_v1(dep.as_ref().and_then(|v| v.pointer("/spec/template/spec")));
+    }
+
     #[tokio::test]
     /// # Panics
     /// Panics if existing objects or `409` races fail or trigger writes.
@@ -458,7 +548,9 @@ mod tests {
         let existing = MockApi::start().await;
         route_all(&existing, 200, 201);
         assert!(
-            ensure_coredns(&existing.client).await.is_ok(),
+            ensure_coredns(&existing.client, COREDNS_IMAGE)
+                .await
+                .is_ok(),
             "existing ok"
         );
         assert!(
@@ -467,7 +559,10 @@ mod tests {
         );
         let racing = MockApi::start().await;
         route_all(&racing, 404, 409);
-        assert!(ensure_coredns(&racing.client).await.is_ok(), "409 race ok");
+        assert!(
+            ensure_coredns(&racing.client, COREDNS_IMAGE).await.is_ok(),
+            "409 race ok"
+        );
         assert!(
             racing
                 .requests()
@@ -489,13 +584,17 @@ mod tests {
             json!({"kind": "Status", "apiVersion": "v1", "status": "Failure", "code": 500}),
         );
         assert!(
-            ensure_coredns(&get_err.client).await.is_err(),
+            ensure_coredns(&get_err.client, COREDNS_IMAGE)
+                .await
+                .is_err(),
             "get 500 propagates"
         );
         let post_err = MockApi::start().await;
         route_all(&post_err, 404, 500);
         assert!(
-            ensure_coredns(&post_err.client).await.is_err(),
+            ensure_coredns(&post_err.client, COREDNS_IMAGE)
+                .await
+                .is_err(),
             "post 500 propagates"
         );
     }
@@ -506,7 +605,7 @@ mod tests {
     async fn run_coredns_addon_idles_after_bootstrap() {
         let api = MockApi::start().await;
         route_all(&api, 404, 201);
-        let task = tokio::spawn(run_coredns_addon(api.client.clone()));
+        let task = tokio::spawn(run_coredns_addon(api.client.clone(), COREDNS_IMAGE));
         assert!(
             tokio::time::timeout(Duration::from_millis(200), task)
                 .await

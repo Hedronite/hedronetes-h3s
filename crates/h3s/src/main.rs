@@ -134,6 +134,17 @@ fn parse_store(value: &str) -> Result<String, String> {
     }
 }
 
+/// # Errors
+/// Returns an error when `--coredns-image` is empty or contains whitespace.
+fn parse_coredns_image(value: &str) -> Result<String, String> {
+    if value.trim().is_empty() || value.chars().any(char::is_whitespace) {
+        return Err(
+            "--coredns-image must be a non-empty image reference without whitespace".into(),
+        );
+    }
+    Ok(value.to_owned())
+}
+
 /// Server configuration; runtime data is isolated from companion stores.
 #[derive(Debug, Args)]
 pub(crate) struct ServerArgs {
@@ -181,6 +192,9 @@ pub(crate) struct ServerArgs {
     /// Maximum supervisor node connections (1..=192).
     #[arg(long, default_value_t = 64, value_parser = clap::value_parser!(u16).range(1..=192))]
     max_nodes: u16,
+    /// CoreDNS container image used by the shipped CoreDNS add-on.
+    #[arg(long, default_value = h3s_controllers::COREDNS_IMAGE, value_parser = parse_coredns_image)]
+    coredns_image: String,
     /// Run the control plane without registering or running a local agent.
     #[arg(long)]
     disable_agent: bool,
@@ -2241,5 +2255,81 @@ mod tests {
             return;
         };
         assert_eq!(args.max_nodes, 192);
+    }
+
+    /// # Panics
+    /// Panics when `--coredns-image` defaults, parses, or rejects bad values incorrectly.
+    #[test]
+    fn coredns_image_cli_default_custom_and_rejections() {
+        let default = Multicall::try_parse_from(["h3s", "server"]);
+        assert!(default.is_ok(), "default parse: {default:?}");
+        let Ok(Multicall::H3s(H3sCli {
+            command: Command::Server(args),
+        })) = default
+        else {
+            return;
+        };
+        assert_eq!(args.coredns_image, h3s_controllers::COREDNS_IMAGE);
+        let custom = Multicall::try_parse_from([
+            "h3s",
+            "server",
+            "--coredns-image",
+            "registry.example.com/coredns:custom",
+        ]);
+        assert!(custom.is_ok(), "custom parse: {custom:?}");
+        let Ok(Multicall::H3s(H3sCli {
+            command: Command::Server(args),
+        })) = custom
+        else {
+            return;
+        };
+        assert_eq!(args.coredns_image, "registry.example.com/coredns:custom");
+        for bad in ["", "   ", "bad image"] {
+            assert!(
+                Multicall::try_parse_from(["h3s", "server", "--coredns-image", bad]).is_err(),
+                "rejected {bad:?}"
+            );
+        }
+    }
+
+    /// # Panics
+    /// Panics when server config YAML does not supply/override coredns-image.
+    #[test]
+    fn coredns_image_config_yaml_and_cli_override() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(
+            file.path(),
+            "server:\n  coredns-image: registry.example.com/coredns:yaml\n",
+        )
+        .unwrap();
+        let configured = server_args_from_yaml(file.path(), &[]);
+        assert_eq!(
+            configured.as_ref().map(|args| args.coredns_image.as_str()),
+            Some("registry.example.com/coredns:yaml"),
+            "config image"
+        );
+        let overridden = server_args_from_yaml(
+            file.path(),
+            &["--coredns-image", "registry.example.com/coredns:cli"],
+        );
+        assert_eq!(
+            overridden.as_ref().map(|args| args.coredns_image.as_str()),
+            Some("registry.example.com/coredns:cli"),
+            "CLI override"
+        );
+    }
+
+    /// # Panics
+    /// Panics when blank coredns-image values are accepted from server config YAML.
+    #[test]
+    fn coredns_image_config_yaml_rejects_blank_values() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        for value in ["\"\"", "\"   \"", ""] {
+            std::fs::write(file.path(), format!("server:\n  coredns-image: {value}\n")).unwrap();
+            assert!(
+                server_args_from_yaml(file.path(), &[]).is_none(),
+                "rejected blank config value {value:?}"
+            );
+        }
     }
 }
