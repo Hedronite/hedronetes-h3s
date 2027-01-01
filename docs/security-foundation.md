@@ -125,3 +125,65 @@ CAs are both trusted. During staged/cutover overlap, old-CA client leaves are
 still trusted by servers until `finalize` retires the old CA; new leaves are
 issued only under the new CA. The root CA private key never leaves the PKI
 bundle, and bundle writes retain private permissions via atomic persistence.
+
+## Conformance security surface (`0.19.0`)
+
+- **Virtual POST-only review endpoints (`TokenReview`, `SAR`, `SSAR`,
+  `LSAR`):** `authentication.k8s.io/v1` `TokenReview` and
+  `authorization.k8s.io/v1` `SubjectAccessReview`,
+  `SelfSubjectAccessReview`, and namespaced `LocalSubjectAccessReview` are
+  virtual API surfaces. They accept only `POST` (`405` for other methods),
+  return `201` with `metadata: {}` and a computed `status`, and are **never
+  persisted** — tests assert the storage revision is unchanged after SAR,
+  SSAR, and LSAR evaluation. `TokenReview` requires explicit RBAC on
+  `tokenreviews` `create` (`403` for unprivileged callers), strips
+  `spec.token` from responses, and returns a generic `authenticated: false`
+  status without echoing the presented token for invalid, expired, or
+  audience-mismatched tokens. `SSAR` evaluates only the authenticated caller
+  (spoofed `spec.user`/`spec.groups` are ignored), `SAR` requires explicit
+  RBAC and honors the NodeAuthorizer for node identities, and `LSAR` requires
+  namespaced create RBAC, defaults/validates the request namespace, and
+  rejects `nonResourceAttributes` (`400`) and namespace mismatches (`400`).
+- **CSR PEM validation and explicit approval — no auto-approve or signer:**
+  `certificates.k8s.io/v1` `CertificateSigningRequest` creation requires a
+  non-empty `spec.signerName`, validates `spec.usages` against the supported
+  Kubernetes usage list (usages are optional), and decodes `spec.request`
+  from base64 to UTF-8 PEM that must contain a parseable
+  `-----BEGIN CERTIFICATE REQUEST-----` block (`422` on bad base64, non-PEM,
+  or invalid/malformed request). The server sets `spec.username`/`spec.groups`
+  from the authenticated caller on create; `spec.request`, `spec.signerName`,
+  `spec.username`, and `spec.groups` are immutable on update. Creation
+  **never auto-approves or auto-signs** (status has no `Approved` condition or
+  `certificate`); `/approval` requires an existing object, requires explicit
+  RBAC, rejects contradictory `Approved` and `Denied` conditions (`422`), and
+  preserves `spec`/metadata/`status.certificate`; `/status` likewise requires
+  explicit RBAC and preserves `spec`. `h3s` does not run an automatic API CSR
+  signer.
+- **NodeAuthorizer own-node `v1/events` and Pod `deletecollection` deny:** Node
+  identities remain default-deny and are restricted to their own Node
+  boundaries. A node may `create`/`patch`/`update` namespaced core/v1 Events
+  (`events`), while reads (`get`/`list`/`watch`), deletes,
+  `deletecollection`, `events.k8s.io` events, the `events/status` subresource,
+  cluster-scope events, and non-node identities are denied. Pod
+  `deletecollection` is denied for node identities even when wildcard RBAC is
+  granted; Pod read/delete and list/watch remain scoped to related Pods and
+  the node's own `spec.nodeName` selection.
+- **Namespace `/status` PSA revalidation:** Namespace `/status` updates merge
+  incoming `metadata.labels`/`metadata.annotations` into the stored metadata,
+  copy `spec` from the stored object, preserve the incoming `resourceVersion`,
+  and re-run `admission::namespace`, so invalid
+  `pod-security.kubernetes.io/*` settings are rejected with `422` even through
+  `/status` and cannot bypass Pod Security Admission label validation. Valid
+  labels/annotations still merge; only `enforce` is enforced and
+  `restricted-v1` remains unchanged.
+- **Untouched `restricted-v1` with cap-free CoreDNS:** the Pod runtime profile
+  is unchanged and continues to refuse Pods outside `restricted-v1` (the
+  `237` Bucket A conformance failures are enforced refusals). `v0.19.0` ships
+  the default cap-free CoreDNS image
+  `ghcr.io/hedronite/hedronetes-h3s/coredns:v1.11.3-nocap` (and
+  `--coredns-image` override), whose `/coredns` binary has no file
+  capabilities or `security.capability` xattr (`getfattr`/`getcap` empty). It
+  pulls anonymously, reaches `Ready=True` under untouched `restricted-v1`
+  with zero manual xattr stripping, and resolves in-cluster DNS via
+  `10.43.0.10`. See [conformance evidence](./conformance.md) for the
+  `70 / 424` direct unproxied `v1.34.0` scorecard and failure ledger.

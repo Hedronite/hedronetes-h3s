@@ -3,6 +3,85 @@
 All notable changes to h3s are recorded here. The version is the git tag,
 the Cargo workspace version, and `h3s --version`.
 
+## [0.19.0] - 2027-01-01
+
+Conformance uplift to **70 / 424** passed, cap-free out-of-box CoreDNS,
+security review APIs, CSR approval, streaming logs/exec, and the
+conformance-oriented API surface across PRs **#133–#156**. **Not CNCF
+Certified Kubernetes; `KP-41` remains pending; not `v1.0.0`.**
+
+### Added
+
+- **Conformance foundations (#133, #134, #135, #136):** pinned protobuf
+  groups for conformance APIs; core/v1 `Event` wire format, `Table`, and field
+  selectors; `networking.k8s.io/v1` `IngressClass`; scheduler-emitted Pod
+  scheduling Events with node/scheduler RBAC grants.
+- **Collections, dry-run, metadata, and templates (#137, #138, #139, #140,
+  #141):** `DeleteCollection`; side-effect-free `dryRun=All` writes;
+  `PodTemplate`, DNS-subdomain name and Secret-key validation; scoped
+  unconditional updates, Namespace finalize/status, and Endpoints strategic
+  schema; `406` for unsupported `Table` accepts and discovery slash
+  normalization.
+- **Service convergence and streaming (#142, #143, #148, #149):** Service type
+  transitions with ledger reallocation; Service Endpoints and status
+  convergence; Pod logs over HTTP and WebSocket with full log options; v5 and
+  legacy Pod exec WebSocket framing hardening.
+- **Virtual review APIs, CSR CRUD, and approval (#144, #145, #146, #147):**
+  virtual POST-only `TokenReview`, `SubjectAccessReview`,
+  `SelfSubjectAccessReview`, and `LocalSubjectAccessReview` (zero storage
+  writes, zero token/secret echo); `certificates.k8s.io/v1`
+  `CertificateSigningRequest` CRUD/validation with base64→PEM request parsing,
+  signer/usage validation, immutable spec fields, and explicit `/approval` and
+  `/status` subresources (no auto-approve or automatic signer).
+- **Cap-free CoreDNS and out-of-box proof (#150):** default
+  `ghcr.io/hedronite/hedronetes-h3s/coredns:v1.11.3-nocap`, `--coredns-image`
+  CLI/config override, and GHCR workflow; out-of-box CoreDNS reaches
+  `Ready=True` under untouched `restricted-v1` with zero xattr stripping
+  (`getfattr`/`getcap` empty) and resolves in-cluster names via `10.43.0.10`.
+- **Conformance fixes (#151, #152, #153, #154, #155, #156):** protobuf
+  deletes, WebSocket framing, list `remainingItemCount`; strategic
+  schema/status edge cases; `LocalSubjectAccessReview`, Pod graceful delete,
+  EndpointSlice mirroring; `events.k8s.io/v1` Event support; `ServiceCIDR` and
+  `IPAddress`; DeleteCollection `409` retries, core/v1 Event `source` field
+  selector, and `events.k8s.io/v1` Event list projection into core/v1 Event
+  JSON lists with duplicate suppression.
+- **Conformance evidence (`docs/conformance.md`):** direct unproxied official
+  Kubernetes `v1.34.0` `[Conformance]` scorecard at `07f1a905`: **70 / 424
+  passed** (`62` non-serial + `8` serial; **354 failed** = `237` Bucket A
+  `restricted-v1` boundary + `50` Bucket B out-of-scope/PDB + `67` Bucket C
+  remaining safe gaps; `0` pending). Progression: `24/424` baseline →
+  `46/424` Run 1 → `66/424` Run 2 → `70/424` Run 3; `0`
+  `observeEventAfterAction` hangs, `0` API chunking panics, and live
+  `h3s-scheduler` core/v1 Events shown by `kubectl describe pod` /
+  `kubectl get events -A`.
+- **Security documentation (`docs/security-foundation.md`):** documented
+  virtual POST-only TokenReview/SAR/SSAR/LSAR boundaries, CSR PEM validation
+  with no auto-approve/signer, NodeAuthorizer own-node core/v1 Event writes
+  and Pod deletecollection deny, Namespace `/status` PSA revalidation, and
+  untouched `restricted-v1` with cap-free CoreDNS.
+
+### Changed
+
+- Workspace and internal `h3s-*` Cargo pins bumped from `0.18.0` to `0.19.0`
+  (external dependency versions unchanged in `Cargo.lock`); `h3s --version`
+  reports `h3s 0.19.0`.
+- Updated `README.md`, `SPEC.md` §16, `docs/conformance.md`,
+  `docs/security-foundation.md`, and the `k3s-parity` acceptance record with
+  the measured `v0.19.0` scorecard and honest boundaries. README hero/badge
+  layout preserved.
+
+### Known Boundaries
+
+- `h3s` is **not CNCF Certified Kubernetes**; `KP-41` remains pending and
+  `v1.0.0` is not claimed.
+- `PodDisruptionBudget` and `tetra-cli` `pod_profile_gen.rs` sync are slated
+  for `v1.0.0`; CRDs, admission webhooks, automatic CA rotation, IPv6
+  `NetworkPolicy`, Firecracker, `libkrun`, and macOS `h3s agent` remain
+  unshipped.
+- `restricted-v1` is untouched; the remaining `354` failures are explicit
+  (`237` Bucket A security-boundary refusals, `50` Bucket B out-of-scope/PDB,
+  `67` Bucket C remaining safe gaps).
+
 ## [0.18.0] - 2026-12-31
 
 Conformance honesty, manual root CA rollover CLI, runtime/HA hardening, and the
