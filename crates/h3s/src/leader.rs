@@ -61,6 +61,7 @@ pub(crate) struct LeaderConfig {
     pub(crate) node_name: Option<String>,
     pub(crate) servicelb: bool,
     pub(crate) coredns: bool,
+    pub(crate) coredns_image: String,
     pub(crate) traefik: Option<(IpAddr, u16)>,
     pub(crate) store: Arc<dyn Storage>,
     pub(crate) timing: Timing,
@@ -81,6 +82,7 @@ struct Work {
     scheduler: Client,
     servicelb: Option<Client>,
     coredns: Option<Client>,
+    coredns_image: String,
     traefik: Option<(Client, (IpAddr, u16))>,
     ca_pem: String,
     node_name: Option<String>,
@@ -652,6 +654,7 @@ async fn prepare(config: &LeaderConfig) -> Result<Work, SetupError> {
         scheduler: work.scheduler,
         servicelb: optional.servicelb,
         coredns: optional.coredns,
+        coredns_image: config.coredns_image.clone(),
         traefik: optional.traefik,
         ca_pem: config.pki.ca_pem().to_owned(),
         node_name: config.node_name.clone(),
@@ -802,8 +805,11 @@ fn spawn_addon_children(children: &mut JoinSet<()>, work: &Work, cancel: &Cancel
     }
     if let Some(client) = work.coredns.clone() {
         let token = cancel.clone();
+        let image = work.coredns_image.clone();
         children.spawn(supervise("coredns", token, move || {
-            h3s_controllers::run_coredns_addon(client.clone())
+            let client = client.clone();
+            let image = image.clone();
+            async move { h3s_controllers::run_coredns_addon(client, &image).await }
         }));
     }
     if let Some((client, bind)) = work.traefik.clone() {
@@ -1532,6 +1538,7 @@ mod tests {
             node_name: None,
             servicelb: false,
             coredns: false,
+            coredns_image: h3s_controllers::COREDNS_IMAGE.into(),
             traefik: None,
             store: Arc::new(store),
             timing: timing(120, 20),
@@ -2118,6 +2125,7 @@ mod tests {
             scheduler: client,
             servicelb: None,
             coredns: None,
+            coredns_image: h3s_controllers::COREDNS_IMAGE.into(),
             traefik: None,
             ca_pem: String::new(),
             node_name: None,
@@ -2159,6 +2167,7 @@ mod tests {
             node_name: None,
             servicelb: false,
             coredns: true,
+            coredns_image: h3s_controllers::COREDNS_IMAGE.into(),
             traefik: Some(bind),
             store: Arc::new(store),
             timing: timing(120, 20),

@@ -1092,7 +1092,7 @@ async fn assert_coredns_idempotent(s: &Server, cdns: &Client) {
     }
     let (ucode, _) = s.json(s.admin(), "PUT", cm_path, cm).await;
     assert_eq!(ucode, 200, "operator edit saved");
-    let r2 = h3s_controllers::ensure_coredns(cdns).await;
+    let r2 = h3s_controllers::ensure_coredns(cdns, h3s_controllers::COREDNS_IMAGE).await;
     assert!(r2.is_ok(), "second ensure: {r2:?}");
     let (_, after) = s.json(s.admin(), "GET", cm_path, json!({})).await;
     assert_eq!(
@@ -1140,7 +1140,7 @@ async fn coredns_addon_passes_real_admission_and_is_idempotent() {
     let Ok(dir) = tempfile::tempdir() else { return };
     let s = Server::start(dir.path()).await;
     let cdns = client(&s, h3s_controllers::COREDNS_ADDON_ID).await;
-    let res = h3s_controllers::ensure_coredns(&cdns).await;
+    let res = h3s_controllers::ensure_coredns(&cdns, h3s_controllers::COREDNS_IMAGE).await;
     assert!(res.is_ok(), "ensure ok: {res:?}");
     let svc_path = "/api/v1/namespaces/kube-system/services/kube-dns";
     let (code, svc) = s.json(s.admin(), "GET", svc_path, json!({})).await;

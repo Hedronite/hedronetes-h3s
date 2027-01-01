@@ -66,7 +66,7 @@ fn allowed_config(command: &str, key: &str) -> bool {
         return true;
     }
     let allowed = match command {
-        "server" => "store bind-address https-listen-port observability-port tls-san pki-dir write-kubeconfig cluster-cidr node-cidr-mask-size disable-agent datastore-endpoint datastore-ca-file disable traefik-http-port max-nodes",
+        "server" => "store bind-address https-listen-port observability-port tls-san pki-dir write-kubeconfig cluster-cidr node-cidr-mask-size disable-agent datastore-endpoint datastore-ca-file disable traefik-http-port max-nodes coredns-image",
         "agent" => "kubeconfig server server-ca-file node-labels token-audience",
         _ => "",
     };
