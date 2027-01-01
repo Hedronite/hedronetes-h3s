@@ -171,6 +171,10 @@ pub(crate) async fn execute(
     if [crate::authz::SAR_PATH, crate::authz::SSAR_PATH].contains(&path) {
         return crate::authz::review(api, user, path, request).await;
     }
+    if crate::authz::is_local_review_path(path) {
+        let namespace = path.split('/').nth(5).unwrap_or("");
+        return crate::authz::local_review(api, user, namespace, request).await;
+    }
     let target = parse_target(path)?;
     // `kubectl create token` and the kubelet's projected mount both reach this
     // subresource; the API is the only issuer and verifier of bound tokens.

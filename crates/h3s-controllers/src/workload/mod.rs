@@ -16,7 +16,8 @@ pub use cronjob::{
 pub use daemonset::{daemonset_once, run_daemonset_controller, DAEMONSET_CONTROLLER_ID};
 pub use deployment::{deployment_once, run_deployment_controller};
 pub use endpoints::{
-    endpoint_gc_once, endpoints_once, run_endpoint_controller, ENDPOINT_CONTROLLER_ID,
+    endpoint_gc_once, endpoints_once, mirror_endpoints_once, run_endpoint_controller,
+    ENDPOINT_CONTROLLER_ID,
 };
 use futures_util::StreamExt;
 pub use job::{job_once, run_job_controller, JOB_CONTROLLER_ID};

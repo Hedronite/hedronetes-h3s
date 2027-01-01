@@ -362,7 +362,7 @@ fn version_discovery(version: &str) -> (String, Value) {
 fn add_authorization_discovery(paths: &mut BTreeMap<String, Value>) {
     paths.insert(
         "/apis/authorization.k8s.io/v1".to_owned(),
-        json!({"apiVersion":"v1","kind":"APIResourceList","groupVersion":"authorization.k8s.io/v1","resources":[{"name":"subjectaccessreviews","singularName":"","namespaced":false,"kind":"SubjectAccessReview","verbs":["create"]},{"name":"selfsubjectaccessreviews","singularName":"","namespaced":false,"kind":"SelfSubjectAccessReview","verbs":["create"]}]}),
+        json!({"apiVersion":"v1","kind":"APIResourceList","groupVersion":"authorization.k8s.io/v1","resources":[{"name":"subjectaccessreviews","singularName":"","namespaced":false,"kind":"SubjectAccessReview","verbs":["create"]},{"name":"selfsubjectaccessreviews","singularName":"","namespaced":false,"kind":"SelfSubjectAccessReview","verbs":["create"]},{"name":"localsubjectaccessreviews","singularName":"","namespaced":true,"kind":"LocalSubjectAccessReview","verbs":["create"]}]}),
     );
 }
 
@@ -428,5 +428,24 @@ mod tests {
         assert_eq!(short_names("NetworkPolicy"), &["netpol"]);
         assert_eq!(short_names("Event"), &["ev"]);
         assert!(short_names("Job").is_empty());
+    }
+
+    /// # Panics
+    /// Panics when authorization discovery misses namespaced LocalSubjectAccessReview.
+    #[test]
+    fn authorization_discovery_advertises_local_subject_access_review() {
+        let value = discovery("/apis/authorization.k8s.io/v1").expect("authorization discovery");
+        let entry = value
+            .pointer("/resources")
+            .and_then(Value::as_array)
+            .and_then(|items| {
+                items
+                    .iter()
+                    .find(|item| item["name"] == "localsubjectaccessreviews")
+            })
+            .expect("localsubjectaccessreviews entry");
+        assert_eq!(entry["kind"], "LocalSubjectAccessReview");
+        assert_eq!(entry["namespaced"], true);
+        assert_eq!(entry["verbs"], json!(["create"]));
     }
 }

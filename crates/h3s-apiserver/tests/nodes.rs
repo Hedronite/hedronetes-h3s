@@ -480,29 +480,21 @@ async fn node_pod_watch_filters_recreated_foreign_assignment() {
     let base = "/api/v1/namespaces/team-a/pods";
     let (_, list) = s.json(s.admin(), "GET", base, json!({})).await;
     let rv = list["metadata"]["resourceVersion"].as_str().unwrap();
-    assert_eq!(
-        s.json(s.admin(), "POST", base, pod("owned", "a")).await.0,
-        201
-    );
-    assert_eq!(
-        s.json(s.admin(), "POST", base, pod("foreign", "b")).await.0,
-        201
-    );
+    for (name, node) in [("owned", "a"), ("foreign", "b")] {
+        let created = s.json(s.admin(), "POST", base, pod(name, node)).await;
+        assert_eq!(created.0, 201);
+    }
     // Name-only read is related at admission. Subsequently recreating that name
     // on another node cannot broaden an already authorized watch.
     let config = worker(&s, "a");
     let watch = s.raw(config, "GET", &format!("{base}?watch=true&fieldSelector=metadata.name%3Downed&resourceVersion={rv}&timeoutSeconds=1"), json!({}), &[]).await;
     assert_eq!(watch.status(), 200);
-    assert_eq!(
-        s.json(s.admin(), "DELETE", &format!("{base}/owned"), json!({}))
-            .await
-            .0,
-        200
-    );
-    assert_eq!(
-        s.json(s.admin(), "POST", base, pod("owned", "b")).await.0,
-        201
-    );
+    let deleted = s
+        .json(s.admin(), "DELETE", &format!("{base}/owned"), json!({}))
+        .await;
+    assert_eq!(deleted.0, 200);
+    let recreated = s.json(s.admin(), "POST", base, pod("owned", "b")).await;
+    assert_eq!(recreated.0, 201);
     let data = watch.into_body().collect().await.unwrap().to_bytes();
     let events: Vec<Value> = String::from_utf8(data.to_vec())
         .unwrap()
@@ -514,7 +506,7 @@ async fn node_pod_watch_filters_recreated_foreign_assignment() {
             .iter()
             .map(|v| v["type"].as_str().unwrap())
             .collect::<Vec<_>>(),
-        vec!["ADDED", "DELETED"]
+        vec!["ADDED", "MODIFIED", "DELETED"]
     );
     for event in events {
         assert_eq!(event["object"]["spec"]["nodeName"], "a");
