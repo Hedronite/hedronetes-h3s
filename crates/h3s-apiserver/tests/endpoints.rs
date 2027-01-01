@@ -57,7 +57,7 @@ async fn managed(s: &Server) -> Vec<Value> {
         .into_iter()
         .filter(|s| {
             s["metadata"]["labels"]["endpointslice.kubernetes.io/managed-by"]
-                == "hedronetes.io/endpointslice-controller"
+                == "endpointslice-controller.k8s.io"
         })
         .collect()
 }
@@ -344,5 +344,356 @@ async fn endpoints_strategic_merge_patch_updates_subsets_and_metadata() {
         read.pointer("/subsets/0/addresses/0/ip"),
         Some(&json!("10.0.0.2")),
         "stored address"
+    );
+}
+
+const ENDPOINTS: &str = "/api/v1/namespaces/default/endpoints";
+
+async fn endpoints(s: &Server, name: &str) -> (u16, Value) {
+    s.json(s.admin(), "GET", &format!("{ENDPOINTS}/{name}"), json!({}))
+        .await
+}
+
+/// # Panics
+/// Panics when endpoint reconciliation or garbage collection fails.
+#[expect(
+    clippy::expect_used,
+    reason = "test fixture reconciliation must succeed"
+)]
+async fn tick_named(client: &Client, name: &str) {
+    endpoints_once(client.clone(), "default", name)
+        .await
+        .expect("endpoint reconciliation");
+    endpoint_gc_once(client.clone()).await.expect("endpoint GC");
+}
+
+fn subset_for(endpoints: &Value, port: i64) -> Option<&Value> {
+    endpoints
+        .pointer("/subsets")
+        .and_then(Value::as_array)
+        .and_then(|subsets| {
+            subsets
+                .iter()
+                .find(|subset| subset.pointer("/ports/0/port") == Some(&json!(port)))
+        })
+}
+
+/// # Panics
+/// Panics when the temporary test directory cannot be created.
+#[expect(clippy::expect_used, reason = "test fixture tempdir must be created")]
+async fn server() -> (tempfile::TempDir, Server) {
+    let dir = tempfile::tempdir().expect("test tempdir must be created");
+    let s = Server::start(dir.path()).await;
+    (dir, s)
+}
+
+async fn patch(s: &Server, path: &str, kind: &str, body: Value) -> (u16, Value) {
+    s.patch(s.admin(), path, kind, body).await
+}
+
+async fn merge(s: &Server, path: &str, body: Value) -> (u16, Value) {
+    patch(s, path, "application/merge-patch+json", body).await
+}
+
+fn subset_pointer<'a>(endpoints: &'a Value, port: i64, path: &str) -> Option<&'a Value> {
+    subset_for(endpoints, port).and_then(|subset| subset.pointer(path))
+}
+
+/// # Panics
+/// Panics when selector Services do not sync matching Endpoints subsets.
+#[tokio::test]
+async fn endpoint_controller_syncs_legacy_endpoints_for_selector_services() {
+    let (_dir, s) = server().await;
+    let _svc = service(&s).await;
+    let one = pod(&s, "one", "10.42.2.11", 8080, true).await;
+    let _two = pod(&s, "two", "10.42.2.12", 9090, false).await;
+    let c = client(&s).await;
+    tick(&c).await;
+    let (code, ep) = endpoints(&s, "web").await;
+    assert_eq!(code, 200, "{ep}");
+    assert_eq!(
+        ep.pointer("/metadata/labels/endpointslice.kubernetes.io~1managed-by"),
+        Some(&json!("endpointslice-controller.k8s.io")),
+        "{ep}"
+    );
+    assert_eq!(
+        subset_pointer(&ep, 8080, "/addresses/0/ip"),
+        Some(&json!("10.42.2.11")),
+        "{ep}"
+    );
+    assert_eq!(
+        subset_pointer(&ep, 8080, "/addresses/0/targetRef/uid"),
+        one.pointer("/metadata/uid"),
+        "{ep}"
+    );
+    assert_eq!(
+        subset_pointer(&ep, 8080, "/ports/0/protocol"),
+        Some(&json!("TCP")),
+        "{ep}"
+    );
+    assert_eq!(
+        subset_pointer(&ep, 9090, "/notReadyAddresses/0/ip"),
+        Some(&json!("10.42.2.12")),
+        "{ep}"
+    );
+    assert_eq!(
+        subset_pointer(&ep, 9090, "/addresses"),
+        Some(&json!([])),
+        "{ep}"
+    );
+}
+
+/// # Panics
+/// Panics when stale addresses survive readiness or label changes.
+#[tokio::test]
+async fn endpoint_controller_clears_stale_endpoints_on_readiness_and_label_changes() {
+    let (_dir, s) = server().await;
+    let _svc = service(&s).await;
+    let pod_one = pod(&s, "one", "10.42.2.11", 8080, true).await;
+    let c = client(&s).await;
+    tick(&c).await;
+    let (_, initial) = endpoints(&s, "web").await;
+    assert_eq!(
+        subset_pointer(&initial, 8080, "/addresses/0/ip"),
+        Some(&json!("10.42.2.11")),
+        "{initial}"
+    );
+    let mut not_ready = pod_one.clone();
+    if let Some(condition) = not_ready.pointer_mut("/status/conditions/0/status") {
+        *condition = json!("False");
+    }
+    let _reported = request(&s, "PUT", &format!("{PODS}/one/status"), not_ready).await;
+    tick(&c).await;
+    let (_, stale) = endpoints(&s, "web").await;
+    assert_eq!(
+        subset_pointer(&stale, 8080, "/addresses/0/ip"),
+        None,
+        "{stale}"
+    );
+    assert_eq!(
+        subset_pointer(&stale, 8080, "/notReadyAddresses/0/ip"),
+        Some(&json!("10.42.2.11")),
+        "{stale}"
+    );
+    let path = format!("{PODS}/one");
+    let (code, relabeled) = merge(&s, &path, json!({"metadata":{"labels":{"app":"other"}}})).await;
+    assert_eq!(code, 200, "{relabeled}");
+    tick(&c).await;
+    let (_, cleared) = endpoints(&s, "web").await;
+    assert_eq!(cleared.pointer("/subsets"), Some(&json!([])), "{cleared}");
+}
+
+/// # Panics
+/// Panics when terminating Pods remain ready in Endpoints or EndpointSlices.
+#[tokio::test]
+async fn endpoint_controller_moves_terminating_pods_to_not_ready_addresses() {
+    let (_dir, s) = server().await;
+    let _svc = service(&s).await;
+    let _pod = pod(&s, "one", "10.42.2.11", 8080, true).await;
+    let path = format!("{PODS}/one");
+    let (code, held) = merge(&s, &path, json!({"metadata":{"finalizers":["test/hold"]}})).await;
+    assert_eq!(code, 200, "{held}");
+    let (code, deleting) = s.json(s.admin(), "DELETE", &path, json!({})).await;
+    assert_eq!(code, 200, "{deleting}");
+    assert!(
+        deleting.pointer("/metadata/deletionTimestamp").is_some(),
+        "{deleting}"
+    );
+    let c = client(&s).await;
+    tick(&c).await;
+    let (_, ep) = endpoints(&s, "web").await;
+    assert_eq!(
+        subset_pointer(&ep, 8080, "/addresses"),
+        Some(&json!([])),
+        "{ep}"
+    );
+    assert_eq!(
+        subset_pointer(&ep, 8080, "/notReadyAddresses/0/ip"),
+        Some(&json!("10.42.2.11")),
+        "{ep}"
+    );
+    let slices = managed(&s).await;
+    assert_eq!(
+        slices
+            .first()
+            .and_then(|slice| slice.pointer("/endpoints/0/conditions/terminating")),
+        Some(&json!(true)),
+        "{slices:?}"
+    );
+}
+
+/// # Panics
+/// Panics when selector removal or ExternalName transition leaks managed objects.
+#[tokio::test]
+async fn endpoint_controller_removes_managed_objects_on_selector_removal_and_external_name() {
+    let (_dir, s) = server().await;
+    let _svc = service(&s).await;
+    let _pod = pod(&s, "one", "10.42.2.11", 8080, true).await;
+    let c = client(&s).await;
+    tick(&c).await;
+    assert_eq!(managed(&s).await.len(), 1, "managed slice created");
+    let (code, ep) = endpoints(&s, "web").await;
+    assert_eq!(code, 200, "{ep}");
+    let path = format!("{SERVICES}/web");
+    let (code, updated) = merge(&s, &path, json!({"spec":{"selector":null}})).await;
+    assert_eq!(code, 200, "{updated}");
+    tick(&c).await;
+    let (code, gone) = endpoints(&s, "web").await;
+    assert_eq!(code, 404, "{gone}");
+    assert!(
+        managed(&s).await.is_empty(),
+        "selector removal deletes slices"
+    );
+    let ext = json!({"apiVersion":"v1","kind":"Service","metadata":{"name":"ext"},"spec":{"selector":{"app":"web"},"ports":[{"name":"http","port":80,"targetPort":"http"}]}});
+    let _created = request(&s, "POST", SERVICES, ext).await;
+    tick_named(&c, "ext").await;
+    let (code, ext_ep) = endpoints(&s, "ext").await;
+    assert_eq!(code, 200, "{ext_ep}");
+    let ext_path = format!("{SERVICES}/ext");
+    let (code, external) = merge(
+        &s,
+        &ext_path,
+        json!({"spec":{"type":"ExternalName","externalName":"example.invalid"}}),
+    )
+    .await;
+    assert_eq!(code, 200, "{external}");
+    tick_named(&c, "ext").await;
+    let (code, gone) = endpoints(&s, "ext").await;
+    assert_eq!(code, 404, "{gone}");
+    assert!(managed(&s).await.is_empty(), "ExternalName deletes slices");
+}
+
+/// # Panics
+/// Panics when selectorless or ExternalName Services lose manual Endpoints.
+#[tokio::test]
+async fn endpoint_controller_preserves_manual_endpoints_for_selectorless_and_external_name() {
+    let (_dir, s) = server().await;
+    let c = client(&s).await;
+    for (name, spec) in [
+        (
+            "manual",
+            json!({"ports":[{"name":"http","port":80,"targetPort":80}]}),
+        ),
+        (
+            "external",
+            json!({"type":"ExternalName","externalName":"example.invalid"}),
+        ),
+    ] {
+        let svc = json!({"apiVersion":"v1","kind":"Service","metadata":{"name":name},"spec":spec});
+        let _created = request(&s, "POST", SERVICES, svc).await;
+        let manual = json!({"apiVersion":"v1","kind":"Endpoints","metadata":{"name":name},"subsets":[{"addresses":[{"ip":"10.9.9.9"}],"ports":[{"name":"http","port":80,"protocol":"TCP"}]}]});
+        let _stored_manual = request(&s, "POST", ENDPOINTS, manual).await;
+        endpoints_once(c.clone(), "default", name).await.unwrap();
+        let (code, stored) = endpoints(&s, name).await;
+        assert_eq!(code, 200, "manual Endpoints preserved: {stored}");
+        assert_eq!(
+            stored.pointer("/subsets/0/addresses/0/ip"),
+            Some(&json!("10.9.9.9")),
+            "manual address for {name}: {stored}"
+        );
+        assert!(managed(&s).await.is_empty(), "no managed slices for {name}");
+    }
+}
+
+/// # Panics
+/// Panics when garbage collection leaves managed Endpoints or slices behind.
+#[tokio::test]
+async fn endpoint_gc_removes_managed_endpoints_and_slices_after_service_deletion() {
+    let (_dir, s) = server().await;
+    let svc = service(&s).await;
+    let _pod = pod(&s, "one", "10.42.2.11", 8080, true).await;
+    let c = client(&s).await;
+    tick(&c).await;
+    let (code, ep) = endpoints(&s, "web").await;
+    assert_eq!(code, 200, "{ep}");
+    remove(&s, SERVICES, &svc).await;
+    assert_eq!(
+        endpoint_gc_once(c).await.unwrap(),
+        2,
+        "slice and Endpoints collected"
+    );
+    let (code, gone) = endpoints(&s, "web").await;
+    assert_eq!(code, 404, "{gone}");
+    assert!(managed(&s).await.is_empty(), "slices collected");
+}
+
+/// # Panics
+/// Panics when Service status metadata or status preservation drifts.
+#[tokio::test]
+async fn service_status_patch_preserves_metadata_and_update_keeps_status() {
+    let (_dir, s) = server().await;
+    let body = json!({"apiVersion":"v1","kind":"Service","metadata":{"name":"status-svc"},"spec":{"type":"LoadBalancer","loadBalancerClass":"example.com/internal-vip","ports":[{"name":"http","port":80,"targetPort":80}]}});
+    let _created = request(&s, "POST", SERVICES, body).await;
+    let status_path = format!("{SERVICES}/status-svc/status");
+    let patch_body = json!({"metadata":{"annotations":{"patchedstatus":"true"}},"status":{"loadBalancer":{"ingress":[{"ip":"203.0.113.1"}]}}});
+    let (code, patched) = patch(&s, &status_path, "application/merge-patch+json", patch_body).await;
+    assert_eq!(code, 200, "{patched}");
+    assert_eq!(
+        patched.pointer("/metadata/annotations/patchedstatus"),
+        Some(&json!("true")),
+        "annotation: {patched}"
+    );
+    assert_eq!(
+        patched.pointer("/status/loadBalancer/ingress/0/ip"),
+        Some(&json!("203.0.113.1")),
+        "status: {patched}"
+    );
+    let mut updated = patched.clone();
+    if let Some(status) = updated.get_mut("status").and_then(Value::as_object_mut) {
+        status.insert("conditions".into(), json!([{"type":"StatusUpdate","status":"True","reason":"E2E","message":"Set from e2e test","lastTransitionTime":"2026-01-01T00:00:00Z"}]));
+    }
+    let (code, reported) = s.json(s.admin(), "PUT", &status_path, updated).await;
+    assert_eq!(code, 200, "{reported}");
+    assert_eq!(
+        reported.pointer("/status/conditions/0/reason"),
+        Some(&json!("E2E")),
+        "condition: {reported}"
+    );
+    assert_eq!(
+        reported.pointer("/status/loadBalancer/ingress/0/ip"),
+        Some(&json!("203.0.113.1")),
+        "loadBalancer kept: {reported}"
+    );
+    assert_eq!(
+        reported.pointer("/metadata/annotations/patchedstatus"),
+        Some(&json!("true")),
+        "annotation kept: {reported}"
+    );
+}
+
+/// # Panics
+/// Panics when a normal Service patch drops status from the status subresource.
+#[tokio::test]
+async fn service_patch_preserves_status_from_status_subresource() {
+    let (_dir, s) = server().await;
+    let body = json!({"apiVersion":"v1","kind":"Service","metadata":{"name":"status-svc"},"spec":{"type":"LoadBalancer","loadBalancerClass":"example.com/internal-vip","ports":[{"name":"http","port":80,"targetPort":80}]}});
+    let _created = request(&s, "POST", SERVICES, body).await;
+    let path = format!("{SERVICES}/status-svc");
+    let status_path = format!("{path}/status");
+    let initial = json!({"status":{"loadBalancer":{"ingress":[{"ip":"203.0.113.1"}]},"conditions":[{"type":"StatusUpdate","status":"True","reason":"E2E","message":"Set from e2e test","lastTransitionTime":"2026-01-01T00:00:00Z"}]}});
+    let (code, reported) = patch(&s, &status_path, "application/merge-patch+json", initial).await;
+    assert_eq!(code, 200, "{reported}");
+    let (code, patched) = patch(
+        &s,
+        &path,
+        "application/strategic-merge-patch+json",
+        json!({"metadata":{"labels":{"test-service":"patched"}}}),
+    )
+    .await;
+    assert_eq!(code, 200, "{patched}");
+    assert_eq!(
+        patched.pointer("/metadata/labels/test-service"),
+        Some(&json!("patched")),
+        "label: {patched}"
+    );
+    assert_eq!(
+        patched.pointer("/status/loadBalancer/ingress/0/ip"),
+        Some(&json!("203.0.113.1")),
+        "status preserved: {patched}"
+    );
+    assert_eq!(
+        patched.pointer("/status/conditions/0/reason"),
+        Some(&json!("E2E")),
+        "condition preserved: {patched}"
     );
 }

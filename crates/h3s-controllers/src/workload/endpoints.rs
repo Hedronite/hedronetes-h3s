@@ -2,7 +2,10 @@
 //! API-only reconciliation; a complete bounded snapshot precedes every write.
 use super::*;
 use futures_util::StreamExt;
-use k8s_openapi::api::{core::v1::Service, discovery::v1::EndpointSlice};
+use k8s_openapi::api::{
+    core::v1::{Endpoints, Service},
+    discovery::v1::EndpointSlice,
+};
 use kube::runtime::{watcher, WatchStreamExt};
 use sha2::{Digest, Sha256};
 type PodHealth = (bool, bool);
@@ -12,7 +15,7 @@ use std::{
 };
 
 pub const ENDPOINT_CONTROLLER_ID: &str = "system:h3s:endpointslice-controller";
-const MANAGER: &str = "hedronetes.io/endpointslice-controller";
+const MANAGER: &str = "endpointslice-controller.k8s.io";
 const MANAGED_BY: &str = "endpointslice.kubernetes.io/managed-by";
 const SERVICE_NAME: &str = "kubernetes.io/service-name";
 const SLICE_SIZE: usize = 100;
@@ -269,8 +272,22 @@ struct EndpointSnapshot {
     service: Value,
     services: Api<Service>,
     slices_api: Api<EndpointSlice>,
+    endpoints_api: Api<Endpoints>,
     pods: Vec<Value>,
     slices: Vec<Value>,
+    endpoints: Option<Value>,
+}
+/// # Errors
+async fn load_endpoints(
+    client: &Client,
+    namespace: &str,
+    name: &str,
+) -> Result<Option<Value>, Error> {
+    let api = Api::<Endpoints>::namespaced(client.clone(), namespace);
+    let Some(endpoints) = api.get_opt(name).await? else {
+        return Ok(None);
+    };
+    Ok(Some(serde_json::to_value(endpoints)?))
 }
 /// # Errors
 async fn load_snapshot(
@@ -285,12 +302,16 @@ async fn load_snapshot(
     let pods = list(&Api::<Pod>::namespaced(client.clone(), namespace)).await?;
     let slices_api = Api::<EndpointSlice>::namespaced(client.clone(), namespace);
     let slices = list(&slices_api).await?;
+    let endpoints_api = Api::<Endpoints>::namespaced(client.clone(), namespace);
+    let endpoints = load_endpoints(client, namespace, name).await?;
     Ok(Some(EndpointSnapshot {
         service,
         services,
         slices_api,
+        endpoints_api,
         pods,
         slices,
+        endpoints,
     }))
 }
 fn slice_names(desired: &[Value]) -> SliceNames<'_> {
@@ -301,6 +322,22 @@ fn slice_names(desired: &[Value]) -> SliceNames<'_> {
 }
 /// # Errors
 async fn reconcile_snapshot(snapshot: EndpointSnapshot) -> Result<(), Error> {
+    let desired_endpoints = plan_endpoints(&snapshot.service, &snapshot.pods)?;
+    if !reconcile_endpoints(
+        &snapshot.services,
+        &snapshot.endpoints_api,
+        &snapshot.service,
+        desired_endpoints.as_ref(),
+        snapshot.endpoints.as_ref(),
+    )
+    .await?
+    {
+        return Ok(());
+    }
+    reconcile_slices(snapshot).await
+}
+/// # Errors
+async fn reconcile_slices(snapshot: EndpointSnapshot) -> Result<(), Error> {
     let desired = plan(&snapshot.service, &snapshot.pods)?;
     let names = slice_names(&desired);
     if !publish_desired(
@@ -367,16 +404,55 @@ async fn delete_orphan_slice(
     .await
 }
 /// # Errors
-pub async fn endpoint_gc_once(client: Client) -> Result<ResourceCount, Error> {
+async fn delete_orphan_endpoints(
+    client: &Client,
+    namespace: &str,
+    endpoints: &Value,
+    reference: &Value,
+) -> Result<bool, Error> {
+    let service = Api::<Service>::namespaced(client.clone(), namespace)
+        .get_opt(text(reference, "name")?)
+        .await?;
+    let owner_uid = reference.get("uid").and_then(Value::as_str);
+    if service.is_some_and(|service| service.uid().as_deref() == owner_uid) {
+        return Ok(false);
+    }
+    delete(
+        &Api::<Endpoints>::namespaced(client.clone(), namespace),
+        endpoints,
+    )
+    .await
+}
+/// # Errors
+async fn gc_slices(client: &Client) -> Result<ResourceCount, Error> {
     let slices = list(&Api::<EndpointSlice>::all(client.clone())).await?;
     let mut removed = 0;
     for slice in slices {
         let Some((namespace, reference)) = gc_reference(&slice)? else {
             continue;
         };
-        removed += usize::from(delete_orphan_slice(&client, namespace, &slice, reference).await?);
+        removed += usize::from(delete_orphan_slice(client, namespace, &slice, reference).await?);
     }
     Ok(removed)
+}
+/// # Errors
+async fn gc_endpoints(client: &Client) -> Result<ResourceCount, Error> {
+    let endpoints = list(&Api::<Endpoints>::all(client.clone())).await?;
+    let mut removed = 0;
+    for object in endpoints {
+        let Some((namespace, reference)) = gc_reference(&object)? else {
+            continue;
+        };
+        removed +=
+            usize::from(delete_orphan_endpoints(client, namespace, &object, reference).await?);
+    }
+    Ok(removed)
+}
+/// # Errors
+pub async fn endpoint_gc_once(client: Client) -> Result<ResourceCount, Error> {
+    let slices = gc_slices(&client).await?;
+    let endpoints = gc_endpoints(&client).await?;
+    Ok(slices + endpoints)
 }
 
 /// # Errors
@@ -602,8 +678,8 @@ fn groups_to_slices(ctx: &SliceContext<'_>, groups: EndpointGroups) -> Result<Va
     Ok(slices)
 }
 /// # Errors
-fn empty_group(ctx: &SliceContext<'_>) -> Result<SliceSeed, Error> {
-    let ports = port_set(ctx.service, None)?;
+fn empty_group(_ctx: &SliceContext<'_>) -> Result<SliceSeed, Error> {
+    let ports: Vec<Value> = Vec::new();
     let key = serde_json::to_string(&ports)?;
     Ok((key, (ports, vec![])))
 }
@@ -658,6 +734,192 @@ fn plan(service: &Value, pods: &[Value]) -> Result<ValueList, Error> {
     Ok(desired)
 }
 
+fn endpoint_address(endpoint: &Value) -> Value {
+    let mut address =
+        json!({"ip": endpoint.pointer("/addresses/0").cloned().unwrap_or(Value::Null)});
+    for field in ["hostname", "nodeName", "targetRef"] {
+        if let Some(value) = endpoint.get(field).filter(|value| !value.is_null()) {
+            if let Some(object) = address.as_object_mut() {
+                object.insert(field.to_owned(), value.clone());
+            }
+        }
+    }
+    address
+}
+
+fn endpoints_subset(ports: &[Value], endpoints: &[Value]) -> Value {
+    let mut addresses = Vec::new();
+    let mut not_ready = Vec::new();
+    for endpoint in endpoints {
+        let address = endpoint_address(endpoint);
+        if endpoint
+            .pointer("/conditions/ready")
+            .and_then(Value::as_bool)
+            == Some(true)
+        {
+            addresses.push(address);
+        } else {
+            not_ready.push(address);
+        }
+    }
+    json!({"ports": ports, "addresses": addresses, "notReadyAddresses": not_ready})
+}
+
+/// # Errors
+fn plan_endpoints(service: &Value, pods: &[Value]) -> Result<Option<Value>, Error> {
+    if skip_plan(service) {
+        return Ok(None);
+    }
+    let (namespace, name, uid) = identity(service)?;
+    let family = families(service)?.into_iter().next().unwrap_or("IPv4");
+    let ctx = SliceContext {
+        namespace,
+        name,
+        uid,
+        family,
+        service,
+    };
+    let groups = group_pods(&ctx, pods)?;
+    let subsets: Vec<Value> = groups
+        .into_values()
+        .map(|(ports, endpoints)| endpoints_subset(&ports, &endpoints))
+        .collect();
+    Ok(Some(json!({
+        "apiVersion":"v1","kind":"Endpoints",
+        "metadata":{
+            "namespace":namespace,
+            "name":name,
+            "labels":{SERVICE_NAME:name,MANAGED_BY:MANAGER},
+            "ownerReferences":[owner(service)]
+        },
+        "subsets":subsets
+    })))
+}
+
+fn merge_endpoints(existing: &Value, desired: &Value) -> Value {
+    let mut next = existing.clone();
+    if let (Some(map), Some(subsets)) = (next.as_object_mut(), desired.get("subsets")) {
+        map.insert("subsets".into(), subsets.clone());
+    }
+    for label in [MANAGED_BY, SERVICE_NAME] {
+        if let (Some(map), Some(value)) = (
+            next.pointer_mut("/metadata/labels")
+                .and_then(Value::as_object_mut),
+            desired
+                .pointer("/metadata/labels")
+                .and_then(|labels| labels.get(label)),
+        ) {
+            map.insert(label.to_owned(), value.clone());
+        }
+    }
+    next
+}
+
+/// # Errors
+async fn create_endpoints(
+    services: &Api<Service>,
+    endpoints_api: &Api<Endpoints>,
+    service: &Value,
+    desired: &Value,
+) -> Result<bool, Error> {
+    if !unchanged(services, service).await? {
+        return Ok(false);
+    }
+    let endpoints: Endpoints = serde_json::from_value(desired.clone())?;
+    endpoints_api
+        .create(&PostParams::default(), &endpoints)
+        .await?;
+    Ok(true)
+}
+
+/// # Errors
+async fn replace_endpoints_if_changed(
+    services: &Api<Service>,
+    endpoints_api: &Api<Endpoints>,
+    service: &Value,
+    next: Value,
+    existing: &Value,
+) -> Result<bool, Error> {
+    if next == *existing {
+        return Ok(true);
+    }
+    if !unchanged(services, service).await? {
+        return Ok(false);
+    }
+    replace(endpoints_api, &next).await?;
+    Ok(true)
+}
+
+/// # Errors
+async fn update_endpoints(
+    services: &Api<Service>,
+    endpoints_api: &Api<Endpoints>,
+    service: &Value,
+    desired: &Value,
+    existing: &Value,
+) -> Result<bool, Error> {
+    if !ours(existing, service) {
+        return Ok(true);
+    }
+    replace_endpoints_if_changed(
+        services,
+        endpoints_api,
+        service,
+        merge_endpoints(existing, desired),
+        existing,
+    )
+    .await
+}
+
+/// # Errors
+async fn ensure_endpoints(
+    services: &Api<Service>,
+    endpoints_api: &Api<Endpoints>,
+    service: &Value,
+    desired: &Value,
+    existing: Option<&Value>,
+) -> Result<bool, Error> {
+    match existing {
+        Some(existing) => {
+            update_endpoints(services, endpoints_api, service, desired, existing).await
+        }
+        None => create_endpoints(services, endpoints_api, service, desired).await,
+    }
+}
+
+/// # Errors
+async fn delete_obsolete_endpoints(
+    services: &Api<Service>,
+    endpoints_api: &Api<Endpoints>,
+    service: &Value,
+    endpoints: &Value,
+) -> Result<bool, Error> {
+    if !unchanged(services, service).await? {
+        return Ok(false);
+    }
+    delete(endpoints_api, endpoints).await?;
+    Ok(true)
+}
+
+/// # Errors
+async fn reconcile_endpoints(
+    services: &Api<Service>,
+    endpoints_api: &Api<Endpoints>,
+    service: &Value,
+    desired: Option<&Value>,
+    existing: Option<&Value>,
+) -> Result<bool, Error> {
+    let Some(desired) = desired else {
+        return match existing {
+            Some(existing) if ours(existing, service) => {
+                delete_obsolete_endpoints(services, endpoints_api, service, existing).await
+            }
+            _ => Ok(true),
+        };
+    };
+    ensure_endpoints(services, endpoints_api, service, desired, existing).await
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -689,7 +951,10 @@ mod tests {
         let empty = plan(&service, &[]).unwrap();
         assert_eq!(empty.len(), 1);
         assert_eq!(empty[0]["endpoints"], json!([]));
-        assert!(empty[0]["ports"][0]["port"].is_null());
+        assert_eq!(
+            empty.first().and_then(|slice| slice.get("ports")),
+            Some(&json!([]))
+        );
         let mut changed = service.clone();
         changed["metadata"]["uid"] = json!("replacement-service");
         assert_ne!(
@@ -779,7 +1044,7 @@ mod api_tests {
             "spec":{"clusterIP":"10.43.0.5","selector":{"app":"web"},"ports":[{"name":"http","port":80,"targetPort":"http"}]}
         })
     }
-    fn ready_pod() -> Value {
+    pub(super) fn ready_pod() -> Value {
         json!({
             "apiVersion":"v1","kind":"Pod",
             "metadata":{"name":"web-1","namespace":"default","uid":"pod-uid","labels":{"app":"web"}},
@@ -867,6 +1132,7 @@ mod api_tests {
         let service = service();
         let pods = vec![ready_pod()];
         let desired = plan(&service, &pods).unwrap();
+        let desired_endpoints = plan_endpoints(&service, &pods).unwrap().unwrap();
         let slice = desired.first().unwrap_or(&Value::Null).clone();
         let slice_name = slice
             .get("metadata")
@@ -899,6 +1165,12 @@ mod api_tests {
             201,
             slice.clone(),
         );
+        api.route(
+            "POST",
+            "/api/v1/namespaces/default/endpoints",
+            201,
+            desired_endpoints.clone(),
+        );
         endpoints_once(api.client.clone(), "default", "web")
             .await
             .unwrap();
@@ -906,6 +1178,29 @@ mod api_tests {
             .requests()
             .iter()
             .any(|(method, path, _)| method == "POST" && path.ends_with("/endpointslices")));
+        assert!(api
+            .requests()
+            .iter()
+            .any(|(method, path, _)| method == "POST" && path.ends_with("/endpoints")));
+        let mut stored_endpoints = desired_endpoints.clone();
+        set_path(&mut stored_endpoints, "/metadata/uid", json!("ep-uid"));
+        set_path(
+            &mut stored_endpoints,
+            "/metadata/resourceVersion",
+            json!("5"),
+        );
+        api.route(
+            "GET",
+            "/api/v1/namespaces/default/endpoints/web",
+            200,
+            stored_endpoints.clone(),
+        );
+        api.route(
+            "PUT",
+            "/api/v1/namespaces/default/endpoints/web",
+            200,
+            stored_endpoints,
+        );
 
         let mut stale = slice.clone();
         set_path(&mut stale, "/metadata/name", json!("stale"));
@@ -968,6 +1263,10 @@ mod api_tests {
             .requests()
             .iter()
             .any(|(method, path, _)| method == "DELETE" && path.ends_with("/stale")));
+        assert!(api
+            .requests()
+            .iter()
+            .any(|(method, path, _)| method == "PUT" && path.ends_with("/endpoints/web")));
 
         let mut orphan = stale;
         set_path(&mut orphan, "/metadata/name", json!("orphan"));
@@ -1020,6 +1319,7 @@ mod api_tests {
             200,
             json!({"kind":"Status","status":"Success","code":200}),
         );
+        api.route("GET", "/api/v1/endpoints", 200, list(vec![], "7"));
         assert_eq!(endpoint_gc_once(api.client.clone()).await.unwrap(), 1);
         assert!(api
             .requests()
@@ -1070,6 +1370,7 @@ mod api_tests {
 
 #[cfg(test)]
 mod mutation_tests {
+    use super::api_tests::ready_pod;
     use super::*;
     use crate::test_support::{list, set_path, MockApi};
     use serde_json::json;
@@ -1098,6 +1399,15 @@ mod mutation_tests {
             family: "IPv4",
             service,
         }
+    }
+    fn endpoint_owned(name: &str, owner: &str, uid: &str, svc: &Value) -> Value {
+        let mut ep = slice(name, svc);
+        set_path(&mut ep, "/apiVersion", json!("v1"));
+        set_path(&mut ep, "/kind", json!("Endpoints"));
+        set_path(&mut ep, "/metadata/name", json!(name));
+        set_path(&mut ep, "/metadata/ownerReferences/0/name", json!(owner));
+        set_path(&mut ep, "/metadata/ownerReferences/0/uid", json!(uid));
+        ep
     }
 
     #[tokio::test]
@@ -1336,7 +1646,148 @@ mod mutation_tests {
         let ctx = context(&svc);
         let seed = empty_group(&ctx).unwrap();
         assert!(!seed.0.is_empty());
-        assert_eq!(seed.1 .0.len(), 1);
+        assert!(seed.1 .0.is_empty());
         assert!(seed.1 .1.is_empty());
+    }
+
+    #[test]
+    /// # Panics
+    fn plan_endpoints_builds_ready_not_ready_subsets_and_skips_non_selector() {
+        let svc = service();
+        let ready = ready_pod();
+        let mut not_ready = ready_pod();
+        set_path(&mut not_ready, "/metadata/uid", json!("pod-uid-2"));
+        set_path(&mut not_ready, "/status/podIP", json!("10.42.2.2"));
+        set_path(
+            &mut not_ready,
+            "/status/conditions/0/status",
+            json!("False"),
+        );
+        let planned = plan_endpoints(&svc, &[ready, not_ready]).unwrap().unwrap();
+        assert_eq!(planned.pointer("/kind"), Some(&json!("Endpoints")));
+        assert_eq!(planned.pointer("/subsets/0/ports/0/port"), Some(&json!(80)));
+        assert_eq!(
+            planned.pointer("/subsets/0/addresses/0/ip"),
+            Some(&json!("10.42.2.1"))
+        );
+        assert_eq!(
+            planned.pointer("/subsets/0/addresses/0/targetRef/uid"),
+            Some(&json!("pod-uid"))
+        );
+        assert_eq!(
+            planned.pointer("/subsets/0/notReadyAddresses/0/ip"),
+            Some(&json!("10.42.2.2"))
+        );
+        assert_eq!(
+            plan_endpoints(&svc, &[])
+                .unwrap()
+                .unwrap()
+                .pointer("/subsets"),
+            Some(&json!([]))
+        );
+        let mut selectorless = svc;
+        set_path(&mut selectorless, "/spec/selector", json!({}));
+        assert!(plan_endpoints(&selectorless, &[]).unwrap().is_none());
+    }
+
+    #[tokio::test]
+    /// # Panics
+    async fn reconcile_endpoints_deletes_owned_and_preserves_manual() {
+        let api = MockApi::start().await;
+        let svc = service();
+        let endpoints_api = Api::<Endpoints>::namespaced(api.client.clone(), "default");
+        let services_api = Api::<Service>::namespaced(api.client.clone(), "default");
+        let mut owned = plan_endpoints(&svc, &[ready_pod()]).unwrap().unwrap();
+        set_path(&mut owned, "/metadata/uid", json!("ep-uid"));
+        set_path(&mut owned, "/metadata/resourceVersion", json!("5"));
+        api.route(
+            "GET",
+            "/api/v1/namespaces/default/services/web",
+            200,
+            svc.clone(),
+        );
+        api.route(
+            "DELETE",
+            "/api/v1/namespaces/default/endpoints/web",
+            200,
+            json!({"kind":"Status","status":"Success","code":200}),
+        );
+        assert!(
+            reconcile_endpoints(&services_api, &endpoints_api, &svc, None, Some(&owned))
+                .await
+                .unwrap()
+        );
+        let mut manual = owned;
+        set_path(&mut manual, "/metadata/labels", json!({}));
+        assert!(
+            reconcile_endpoints(&services_api, &endpoints_api, &svc, None, Some(&manual))
+                .await
+                .unwrap()
+        );
+        let deletes = api
+            .requests()
+            .iter()
+            .filter(|(method, path, _)| method == "DELETE" && path.ends_with("/endpoints/web"))
+            .count();
+        assert_eq!(deletes, 1, "owned Endpoints deleted and manual preserved");
+    }
+
+    #[tokio::test]
+    /// # Panics
+    async fn reconcile_endpoints_skips_foreign_update() {
+        let api = MockApi::start().await;
+        let svc = service();
+        let endpoints_api = Api::<Endpoints>::namespaced(api.client.clone(), "default");
+        let services_api = Api::<Service>::namespaced(api.client.clone(), "default");
+        let desired = plan_endpoints(&svc, &[ready_pod()]).unwrap().unwrap();
+        let mut foreign = desired.clone();
+        set_path(&mut foreign, "/metadata/labels", json!({}));
+        assert!(reconcile_endpoints(
+            &services_api,
+            &endpoints_api,
+            &svc,
+            Some(&desired),
+            Some(&foreign)
+        )
+        .await
+        .unwrap());
+        assert!(api.requests().is_empty(), "foreign Endpoints untouched");
+    }
+
+    #[tokio::test]
+    /// # Panics
+    async fn endpoint_gc_removes_orphaned_endpoints_and_keeps_named_owner() {
+        let api = MockApi::start().await;
+        let svc = service();
+        let orphan = endpoint_owned("orphan", "missing", "gone", &svc);
+        let owned = endpoint_owned("ghost", "ghost", "ghost-uid", &svc);
+        api.route(
+            "GET",
+            "/apis/discovery.k8s.io/v1/endpointslices",
+            200,
+            list(vec![], "7"),
+        );
+        api.route(
+            "GET",
+            "/api/v1/endpoints",
+            200,
+            list(vec![orphan, owned], "7"),
+        );
+        api.route(
+            "GET",
+            "/api/v1/namespaces/default/services/ghost",
+            200,
+            json!({"apiVersion":"v1","kind":"Service","metadata":{"name":"ghost","namespace":"default","uid":"ghost-uid"}}),
+        );
+        api.route(
+            "DELETE",
+            "/api/v1/namespaces/default/endpoints/orphan",
+            200,
+            json!({"kind":"Status","status":"Success","code":200}),
+        );
+        assert_eq!(endpoint_gc_once(api.client.clone()).await.unwrap(), 1);
+        assert!(api.requests().iter().any(|(method, path, _)| {
+            method == "DELETE" && path.ends_with("/endpoints/orphan")
+        }));
     }
 }
