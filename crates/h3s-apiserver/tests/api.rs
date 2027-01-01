@@ -1477,3 +1477,158 @@ async fn node_deletecollection_on_pods_is_forbidden() {
         .await;
     assert_eq!(code, 403, "{body}");
 }
+
+/// # Panics
+/// Panics when PodTemplate registration, discovery, or CRUD breaks.
+#[tokio::test]
+async fn podtemplate_crud_and_discovery() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = Server::start(dir.path()).await;
+    s.namespace("team-a").await;
+    let (code, discovery) = s.json(s.admin(), "GET", "/api/v1", json!({})).await;
+    assert_eq!(code, 200, "{discovery}");
+    let entries = discovery
+        .get("resources")
+        .and_then(Value::as_array)
+        .map_or(&[][..], Vec::as_slice);
+    let entry = entries
+        .iter()
+        .find(|entry| entry.pointer("/name") == Some(&json!("podtemplates")));
+    assert_eq!(
+        entry.and_then(|v| v.pointer("/kind")),
+        Some(&json!("PodTemplate")),
+        "kind"
+    );
+    assert_eq!(
+        entry.and_then(|v| v.pointer("/namespaced")),
+        Some(&json!(true)),
+        "namespaced"
+    );
+    let base = "/api/v1/namespaces/team-a/podtemplates";
+    let template = json!({"apiVersion":"v1","kind":"PodTemplate","metadata":{"name":"simple"},"template":{"spec":{"containers":[{"name":"web","image":"example.invalid/web:v1"}]}}});
+    let (code, created) = s.json(s.admin(), "POST", base, template).await;
+    assert_eq!(code, 201, "{created}");
+    let item = format!("{base}/simple");
+    let (code, read) = s.json(s.admin(), "GET", &item, json!({})).await;
+    assert_eq!(code, 200, "{read}");
+    assert_eq!(
+        read.pointer("/metadata/name"),
+        Some(&json!("simple")),
+        "name"
+    );
+}
+
+/// # Panics
+/// Panics when PodTemplate profile isolation or unrestricted template storage breaks.
+#[tokio::test]
+async fn podtemplate_profile_isolation() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = Server::start(dir.path()).await;
+    s.namespace("team-a").await;
+    let base = "/api/v1/namespaces/team-a/podtemplates";
+    let template = json!({"apiVersion":"v1","kind":"PodTemplate","metadata":{"name":"unrestricted"},"template":{"metadata":{"labels":{"app":"web"}},"spec":{"containers":[{"name":"web","image":"example.invalid/web:v1","securityContext":{"privileged":true}}]}}});
+    let (code, created) = s.json(s.admin(), "POST", base, template).await;
+    assert_eq!(code, 201, "{created}");
+    assert_eq!(
+        created.pointer("/template/spec/containers/0/securityContext/privileged"),
+        Some(&json!(true)),
+        "template preserved unrestricted fields"
+    );
+    let pod = json!({"apiVersion":"v1","kind":"Pod","metadata":{"name":"bad-pod"},"spec":{"containers":[{"name":"web","image":"example.invalid/web:v1","securityContext":{"privileged":true}}]}});
+    let (code, rejected) = s
+        .json(s.admin(), "POST", "/api/v1/namespaces/team-a/pods", pod)
+        .await;
+    assert_eq!(code, 403, "{rejected}");
+}
+
+/// # Panics
+/// Panics when PodTemplate list pagination/chunking does not return all items.
+#[tokio::test]
+async fn podtemplate_list_chunking_returns_all_items() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = Server::start(dir.path()).await;
+    s.namespace("team-a").await;
+    let base = "/api/v1/namespaces/team-a/podtemplates";
+    for name in ["pt-a", "pt-b", "pt-c"] {
+        let body = json!({"apiVersion":"v1","kind":"PodTemplate","metadata":{"name":name},"template":{"spec":{"containers":[{"name":"c","image":"example.invalid/c:v1"}]}}});
+        let _created = create_ok(&s, base, body).await;
+    }
+    let (code, first) = s
+        .json(s.admin(), "GET", &format!("{base}?limit=2"), json!({}))
+        .await;
+    assert_eq!(code, 200, "{first}");
+    let count = first
+        .get("items")
+        .and_then(Value::as_array)
+        .map_or(0, Vec::len);
+    assert_eq!(count, 2, "first page items: {first}");
+    let token = first
+        .pointer("/metadata/continue")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    assert!(!token.is_empty(), "continue token: {first}");
+    let (code, second) = s
+        .json(
+            s.admin(),
+            "GET",
+            &format!("{base}?limit=2&continue={token}"),
+            json!({}),
+        )
+        .await;
+    assert_eq!(code, 200, "{second}");
+    let count = second
+        .get("items")
+        .and_then(Value::as_array)
+        .map_or(0, Vec::len);
+    assert_eq!(count, 1, "second page items: {second}");
+}
+
+/// # Panics
+/// Panics when an 80-character dotless Pod name is rejected.
+#[tokio::test]
+async fn dotless_long_pod_name_is_accepted() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = Server::start(dir.path()).await;
+    s.namespace("team-a").await;
+    let pod_name = "p".repeat(80);
+    let pod = restricted_pod(&pod_name, &json!({}));
+    let created = create_ok(&s, "/api/v1/namespaces/team-a/pods", pod).await;
+    assert_eq!(
+        created.pointer("/metadata/name").and_then(Value::as_str),
+        Some(pod_name.as_str()),
+        "80-char pod"
+    );
+}
+
+/// # Panics
+/// Panics when DNS subdomain name limits or generateName truncation regress.
+#[tokio::test]
+async fn dns_subdomain_names_and_generate_name_truncation() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = Server::start(dir.path()).await;
+    s.namespace("team-a").await;
+    let long = "c".repeat(80);
+    let cm =
+        json!({"apiVersion":"v1","kind":"ConfigMap","metadata":{"name":long},"data":{"value":"v"}});
+    let created = create_ok(&s, "/api/v1/namespaces/team-a/configmaps", cm).await;
+    assert_eq!(
+        created.pointer("/metadata/name").and_then(Value::as_str),
+        Some(long.as_str()),
+        "80-char configmap"
+    );
+    let ns = json!({"apiVersion":"v1","kind":"Namespace","metadata":{"name":"n".repeat(64)}});
+    let (code, rejected) = s.json(s.admin(), "POST", "/api/v1/namespaces", ns).await;
+    assert_eq!(code, 400, "{rejected}");
+    let svc = json!({"apiVersion":"v1","kind":"Service","metadata":{"name":"s".repeat(64)},"spec":{"ports":[{"port":80}]}});
+    let (code, rejected) = s
+        .json(s.admin(), "POST", "/api/v1/namespaces/team-a/services", svc)
+        .await;
+    assert_eq!(code, 400, "{rejected}");
+    let generated = json!({"apiVersion":"v1","kind":"Service","metadata":{"generateName":"g".repeat(62)},"spec":{"ports":[{"port":80}]}});
+    let created = create_ok(&s, "/api/v1/namespaces/team-a/services", generated).await;
+    let name = created
+        .pointer("/metadata/name")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    assert_eq!(name.len(), 63, "generated name length: {created}");
+}

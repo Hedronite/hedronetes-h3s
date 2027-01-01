@@ -138,6 +138,22 @@ fn prepare_status(value: &mut Value, old: Option<&Value>, kind: &str) -> Result<
 }
 
 /// # Errors
+/// Returns 422 Invalid when a ConfigMap or Secret map contains an empty key.
+fn validate_map_keys(value: &Value, kind: &str) -> Result<()> {
+    for field in ["data", "stringData"] {
+        let empty = value
+            .get(field)
+            .and_then(Value::as_object)
+            .is_some_and(|map| map.contains_key(""));
+        if empty {
+            let message = format!("{kind} {field} contains an empty key");
+            return Err(invalid(&message));
+        }
+    }
+    Ok(())
+}
+
+/// # Errors
 /// Returns an error when the operation or validation fails.
 fn prepare_kind(resource: Resource, value: &mut Value, old: Option<&Value>) -> Result<()> {
     if resource.kind == "Event" {
@@ -145,6 +161,9 @@ fn prepare_kind(resource: Resource, value: &mut Value, old: Option<&Value>) -> R
     }
     if resource.kind == "IngressClass" {
         return prepare_ingress_class(value, old);
+    }
+    if matches!(resource.kind, "ConfigMap" | "Secret") {
+        return validate_map_keys(value, resource.kind);
     }
     if matches!(
         resource.kind,

@@ -149,7 +149,7 @@ async fn get_with_accept(s: &Server, path: &str, accept: &str) -> (u16, Value) {
     )
 }
 
-fn expected_short_names() -> [(&'static str, &'static [&'static str]); 28] {
+fn expected_short_names() -> [(&'static str, &'static [&'static str]); 29] {
     [
         ("Namespace", &["ns"]),
         ("ConfigMap", &["cm"]),
@@ -179,6 +179,7 @@ fn expected_short_names() -> [(&'static str, &'static [&'static str]); 28] {
         ("RuntimeClass", &[]),
         ("Event", &["ev"]),
         ("IngressClass", &[]),
+        ("PodTemplate", &[]),
     ]
 }
 
@@ -264,6 +265,7 @@ fn other_table_fixtures() -> Vec<(&'static str, Value)> {
     let role = json!({"apiVersion":"rbac.authorization.k8s.io/v1","kind":"Role","metadata":{"name":"r1"},"rules":[{"verbs":["get"],"apiGroups":[""],"resources":["pods"]}]});
     let event = json!({"apiVersion":"v1","kind":"Event","metadata":{"name":"ev1"},"involvedObject":{"kind":"Pod","name":"pod1","uid":"u1"},"reason":"Scheduled","type":"Normal","message":"assigned to n1"});
     let ic = json!({"apiVersion":"networking.k8s.io/v1","kind":"IngressClass","metadata":{"name":"ic1"},"spec":{"controller":"k8s.io/ingress-nginx","parameters":{"apiGroup":"k8s.example.com","kind":"IngressParameters","name":"external-lb"}}});
+    let pt = json!({"apiVersion":"v1","kind":"PodTemplate","metadata":{"name":"pt1"},"template":{"metadata":{"labels":{"app":"web"}},"spec":{"containers":[{"name":"c","image":"example.invalid/c:v1"}]}}});
     vec![
         ("/api/v1/nodes", node),
         ("/api/v1/namespaces/default/configmaps", cm),
@@ -280,6 +282,7 @@ fn other_table_fixtures() -> Vec<(&'static str, Value)> {
         ),
         ("/api/v1/namespaces/default/events", event),
         ("/apis/networking.k8s.io/v1/ingressclasses", ic),
+        ("/api/v1/namespaces/default/podtemplates", pt),
     ]
 }
 
@@ -381,6 +384,11 @@ const TABLE_CASES: &[(&str, &str, &[&str])] = &[
         "/apis/networking.k8s.io/v1/ingressclasses",
         "/apis/networking.k8s.io/v1/ingressclasses/ic1",
         &["NAME", "CONTROLLER", "PARAMETERS", "AGE"],
+    ),
+    (
+        "/api/v1/namespaces/default/podtemplates",
+        "/api/v1/namespaces/default/podtemplates/pt1",
+        &["NAME", "CONTAINERS", "IMAGES", "POD LABELS"],
     ),
 ];
 

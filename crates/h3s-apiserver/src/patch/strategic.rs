@@ -770,6 +770,7 @@ mod tests {
                     | "NetworkPolicy"
                     | "Event"
                     | "IngressClass"
+                    | "PodTemplate"
             ) {
                 assert!(schemas()["roots"][resource.kind].is_null());
             } else {

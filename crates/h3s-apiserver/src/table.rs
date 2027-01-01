@@ -66,6 +66,27 @@ const POD_COLS: &[ColDef] = &[
     col("IP", "string", 1, "Pod IP address"),
     col("NODE", "string", 1, "Scheduled node name"),
 ];
+const PODTEMPLATE_COLS: &[ColDef] = &[
+    col("NAME", "string", 0, "Name of the podtemplate"),
+    col(
+        "CONTAINERS",
+        "string",
+        0,
+        "Names of each container in the template.",
+    ),
+    col(
+        "IMAGES",
+        "string",
+        0,
+        "Images referenced by each container in the template.",
+    ),
+    col(
+        "POD LABELS",
+        "string",
+        0,
+        "The labels for the pod template.",
+    ),
+];
 const NODE_COLS: &[ColDef] = &[
     col("NAME", "string", 0, "Name of the node"),
     col("STATUS", "string", 0, "Readiness and schedulability"),
@@ -268,6 +289,7 @@ const GENERIC_COLS: &[ColDef] = &[
 
 const KIND_COLUMNS: &[(&str, &[ColDef])] = &[
     ("Pod", POD_COLS),
+    ("PodTemplate", PODTEMPLATE_COLS),
     ("Node", NODE_COLS),
     ("Deployment", DEPLOY_COLS),
     ("ReplicaSet", RS_COLS),
@@ -627,6 +649,7 @@ fn generic_cells(item: &Value) -> Vec<Value> {
 type CellFn = fn(&Value) -> Vec<Value>;
 const KIND_CELLS: &[(&str, CellFn)] = &[
     ("Pod", pod_cells),
+    ("PodTemplate", podtemplate_cells),
     ("Node", node_cells),
     ("Deployment", deployment_cells),
     ("ReplicaSet", replicaset_cells),
@@ -685,6 +708,19 @@ fn pod_cells(item: &Value) -> Vec<Value> {
         age_cell(item),
         str_or(item, &["status", "podIP"], "<none>"),
         str_or(item, &["spec", "nodeName"], "<none>"),
+    ]
+}
+
+fn podtemplate_cells(item: &Value) -> Vec<Value> {
+    let containers =
+        template_container_field_csv(item, &["template", "spec", "containers"], "name");
+    let images = template_container_field_csv(item, &["template", "spec", "containers"], "image");
+    let labels = map_kv_csv(item, &["template", "metadata", "labels"], "<none>");
+    vec![
+        str_or(item, &["metadata", "name"], ""),
+        json!(containers),
+        json!(images),
+        json!(labels),
     ]
 }
 
@@ -1802,6 +1838,40 @@ mod tests {
             ingressclass_parameters(&json!({"spec": {}})),
             "<none>",
             "no parameters"
+        );
+    }
+    /// # Panics
+    /// Panics when PodTemplate table cells drift from upstream columns.
+    #[test]
+    fn podtemplate_cells_format_containers_images_and_labels() {
+        let item = json!({
+            "metadata": {"name": "tmpl"},
+            "template": {
+                "metadata": {"labels": {"app": "web", "tier": "api"}},
+                "spec": {"containers": [
+                    {"name": "web", "image": "example.invalid/web:v1"},
+                    {"name": "sidecar", "image": "example.invalid/sidecar:v1"}
+                ]}
+            }
+        });
+        let cells = podtemplate_cells(&item);
+        assert_eq!(cells.first(), Some(&json!("tmpl")), "name");
+        assert_eq!(cells.get(1), Some(&json!("web,sidecar")), "containers");
+        assert_eq!(
+            cells.get(2),
+            Some(&json!("example.invalid/web:v1,example.invalid/sidecar:v1")),
+            "images"
+        );
+        assert_eq!(cells.get(3), Some(&json!("app=web,tier=api")), "labels");
+        let empty = json!({"metadata": {"name": "empty"}, "template": {"spec": {}}});
+        let cells = podtemplate_cells(&empty);
+        assert_eq!(cells.get(1), Some(&json!("<none>")), "empty containers");
+        assert_eq!(cells.get(2), Some(&json!("<none>")), "empty images");
+        assert_eq!(cells.get(3), Some(&json!("<none>")), "empty labels");
+        assert_eq!(
+            columns_for("PodTemplate").len(),
+            PODTEMPLATE_COLS.len(),
+            "columns"
         );
     }
 }

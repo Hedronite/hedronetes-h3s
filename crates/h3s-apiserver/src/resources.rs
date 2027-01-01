@@ -4,7 +4,7 @@ use k8s_openapi::api::{
     coordination::v1::Lease,
     core::v1::{
         ConfigMap, Endpoints, Event, Namespace, Node, PersistentVolume, PersistentVolumeClaim, Pod,
-        Secret, Service, ServiceAccount,
+        PodTemplate, Secret, Service, ServiceAccount,
     },
     discovery::v1::EndpointSlice,
     networking::v1::{Ingress, IngressClass, NetworkPolicy},
@@ -62,6 +62,14 @@ pub(crate) const RESOURCES: &[Resource] = &[
         kind: "Pod",
         namespaced: true,
         convert: convert::<Pod>,
+    },
+    Resource {
+        group: "",
+        version: "v1",
+        plural: "podtemplates",
+        kind: "PodTemplate",
+        namespaced: true,
+        convert: convert::<PodTemplate>,
     },
     Resource {
         group: "",
@@ -452,8 +460,20 @@ pub(crate) fn valid_label_name(name: &str) -> bool {
         && name.as_bytes()[0].is_ascii_alphanumeric()
         && name.as_bytes()[name.len() - 1].is_ascii_alphanumeric()
 }
+const SUBDOMAIN_CHARS: &[u8] = b"abcdefghijklmnopqrstuvwxyz0123456789-";
+const SUBDOMAIN_EDGE: &[u8] = b"abcdefghijklmnopqrstuvwxyz0123456789";
+fn valid_subdomain_segment(segment: &str) -> bool {
+    let bytes = segment.as_bytes();
+    bytes.iter().all(|byte| SUBDOMAIN_CHARS.contains(byte))
+        && bytes
+            .first()
+            .is_some_and(|byte| SUBDOMAIN_EDGE.contains(byte))
+        && bytes
+            .last()
+            .is_some_and(|byte| SUBDOMAIN_EDGE.contains(byte))
+}
 pub(crate) fn valid_name(name: &str) -> bool {
-    !name.is_empty() && name.len() <= 253 && name.split('.').all(valid_label_name)
+    name.len() <= 253 && name.split('.').all(valid_subdomain_segment)
 }
 
 #[cfg(test)]
