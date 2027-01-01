@@ -1896,27 +1896,8 @@ mod tests {
     }
 
     /// # Panics
-    /// Panics when Service status condition timestamp defaulting misses or mutates other writes.
-    #[test]
-    fn service_status_condition_transition_times_default_before_validation() {
-        let service = *crate::resources::RESOURCES
-            .iter()
-            .find(|resource| resource.kind == "Service")
-            .expect("Service resource");
-        let target = |subresource| Target {
-            resource: service,
-            namespace: Some("default".into()),
-            name: Some("web".into()),
-            subresource,
-        };
-        let mut body = json!({"status":{"conditions":[
-            {"type":"A","status":"True"},
-            {"type":"B","status":"False","lastTransitionTime":null},
-            {"type":"C","status":"True","lastTransitionTime":""},
-            {"type":"D","status":"True","lastTransitionTime":"2020-01-01T00:00:00Z"},
-            "not-object"
-        ]}});
-        default_service_status_transition_times(&target(Some("status")), "update", &mut body);
+    /// Panics when defaulted status timestamp assertions fail.
+    fn assert_defaulted_status_times(body: &Value) {
         let conditions = body
             .pointer("/status/conditions")
             .and_then(Value::as_array)
@@ -1939,6 +1920,31 @@ mod tests {
             Some(&json!("2020-01-01T00:00:00Z")),
             "existing time preserved"
         );
+    }
+
+    /// # Panics
+    /// Panics when Service status condition timestamp defaulting misses or mutates other writes.
+    #[test]
+    fn service_status_condition_transition_times_default_before_validation() {
+        let service = *crate::resources::RESOURCES
+            .iter()
+            .find(|resource| resource.kind == "Service")
+            .expect("Service resource");
+        let target = |subresource| Target {
+            resource: service,
+            namespace: Some("default".into()),
+            name: Some("web".into()),
+            subresource,
+        };
+        let mut body = json!({"status":{"conditions":[
+            {"type":"A","status":"True"},
+            {"type":"B","status":"False","lastTransitionTime":null},
+            {"type":"C","status":"True","lastTransitionTime":""},
+            {"type":"D","status":"True","lastTransitionTime":"2020-01-01T00:00:00Z"},
+            "not-object"
+        ]}});
+        default_service_status_transition_times(&target(Some("status")), "update", &mut body);
+        assert_defaulted_status_times(&body);
         let mut patched = json!({"status":{"conditions":[{"type":"A","status":"True"}]}});
         default_service_status_transition_times(&target(Some("status")), "patch", &mut patched);
         assert!(patched

@@ -4298,9 +4298,9 @@ async fn delete_options_protobuf_decodes_for_empty_and_supported_versions() {
 }
 
 /// # Panics
-/// Panics when Service status condition transition timestamps fail to default before validation.
+/// Panics when Service status update fails to default missing condition transition times.
 #[tokio::test]
-async fn service_status_condition_times_default_on_update_and_patch() {
+async fn service_status_update_defaults_missing_condition_times() {
     let dir = tempfile::tempdir().unwrap();
     let s = Server::start(dir.path()).await;
     s.namespace("team-a").await;
@@ -4322,8 +4322,8 @@ async fn service_status_condition_times_default_on_update_and_patch() {
             {"type":"Existing","status":"True","lastTransitionTime":"2020-01-01T00:00:00Z"}
         ]}),
     );
-    let status_path = format!("{base}/status-default/status");
-    let (code, updated) = s.json(s.admin(), "PUT", &status_path, status).await;
+    let path = format!("{base}/status-default/status");
+    let (code, updated) = s.json(s.admin(), "PUT", &path, status).await;
     assert_eq!(code, 200, "{updated}");
     let pending = updated
         .pointer("/status/conditions/0/lastTransitionTime")
@@ -4339,10 +4339,30 @@ async fn service_status_condition_times_default_on_update_and_patch() {
         Some(&json!("2020-01-01T00:00:00Z")),
         "existing timestamp preserved"
     );
+}
+
+/// # Panics
+/// Panics when Service status patch fails to default a missing condition transition time.
+#[tokio::test]
+async fn service_status_patch_defaults_missing_condition_times() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = Server::start(dir.path()).await;
+    s.namespace("team-a").await;
+    let base = "/api/v1/namespaces/team-a/services";
+    let (code, created) = s
+        .json(
+            s.admin(),
+            "POST",
+            base,
+            json!({"apiVersion":"v1","kind":"Service","metadata":{"name":"status-default"},"spec":{"ports":[{"port":80}]}}),
+        )
+        .await;
+    assert_eq!(code, 201, "{created}");
+    let path = format!("{base}/status-default/status");
     let (code, patched) = s
         .patch(
             s.admin(),
-            &status_path,
+            &path,
             "application/merge-patch+json",
             json!({"status":{"conditions":[{"type":"Patched","status":"True"}]}}),
         )

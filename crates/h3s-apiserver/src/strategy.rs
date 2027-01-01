@@ -2153,6 +2153,24 @@ mod tests {
     }
 
     /// # Panics
+    /// Panics when status metadata merge assertions fail.
+    fn assert_status_metadata_merge(kind: &str) {
+        let old = json!({"metadata":{"labels":{"old":"1"},"annotations":{"old":"a"}}});
+        let mut value = json!({"metadata":{"labels":{"new":"2"},"annotations":{"new":"b"}}});
+        prepare_status_metadata(&mut value, &old, kind);
+        assert_eq!(
+            crate::json_at(&value, &["metadata", "labels"]),
+            &json!({"new":"2"}),
+            "{kind} status labels"
+        );
+        assert_eq!(
+            crate::json_at(&value, &["metadata", "annotations"]),
+            &json!({"new":"b"}),
+            "{kind} status annotations"
+        );
+    }
+
+    /// # Panics
     /// Panics when status metadata merge kinds or Pod freezing drift.
     #[test]
     fn status_metadata_merges_allowed_kinds_and_freezes_pod() {
@@ -2169,42 +2187,27 @@ mod tests {
             "PersistentVolumeClaim",
             "CertificateSigningRequest",
         ] {
-            let old = json!({"metadata":{"labels":{"old":"1"},"annotations":{"old":"a"}}});
-            let mut value = json!({"metadata":{"labels":{"new":"2"},"annotations":{"new":"b"}}});
-            prepare_status_metadata(&mut value, &old, kind);
-            assert_eq!(
-                crate::json_at(&value, &["metadata", "labels"]),
-                &json!({"new":"2"}),
-                "{kind} status labels"
-            );
-            assert_eq!(
-                crate::json_at(&value, &["metadata", "annotations"]),
-                &json!({"new":"b"}),
-                "{kind} status annotations"
-            );
+            assert_status_metadata_merge(kind);
         }
         let old = json!({"metadata":{"labels":{"a":"1"},"annotations":{"a":"old"}}});
-        let mut pod = json!({
-            "metadata":{"labels":{"a":"2"},"annotations":{"forged":"yes"}},
-            "status":{"phase":"Running"}
-        });
+        let mut pod = json!({"metadata":{"labels":{"a":"2"},"annotations":{"forged":"yes"}}});
         prepare_status_metadata(&mut pod, &old, "Pod");
         assert_eq!(
             crate::json_at(&pod, &["metadata", "labels"]),
             &json!({"a":"1"}),
-            "Pod status labels stay frozen"
+            "Pod labels frozen"
         );
         assert_eq!(
             crate::json_at(&pod, &["metadata", "annotations"]),
             &json!({"a":"old"}),
-            "Pod status annotations stay frozen"
+            "Pod annotations frozen"
         );
         let mut other = json!({"metadata":{"labels":{"a":"2"}}});
         prepare_status_metadata(&mut other, &old, "ConfigMap");
         assert_eq!(
             crate::json_at(&other, &["metadata", "labels"]),
             &json!({"a":"1"}),
-            "unlisted status kind stays frozen"
+            "unlisted kind frozen"
         );
     }
 }
