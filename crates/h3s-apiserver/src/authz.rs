@@ -5,11 +5,17 @@
 //! Authorization: the RBAC snapshot, then node-scoped grants for resource
 //! requests that RBAC alone does not allow.
 use crate::{key, nodes, object, resources::Target, selectors::Selection, Api, Failure, Result};
+use axum::{
+    body::Body,
+    http::{Request, StatusCode},
+    response::{IntoResponse, Response},
+    Json,
+};
 use h3s_auth::{Rbac, Request as AuthRequest, ResourceRequest, User};
 use h3s_storage::{EventKind, ListSelect, ResourceVersion, Storage, StoreKey, WatchEvent};
 use k8s_openapi::api::rbac::v1::{ClusterRole, ClusterRoleBinding, Role, RoleBinding};
 use serde::Deserialize;
-use serde_json::Value;
+use serde_json::{json, Value};
 use std::sync::{Arc, RwLock};
 
 /// Cached authorization snapshot. Reads are local Arc clones; invalidation
@@ -638,6 +644,176 @@ async fn ensure_binding_within(
             },
         )
     })
+}
+
+pub(crate) const SAR_PATH: &str = "/apis/authorization.k8s.io/v1/subjectaccessreviews";
+pub(crate) const SSAR_PATH: &str = "/apis/authorization.k8s.io/v1/selfsubjectaccessreviews";
+
+fn decision(allowed: bool) -> Value {
+    let (reason, denied) = if allowed {
+        ("allowed", false)
+    } else {
+        ("denied", true)
+    };
+    json!({"allowed": allowed, "denied": denied, "reason": reason})
+}
+
+/// # Errors
+/// Returns RBAC, decoding, or authorization failures for a review create.
+async fn authorize_subject_review(api: &Api, user: &User) -> Result<()> {
+    let target = Target {
+        resource: crate::resources::SUBJECT_ACCESS_REVIEW,
+        namespace: None,
+        name: None,
+        subresource: None,
+    };
+    let selection = Selection::parse("", "", target.resource.kind)?;
+    resource(api, user, &target, "create", selection)
+        .await
+        .map(|_| ())
+}
+
+/// # Errors
+/// Returns request body or wire decoding failures for a review create.
+async fn decode_review(request: Request<Body>) -> Result<Value> {
+    let (content_type, bytes) = crate::http::body(request).await?;
+    crate::wire::decode(&bytes, &content_type)
+}
+
+/// # Errors
+/// Returns storage errors from Pod relationship lookup.
+async fn node_related(api: &Api, node: &str, request: &ResourceRequest<'_>) -> Result<bool> {
+    let Some(definition) = crate::resources::RESOURCES.iter().find(|resource| {
+        matches!(
+            (
+                resource.group.eq(request.group),
+                resource.plural.eq(request.resource)
+            ),
+            (true, true)
+        )
+    }) else {
+        return Ok(false);
+    };
+    let target = Target {
+        resource: *definition,
+        namespace: request.namespace.map(str::to_owned),
+        name: request.name.map(str::to_owned),
+        subresource: None,
+    };
+    nodes::related(api, node, &target, request.name).await
+}
+
+/// # Errors
+/// Returns storage failures while evaluating review attributes.
+async fn resource_allowed(api: &Api, user: &User, attrs: &Value) -> Result<bool> {
+    let request = ResourceRequest {
+        verb: attrs.get("verb").and_then(Value::as_str).unwrap_or(""),
+        group: attrs.get("group").and_then(Value::as_str).unwrap_or(""),
+        resource: attrs.get("resource").and_then(Value::as_str).unwrap_or(""),
+        subresource: attrs.get("subresource").and_then(Value::as_str),
+        namespace: attrs.get("namespace").and_then(Value::as_str),
+        name: attrs.get("name").and_then(Value::as_str),
+    };
+    let rbac = api
+        .rbac_snapshot()?
+        .allows(user, &AuthRequest::Resource(request.clone()));
+    let Some(node) = user.node_name() else {
+        return Ok(rbac);
+    };
+    let related = node_related(api, node, &request).await?;
+    if h3s_auth::node_allows(user, &request, None, related) {
+        return Ok(true);
+    }
+    if matches!(
+        (request.group, request.resource, request.verb),
+        ("", "nodes", "get" | "list" | "watch")
+    ) {
+        return Ok(rbac);
+    }
+    Ok(false)
+}
+
+/// # Errors
+/// Returns storage failures while evaluating a review spec.
+async fn evaluate_spec(
+    api: &Api,
+    caller: &User,
+    self_review: bool,
+    value: &Value,
+) -> Result<Value> {
+    let spec = value.pointer("/spec").unwrap_or(&Value::Null);
+    let subject = if self_review {
+        caller.clone()
+    } else {
+        User {
+            name: spec
+                .pointer("/user")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned(),
+            groups: spec
+                .pointer("/groups")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect(),
+        }
+    };
+    let allowed = if let Some(attrs) = spec
+        .pointer("/resourceAttributes")
+        .filter(|value| value.is_object())
+    {
+        resource_allowed(api, &subject, attrs).await?
+    } else if let Some(attrs) = spec
+        .pointer("/nonResourceAttributes")
+        .filter(|value| value.is_object())
+    {
+        let snapshot = api.rbac_snapshot()?;
+        let verb = attrs.get("verb").and_then(Value::as_str).unwrap_or("");
+        let path = attrs.get("path").and_then(Value::as_str).unwrap_or("");
+        snapshot.allows(&subject, &AuthRequest::NonResource { verb, path })
+    } else {
+        false
+    };
+    Ok(decision(allowed))
+}
+
+/// # Errors
+/// Returns method, authorization, decoding, or evaluation failures.
+pub(crate) async fn review(
+    api: &Api,
+    user: &User,
+    path: &str,
+    request: Request<Body>,
+) -> Result<Response> {
+    if request.method().as_str().ne("POST") {
+        return Err(Failure::new(
+            405,
+            "MethodNotAllowed",
+            "authorization reviews support only POST",
+        ));
+    }
+    let self_review = path.eq(SSAR_PATH);
+    let kind = if self_review {
+        "SelfSubjectAccessReview"
+    } else {
+        authorize_subject_review(api, user).await?;
+        "SubjectAccessReview"
+    };
+    let value = decode_review(request).await?;
+    let status = evaluate_spec(api, user, self_review, &value).await?;
+    Ok((
+        StatusCode::CREATED,
+        Json(json!({
+            "apiVersion": "authorization.k8s.io/v1",
+            "kind": kind,
+            "metadata": {},
+            "status": status
+        })),
+    )
+        .into_response())
 }
 
 #[cfg(test)]

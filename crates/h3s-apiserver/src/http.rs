@@ -351,6 +351,13 @@ fn version_discovery(version: &str) -> (String, Value) {
     (path, value)
 }
 
+fn add_authorization_discovery(paths: &mut BTreeMap<String, Value>) {
+    paths.insert(
+        "/apis/authorization.k8s.io/v1".to_owned(),
+        json!({"apiVersion":"v1","kind":"APIResourceList","groupVersion":"authorization.k8s.io/v1","resources":[{"name":"subjectaccessreviews","singularName":"","namespaced":false,"kind":"SubjectAccessReview","verbs":["create"]},{"name":"selfsubjectaccessreviews","singularName":"","namespaced":false,"kind":"SelfSubjectAccessReview","verbs":["create"]}]}),
+    );
+}
+
 fn build_discovery() -> DiscoveryIndex {
     let mut paths = BTreeMap::new();
     paths.insert(
@@ -361,7 +368,7 @@ fn build_discovery() -> DiscoveryIndex {
         .iter()
         .map(|resource| resource.group)
         .filter(|group| !group.is_empty())
-        .chain(["authentication.k8s.io"])
+        .chain(["authentication.k8s.io", "authorization.k8s.io"])
         .collect();
     paths.insert(
         "/apis".to_owned(),
@@ -387,6 +394,7 @@ fn build_discovery() -> DiscoveryIndex {
         "/apis/authentication.k8s.io/v1".to_owned(),
         json!({"apiVersion":"v1","kind":"APIResourceList","groupVersion":"authentication.k8s.io/v1","resources":[{"name":"tokenreviews","singularName":"","namespaced":false,"kind":"TokenReview","verbs":["create"]}]}),
     );
+    add_authorization_discovery(&mut paths);
     DiscoveryIndex { paths }
 }
 

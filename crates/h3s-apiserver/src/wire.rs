@@ -60,6 +60,7 @@ const EXTENDED_PROTOBUF_GROUPS: &[(&str, &str)] = &[
     // `kubectl create token` speaks its request type in protobuf; it is a
     // request object, not a registry kind.
     ("authentication.k8s.io/v1", "authentication"),
+    ("authorization.k8s.io/v1", "authorization"),
     ("node.k8s.io/v1", "node"),
     ("batch/v1", "batch"),
     ("storage.k8s.io/v1", "storage"),
@@ -177,7 +178,12 @@ fn message_name(kind: &str, version: &str) -> Result<String> {
 fn supported_message(kind: &str, version: &str) -> bool {
     matches!(
         (kind, version),
-        ("Binding", "v1") | ("TokenRequest" | "TokenReview", "authentication.k8s.io/v1")
+        ("Binding", "v1")
+            | ("TokenRequest" | "TokenReview", "authentication.k8s.io/v1")
+            | (
+                "SubjectAccessReview" | "SelfSubjectAccessReview",
+                "authorization.k8s.io/v1"
+            )
     ) || super::resources::RESOURCES
         .iter()
         .any(|resource| resource.kind == kind && resource.api_version() == version)
