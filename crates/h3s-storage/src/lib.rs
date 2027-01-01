@@ -102,14 +102,20 @@ impl StoreKey {
     pub fn new(value: impl Into<String>) -> Result<Self> {
         let value = value.into();
         let parts: Vec<_> = value.split('/').collect();
-        if !(parts.len() == 4 || parts.len() == 5)
-            || !parts[0].is_empty()
-            || parts[1] != "registry"
-            || parts[2..].iter().any(|p| !valid_segment(p))
-        {
-            return Err(Error::Invalid(value));
+        let grouped = parts
+            .get(2)
+            .filter(|_| parts.len() == 6)
+            .is_some_and(|group| group.contains('.'));
+        let valid_len = grouped || parts.len() == 4 || parts.len() == 5;
+        let valid_prefix = parts.starts_with(&["", "registry"]);
+        let valid_segments = parts
+            .get(2..)
+            .is_some_and(|tail| tail.iter().all(|part| valid_segment(part)));
+        if valid_len && valid_prefix && valid_segments {
+            Ok(Self(value))
+        } else {
+            Err(Error::Invalid(value))
         }
-        Ok(Self(value))
     }
     pub fn as_str(&self) -> &str {
         &self.0
@@ -142,7 +148,9 @@ fn validate_prefix(prefix: &str) -> Result<()> {
     let Some(tail) = tail.strip_suffix('/') else {
         return Err(Error::Invalid(prefix.into()));
     };
-    if tail.split('/').count() > 2 || tail.split('/').any(|s| !valid_segment(s)) {
+    let segments: Vec<_> = tail.split('/').collect();
+    let grouped = segments.len() == 3 && segments.first().is_some_and(|group| group.contains('.'));
+    if !(grouped || segments.len() <= 2) || segments.iter().any(|s| !valid_segment(s)) {
         return Err(Error::Invalid(prefix.into()));
     }
     Ok(())
@@ -299,4 +307,39 @@ pub trait Storage: Send + Sync + 'static {
     async fn maintain(&self, window: ResourceVersion) -> Result<u64>;
     async fn lease_grant(&self, ttl: Duration) -> Result<Lease>;
     async fn lease_keepalive(&self, id: LeaseId) -> Result<()>;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// # Panics
+    /// Panics when group-scoped registry keys are rejected or invalid paths accepted.
+    #[test]
+    fn store_key_supports_group_prefixed_namespaced_resources() {
+        assert!(
+            StoreKey::new("/registry/events.k8s.io/events/team-a/name").is_ok(),
+            "group-prefixed namespaced key accepted"
+        );
+        assert!(
+            StoreKey::new("/registry/events.k8s.io/events/name").is_ok(),
+            "group-prefixed cluster key accepted"
+        );
+        assert!(
+            StoreKey::new("/registry/pods/test/bad/name").is_err(),
+            "ungrouped deep key rejected"
+        );
+        assert!(
+            validate_prefix("/registry/events.k8s.io/events/team-a/").is_ok(),
+            "group-prefixed namespaced prefix accepted"
+        );
+        assert!(
+            validate_prefix("/registry/events.k8s.io/events/").is_ok(),
+            "group-prefixed cluster prefix accepted"
+        );
+        assert!(
+            validate_prefix("/registry/pods/test/bad/").is_err(),
+            "ungrouped deep prefix rejected"
+        );
+    }
 }

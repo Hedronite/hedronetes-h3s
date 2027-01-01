@@ -2,7 +2,7 @@
 
 These Apache-2.0 schemas are copied unchanged from the Kubernetes `api` and `apimachinery` repositories at `v0.34.11`. Original copyright/license headers remain in every file. `sources.json` records each upstream URL and SHA-256. They define wire types, not a Go control plane or runtime dependency.
 
-The checked-in `kubernetes-v1.34.bin` descriptor was regenerated with `libprotoc 31.1` (`protoc-bin-vendored 3.2.0`). Its SHA-256 is `9acc85318e12287c662e5e296a0eaf9cfaf9927da44000185a04b217d4616265`. Runtime decoding uses prost-reflect and the descriptor; ordinary Cargo builds do not require protoc or network schema downloads.
+The checked-in `kubernetes-v1.34.bin` descriptor was regenerated with `libprotoc 31.1` (`protoc-bin-vendored 3.2.0`). Its SHA-256 is `6edce9d4939a966326c8455f57c91bee20bc17cc8da56e7a3c7ada775330eff5`. Runtime decoding uses prost-reflect and the descriptor; ordinary Cargo builds do not require protoc or network schema downloads.
 
 Regenerate from the repository root using `nix develop --option builders "" --command bash crates/h3s-apiserver/proto/regenerate.sh`. Review descriptor/hash changes and re-run wire/client integration tests whenever schemas or the generator change.
 

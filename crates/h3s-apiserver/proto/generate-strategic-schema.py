@@ -18,6 +18,7 @@ roots = {
         "Namespace", "ConfigMap", "Secret", "Pod", "Node", "Service", "ServiceAccount",
         "Endpoints", "Event", "PodTemplate", "PersistentVolume", "PersistentVolumeClaim",
     ]},
+    "events.k8s.io/Event": "io.k8s.api.events.v1.Event",
     **{kind: "io.k8s.api.apps.v1." + kind for kind in
        ["Deployment", "ReplicaSet", "DaemonSet", "StatefulSet"]},
     **{kind: "io.k8s.api.batch.v1." + kind for kind in ["Job", "CronJob"]},
