@@ -217,7 +217,13 @@ async fn stream_or_upgrade(
 ) -> Result<Response> {
     let initial = to_bytes(response.into_body(), LOG_BYTES)
         .await
-        .map_err(|_| Failure::new(502, "BadGateway", "kubelet log response failed"))?;
+        .map_err(|error| {
+            Failure::new(
+                502,
+                "BadGateway",
+                format!("kubelet log response failed: {error}"),
+            )
+        })?;
     if websocket_upgrade(&request) {
         return websocket_logs(api, target, log, follow, initial.to_vec(), request).await;
     }
@@ -244,7 +250,7 @@ async fn websocket_logs(
 ) -> Result<Response> {
     let ws = WebSocketUpgrade::from_request(request, &())
         .await
-        .map_err(|_| bad("websocket upgrade failed"))?;
+        .map_err(|error| bad(format!("websocket upgrade failed: {error}")))?;
     Ok(ws
         .protocols(["v5.channel.k8s.io", "v4.channel.k8s.io", "channel.k8s.io"])
         .on_upgrade(move |mut socket| async move {
