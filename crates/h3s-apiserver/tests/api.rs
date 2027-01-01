@@ -2916,3 +2916,256 @@ async fn token_review_expired_token_is_unauthenticated_without_echo() {
     assert_unauthenticated(&result, "expired token");
     assert_no_token_echo(&result, &token, "expired review");
 }
+
+const SAR: &str = "/apis/authorization.k8s.io/v1/subjectaccessreviews";
+const SSAR: &str = "/apis/authorization.k8s.io/v1/selfsubjectaccessreviews";
+
+fn resource_attrs(group: &str, resource: &str, namespace: &str, verb: &str, name: &str) -> Value {
+    json!({
+        "group": group, "resource": resource, "namespace": namespace,
+        "verb": verb, "name": name
+    })
+}
+
+fn review_body(kind: &str, spec: &Value) -> Value {
+    json!({"apiVersion":"authorization.k8s.io/v1","kind":kind,"spec":spec})
+}
+
+async fn post_review_path(
+    s: &Server,
+    client: rustls::ClientConfig,
+    path: &str,
+    kind: &str,
+    spec: Value,
+) -> (u16, Value) {
+    s.json(client, "POST", path, review_body(kind, &spec)).await
+}
+
+/// # Panics
+/// Panics when a review decision status field is missing or inconsistent.
+fn assert_decision(result: &Value, allowed: bool, context: &str) {
+    assert_eq!(
+        field(result, "/status/allowed"),
+        Some(&json!(allowed)),
+        "{context}: {result}"
+    );
+    assert_eq!(
+        field(result, "/status/denied"),
+        Some(&json!(!allowed)),
+        "{context}: {result}"
+    );
+    assert!(
+        field(result, "/status/reason")
+            .and_then(Value::as_str)
+            .is_some_and(|reason| !reason.is_empty()),
+        "{context}: {result}"
+    );
+}
+
+/// # Panics
+/// Panics when authorization review discovery entries drift.
+#[tokio::test]
+async fn authorization_review_discovery_lists_create_only_resources() {
+    let Some((_dir, s)) = review_server().await else {
+        return;
+    };
+    let (code, groups) = s.json(s.admin(), "GET", "/apis", json!({})).await;
+    assert_eq!(code, 200, "{groups}");
+    assert!(has_group(&groups, "authorization.k8s.io"), "{groups}");
+    assert!(!has_group(&groups, ""), "empty group leaked: {groups}");
+    let (code, group) = s
+        .json(s.admin(), "GET", "/apis/authorization.k8s.io", json!({}))
+        .await;
+    assert_eq!(code, 200, "{group}");
+    let (code, list) = s
+        .json(s.admin(), "GET", "/apis/authorization.k8s.io/v1", json!({}))
+        .await;
+    assert_eq!(code, 200, "{list}");
+    for name in ["subjectaccessreviews", "selfsubjectaccessreviews"] {
+        let entry = resource_entry(&list, name);
+        assert_eq!(
+            entry.and_then(|e| e.pointer("/verbs")),
+            Some(&json!(["create"])),
+            "{name}: {list}"
+        );
+        assert_eq!(
+            entry.and_then(|e| e.pointer("/namespaced")),
+            Some(&json!(false)),
+            "{name}: {list}"
+        );
+    }
+}
+
+/// # Panics
+/// Panics when authorization review endpoints accept non-POST methods.
+#[tokio::test]
+async fn authorization_review_rejects_non_post_methods() {
+    let Some((_dir, s)) = review_server().await else {
+        return;
+    };
+    for path in [SAR, SSAR] {
+        for method in ["GET", "DELETE"] {
+            let (code, body) = s.json(s.admin(), method, path, json!({})).await;
+            assert_eq!(code, 405, "{method} {path}: {body}");
+            assert_eq!(
+                field(&body, "/reason"),
+                Some(&json!("MethodNotAllowed")),
+                "{method} {path}: {body}"
+            );
+        }
+    }
+}
+
+/// # Panics
+/// Panics when SubjectAccessReview resource RBAC decisions are wrong.
+#[tokio::test]
+async fn subject_review_evaluates_resource_attributes_and_keeps_revision() {
+    let Some((_dir, s)) = review_server().await else {
+        return;
+    };
+    s.namespace("team-a").await;
+    seed_reader_grant(&s, "alice").await;
+    let (_, before) = s
+        .json(s.admin(), "GET", "/api/v1/namespaces", json!({}))
+        .await;
+    let allowed_attrs = resource_attrs("", "configmaps", "team-a", "get", "settings");
+    let allowed_spec = json!({"user":"alice","groups":[],"resourceAttributes":allowed_attrs});
+    let (code, result) =
+        post_review_path(&s, s.admin(), SAR, "SubjectAccessReview", allowed_spec).await;
+    assert_eq!(code, 201, "{result}");
+    assert_decision(&result, true, "allowed resource SAR");
+    let denied_attrs = resource_attrs("", "configmaps", "team-a", "delete", "settings");
+    let denied_spec = json!({"user":"alice","groups":[],"resourceAttributes":denied_attrs});
+    let (code, result) =
+        post_review_path(&s, s.admin(), SAR, "SubjectAccessReview", denied_spec).await;
+    assert_eq!(code, 201, "{result}");
+    assert_decision(&result, false, "denied resource SAR");
+    let (_, after) = s
+        .json(s.admin(), "GET", "/api/v1/namespaces", json!({}))
+        .await;
+    assert_eq!(
+        revision(&before),
+        revision(&after),
+        "SAR changed storage revision"
+    );
+}
+
+/// # Panics
+/// Panics when SubjectAccessReview non-resource RBAC decisions are wrong.
+#[tokio::test]
+async fn subject_review_evaluates_non_resource_attributes() {
+    let Some((_dir, s)) = review_server().await else {
+        return;
+    };
+    let allowed = json!({"user":"alice","groups":["system:authenticated"],"nonResourceAttributes":{"path":"/api","verb":"get"}});
+    let (code, result) = post_review_path(&s, s.admin(), SAR, "SubjectAccessReview", allowed).await;
+    assert_eq!(code, 201, "{result}");
+    assert_decision(&result, true, "allowed non-resource SAR");
+    let denied = json!({"user":"alice","groups":["system:authenticated"],"nonResourceAttributes":{"path":"/metrics","verb":"get"}});
+    let (code, result) = post_review_path(&s, s.admin(), SAR, "SubjectAccessReview", denied).await;
+    assert_eq!(code, 201, "{result}");
+    assert_decision(&result, false, "denied non-resource SAR");
+    let empty = json!({"user":"alice","groups":[]});
+    let (code, result) = post_review_path(&s, s.admin(), SAR, "SubjectAccessReview", empty).await;
+    assert_eq!(code, 201, "{result}");
+    assert_decision(&result, false, "missing attributes SAR");
+}
+
+/// # Panics
+/// Panics when NodeAuthorizer decisions for node identities are wrong.
+#[tokio::test]
+async fn subject_review_enforces_node_authorizer_for_node_identity() {
+    let Some((_dir, s)) = review_server().await else {
+        return;
+    };
+    let own = json!({"user":"system:node:worker","groups":["system:nodes","system:authenticated"],"resourceAttributes":resource_attrs("", "nodes", "", "get", "worker")});
+    let (code, result) = post_review_path(&s, s.admin(), SAR, "SubjectAccessReview", own).await;
+    assert_eq!(code, 201, "{result}");
+    assert_decision(&result, true, "node own-node SAR");
+    let foreign = json!({"user":"system:node:worker","groups":["system:nodes","system:authenticated"],"resourceAttributes":resource_attrs("", "nodes", "", "get", "other")});
+    let (code, result) = post_review_path(&s, s.admin(), SAR, "SubjectAccessReview", foreign).await;
+    assert_eq!(code, 201, "{result}");
+    assert_decision(&result, false, "node foreign-node SAR");
+    let unknown = json!({"user":"system:node:worker","groups":["system:nodes","system:authenticated"],"resourceAttributes":resource_attrs("example.com", "widgets", "default", "get", "x")});
+    let (code, result) = post_review_path(&s, s.admin(), SAR, "SubjectAccessReview", unknown).await;
+    assert_eq!(code, 201, "{result}");
+    assert_decision(&result, false, "node unknown-resource SAR");
+}
+
+/// # Panics
+/// Panics when NodeAuthorizer Pod relationship decisions are wrong.
+#[tokio::test]
+async fn subject_review_node_authorizer_allows_only_related_pods() {
+    let Some((_dir, s)) = review_server().await else {
+        return;
+    };
+    let mut pod = restricted_pod("node-pod", &json!({}));
+    if let Some(spec) = pod.get_mut("spec").and_then(Value::as_object_mut) {
+        spec.insert("nodeName".into(), json!("worker"));
+    }
+    let _created = create_ok(&s, "/api/v1/namespaces/default/pods", pod).await;
+    let groups = json!(["system:nodes", "system:authenticated"]);
+    let assigned = json!({"user":"system:node:worker","groups":groups.clone(),"resourceAttributes":resource_attrs("", "pods", "default", "get", "node-pod")});
+    let (code, result) =
+        post_review_path(&s, s.admin(), SAR, "SubjectAccessReview", assigned).await;
+    assert_eq!(code, 201, "{result}");
+    assert_decision(&result, true, "node assigned pod SAR");
+    let other = json!({"user":"system:node:worker","groups":groups,"resourceAttributes":resource_attrs("", "pods", "default", "get", "other-pod")});
+    let (code, result) = post_review_path(&s, s.admin(), SAR, "SubjectAccessReview", other).await;
+    assert_eq!(code, 201, "{result}");
+    assert_decision(&result, false, "node unassigned pod SAR");
+}
+
+/// # Panics
+/// Panics when an unprivileged caller can create a SubjectAccessReview.
+#[tokio::test]
+async fn subject_review_unprivileged_caller_is_forbidden() {
+    let Some((_dir, s)) = review_server().await else {
+        return;
+    };
+    let Ok(reviewer) = s.pki.issue_client("reviewer", None) else {
+        return;
+    };
+    let Ok(client) = s.pki.client_config(Some(&reviewer)) else {
+        return;
+    };
+    let spec = json!({"user":"alice","resourceAttributes":resource_attrs("", "configmaps", "default", "get", "settings")});
+    let (code, response) = post_review_path(&s, client, SAR, "SubjectAccessReview", spec).await;
+    assert_eq!(code, 403, "{response}");
+    assert_eq!(
+        field(&response, "/reason"),
+        Some(&json!("Forbidden")),
+        "{response}"
+    );
+}
+
+/// # Panics
+/// Panics when SelfSubjectAccessReview trusts spoofed or wrong subjects.
+#[tokio::test]
+async fn self_subject_review_evaluates_caller_and_ignores_spoofed_user() {
+    let Some((_dir, s)) = review_server().await else {
+        return;
+    };
+    let Ok(reviewer) = s.pki.issue_client("reviewer", None) else {
+        return;
+    };
+    let Ok(client) = s.pki.client_config(Some(&reviewer)) else {
+        return;
+    };
+    let spoofed = json!({"user":"system:admin","groups":["system:masters"],"resourceAttributes":resource_attrs("", "secrets", "default", "get", "any")});
+    let (code, result) =
+        post_review_path(&s, client.clone(), SSAR, "SelfSubjectAccessReview", spoofed).await;
+    assert_eq!(code, 201, "{result}");
+    assert_decision(&result, false, "spoofed SSAR must use caller");
+    let own_nonresource =
+        json!({"user":"nobody","groups":[],"nonResourceAttributes":{"path":"/api","verb":"get"}});
+    let (code, result) =
+        post_review_path(&s, client, SSAR, "SelfSubjectAccessReview", own_nonresource).await;
+    assert_eq!(code, 201, "{result}");
+    assert_decision(&result, true, "caller own non-resource permission");
+    let admin_spoof = json!({"user":"nobody","groups":[],"resourceAttributes":resource_attrs("", "secrets", "default", "get", "any")});
+    let (code, result) =
+        post_review_path(&s, s.admin(), SSAR, "SelfSubjectAccessReview", admin_spoof).await;
+    assert_eq!(code, 201, "{result}");
+    assert_decision(&result, true, "admin caller evaluated as self");
+}
