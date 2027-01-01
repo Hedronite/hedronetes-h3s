@@ -337,6 +337,20 @@ fn resource_entries(resources: &[&crate::resources::Resource]) -> Vec<Value> {
     entries
 }
 
+fn version_discovery(version: &str) -> (String, Value) {
+    let resources: Vec<_> = RESOURCES
+        .iter()
+        .filter(|resource| resource.api_version() == version)
+        .collect();
+    let path = if version.contains('/') {
+        format!("/apis/{version}")
+    } else {
+        format!("/api/{version}")
+    };
+    let value = json!({"apiVersion":"v1","kind":"APIResourceList","groupVersion":version,"resources":resource_entries(&resources)});
+    (path, value)
+}
+
 fn build_discovery() -> DiscoveryIndex {
     let mut paths = BTreeMap::new();
     paths.insert(
@@ -347,6 +361,7 @@ fn build_discovery() -> DiscoveryIndex {
         .iter()
         .map(|resource| resource.group)
         .filter(|group| !group.is_empty())
+        .chain(["authentication.k8s.io"])
         .collect();
     paths.insert(
         "/apis".to_owned(),
@@ -365,20 +380,13 @@ fn build_discovery() -> DiscoveryIndex {
     versions.sort();
     versions.dedup();
     for version in versions {
-        let resources: Vec<_> = RESOURCES
-            .iter()
-            .filter(|resource| resource.api_version() == version)
-            .collect();
-        let path = if version == "v1" {
-            "/api/v1".to_owned()
-        } else {
-            format!("/apis/{version}")
-        };
-        paths.insert(
-            path,
-            json!({"apiVersion":"v1","kind":"APIResourceList","groupVersion":version,"resources":resource_entries(&resources)}),
-        );
+        let (path, value) = version_discovery(&version);
+        paths.insert(path, value);
     }
+    paths.insert(
+        "/apis/authentication.k8s.io/v1".to_owned(),
+        json!({"apiVersion":"v1","kind":"APIResourceList","groupVersion":"authentication.k8s.io/v1","resources":[{"name":"tokenreviews","singularName":"","namespaced":false,"kind":"TokenReview","verbs":["create"]}]}),
+    );
     DiscoveryIndex { paths }
 }
 

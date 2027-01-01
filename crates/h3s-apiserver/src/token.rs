@@ -568,6 +568,98 @@ pub async fn create(
     issue_token(api, namespace, account, &value, &spec).await
 }
 
+/// Virtual TokenReview collection path; never a persisted resource.
+pub(crate) const TOKEN_REVIEW_PATH: &str = "/apis/authentication.k8s.io/v1/tokenreviews";
+
+fn audience_list(value: Option<&Value>, requested: &[String]) -> Vec<String> {
+    let audiences: Vec<String> = value
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .map(str::to_owned)
+        .collect();
+    if requested.is_empty() {
+        audiences
+    } else {
+        audiences
+            .into_iter()
+            .filter(|audience| requested.contains(audience))
+            .collect()
+    }
+}
+
+/// # Errors
+/// Returns authorization, decoding, or storage failures for a TokenReview.
+async fn authorize_token_review(api: &Api, user: &User) -> Result<()> {
+    let target = Target {
+        resource: crate::resources::TOKEN_REVIEW,
+        namespace: None,
+        name: None,
+        subresource: None,
+    };
+    let selection = Selection::parse("", "", target.resource.kind)?;
+    authz::resource(api, user, &target, "create", selection)
+        .await
+        .map(|_| ())
+}
+
+/// # Errors
+/// Returns storage failures while evaluating a TokenReview.
+async fn review_status(api: &Api, token: &str, requested: &[String]) -> Result<Value> {
+    let Ok(user) = authenticate(api, token).await else {
+        return Ok(json!({"authenticated": false, "error": "token is not valid"}));
+    };
+    let record = api
+        .store
+        .get(&record_key(token)?)
+        .await?
+        .and_then(|stored| serde_json::from_slice::<Value>(&stored.value).ok());
+    let Some(record) = record else {
+        return Ok(json!({"authenticated": false, "error": "token is not valid"}));
+    };
+    let audiences = audience_list(record.get("audiences"), requested);
+    if audiences.is_empty() {
+        return Ok(json!({"authenticated": false, "error": "token is not valid"}));
+    }
+    let uid = record.get("uid").and_then(Value::as_str).unwrap_or("");
+    Ok(json!({
+        "authenticated": true,
+        "user": {"username": user.name, "uid": uid, "groups": user.groups},
+        "audiences": audiences
+    }))
+}
+
+/// # Errors
+/// Returns method, authorization, decoding, or storage failures for TokenReview.
+pub(crate) async fn review(api: &Api, user: &User, request: Request<Body>) -> Result<Response> {
+    if request.method().as_str() != "POST" {
+        return Err(Failure::new(
+            405,
+            "MethodNotAllowed",
+            "tokenreviews supports only POST",
+        ));
+    }
+    authorize_token_review(api, user).await?;
+    let value = read_token_body(request).await?;
+    let token = value
+        .pointer("/spec/token")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let requested = audience_list(value.pointer("/spec/audiences"), &[]);
+    let status = review_status(api, token, &requested).await?;
+    Ok((
+        axum::http::StatusCode::CREATED,
+        Json(json!({
+            "apiVersion": "authentication.k8s.io/v1",
+            "kind": "TokenReview",
+            "metadata": {},
+            "status": status
+        })),
+    )
+        .into_response())
+}
+
 /// # Errors
 /// Returns an error when the operation or validation fails.
 fn validate_token_shape(token: &str) -> Result<()> {

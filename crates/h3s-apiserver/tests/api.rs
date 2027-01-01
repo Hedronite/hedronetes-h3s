@@ -2539,3 +2539,380 @@ async fn service_nodeport_update_rejects_duplicate_and_immutable_ports() {
     let (_, stored) = s.json(s.admin(), "GET", &path, json!({})).await;
     assert_eq!(spec_node_port(&stored, 0), 30099, "stored nodePort intact");
 }
+
+const TOKEN_REVIEW: &str = "/apis/authentication.k8s.io/v1/tokenreviews";
+
+async fn review_server() -> Option<(tempfile::TempDir, Server)> {
+    let dir = tempfile::tempdir().ok()?;
+    let server = Server::start(dir.path()).await;
+    Some((dir, server))
+}
+
+/// # Panics
+/// Panics when the ServiceAccount token cannot be issued.
+async fn issue_default_token(s: &Server) -> Option<String> {
+    let body = json!({"apiVersion":"authentication.k8s.io/v1","kind":"TokenRequest","spec":{"expirationSeconds":600}});
+    let (code, issued) = s
+        .json(
+            s.admin(),
+            "POST",
+            "/api/v1/namespaces/default/serviceaccounts/default/token",
+            body,
+        )
+        .await;
+    assert_eq!(code, 201, "{issued}");
+    issued
+        .pointer("/status/token")
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+}
+
+fn token_review_body(token: &str, audiences: Option<&[&str]>) -> Value {
+    let mut spec = json!({"token": token});
+    if let (Some(object), Some(audiences)) = (spec.as_object_mut(), audiences) {
+        object.insert("audiences".into(), json!(audiences));
+    }
+    json!({"apiVersion":"authentication.k8s.io/v1","kind":"TokenReview","spec":spec})
+}
+
+async fn post_review(s: &Server, client: rustls::ClientConfig, body: Value) -> (u16, Value) {
+    s.json(client, "POST", TOKEN_REVIEW, body).await
+}
+
+fn field<'a>(value: &'a Value, path: &str) -> Option<&'a Value> {
+    value.pointer(path)
+}
+
+fn revision(value: &Value) -> Option<&Value> {
+    value.pointer("/metadata/resourceVersion")
+}
+
+fn has_group(groups: &Value, name: &str) -> bool {
+    groups
+        .pointer("/groups")
+        .and_then(Value::as_array)
+        .is_some_and(|items| {
+            items
+                .iter()
+                .any(|group| group.pointer("/name") == Some(&json!(name)))
+        })
+}
+
+fn resource_entry<'a>(list: &'a Value, name: &str) -> Option<&'a Value> {
+    list.pointer("/resources")
+        .and_then(Value::as_array)
+        .and_then(|items| {
+            items
+                .iter()
+                .find(|item| item.pointer("/name") == Some(&json!(name)))
+        })
+}
+
+/// # Panics
+/// Panics when a TokenReview fails to report generic unauthenticated status.
+fn assert_unauthenticated(result: &Value, context: &str) {
+    assert_eq!(
+        field(result, "/status/authenticated"),
+        Some(&json!(false)),
+        "{context}: {result}"
+    );
+    assert_eq!(
+        field(result, "/status/error"),
+        Some(&json!("token is not valid")),
+        "{context}: {result}"
+    );
+}
+
+/// # Panics
+/// Panics when a TokenReview response echoes token material.
+fn assert_no_token_echo(result: &Value, token: &str, context: &str) {
+    let text = serde_json::to_string(result).unwrap_or_default();
+    if !token.is_empty() {
+        assert!(!text.contains(token), "{context}: {text}");
+    }
+}
+
+async fn default_account_uid(s: &Server) -> Option<String> {
+    let (_, account) = s
+        .json(
+            s.admin(),
+            "GET",
+            "/api/v1/namespaces/default/serviceaccounts/default",
+            json!({}),
+        )
+        .await;
+    account
+        .pointer("/metadata/uid")
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+}
+
+/// # Panics
+/// Panics when TokenReview identity fields are missing or wrong.
+fn assert_service_account_identity(result: &Value, uid: &str) {
+    assert_eq!(
+        field(result, "/status/authenticated"),
+        Some(&json!(true)),
+        "{result}"
+    );
+    assert_eq!(
+        field(result, "/status/user/username"),
+        Some(&json!("system:serviceaccount:default:default")),
+        "{result}"
+    );
+    assert_eq!(
+        field(result, "/status/user/uid"),
+        Some(&json!(uid)),
+        "{result}"
+    );
+    assert_eq!(
+        field(result, "/status/user/groups"),
+        Some(&json!([
+            "system:serviceaccounts",
+            "system:serviceaccounts:default",
+            "system:authenticated"
+        ])),
+        "{result}"
+    );
+    assert_eq!(
+        field(result, "/status/audiences"),
+        Some(&json!(["https://kubernetes.default.svc"])),
+        "{result}"
+    );
+}
+
+async fn expire_first_token(store: &std::sync::Arc<dyn h3s_storage::Storage>) -> bool {
+    let select = h3s_storage::ListSelect::new("/registry/h3s-bound-tokens/");
+    let Ok(list) = h3s_storage::Storage::list(store.as_ref(), select).await else {
+        return false;
+    };
+    let Some(saved) = list.items.into_iter().next() else {
+        return false;
+    };
+    let Ok(mut record) = serde_json::from_slice::<Value>(&saved.value) else {
+        return false;
+    };
+    if let Some(object) = record.as_object_mut() {
+        object.insert("expiration".into(), json!(0));
+    }
+    let Ok(bytes) = serde_json::to_vec(&record) else {
+        return false;
+    };
+    let updated = h3s_storage::StoredObject {
+        key: saved.key.clone(),
+        value: bytes,
+        revision: 0,
+    };
+    h3s_storage::Storage::update(store.as_ref(), updated, saved.revision)
+        .await
+        .is_ok()
+}
+
+/// # Panics
+/// Panics when TokenReview discovery entries drift.
+#[tokio::test]
+async fn token_review_discovery_lists_create_only_resource() {
+    let Some((_dir, s)) = review_server().await else {
+        return;
+    };
+    let (code, groups) = s.json(s.admin(), "GET", "/apis", json!({})).await;
+    assert_eq!(code, 200, "{groups}");
+    assert!(has_group(&groups, "authentication.k8s.io"), "{groups}");
+    let (code, group) = s
+        .json(s.admin(), "GET", "/apis/authentication.k8s.io", json!({}))
+        .await;
+    assert_eq!(code, 200, "{group}");
+    let (code, list) = s
+        .json(
+            s.admin(),
+            "GET",
+            "/apis/authentication.k8s.io/v1",
+            json!({}),
+        )
+        .await;
+    assert_eq!(code, 200, "{list}");
+    let entry = resource_entry(&list, "tokenreviews");
+    assert_eq!(
+        entry.and_then(|e| e.pointer("/kind")),
+        Some(&json!("TokenReview")),
+        "{list}"
+    );
+    assert_eq!(
+        entry.and_then(|e| e.pointer("/namespaced")),
+        Some(&json!(false)),
+        "{list}"
+    );
+    assert_eq!(
+        entry.and_then(|e| e.pointer("/verbs")),
+        Some(&json!(["create"])),
+        "{list}"
+    );
+}
+
+/// # Panics
+/// Panics when TokenReview accepts a non-POST method.
+#[tokio::test]
+async fn token_review_rejects_non_post_methods() {
+    let Some((_dir, s)) = review_server().await else {
+        return;
+    };
+    for method in ["GET", "PUT", "PATCH", "DELETE"] {
+        let (code, body) = s.json(s.admin(), method, TOKEN_REVIEW, json!({})).await;
+        assert_eq!(code, 405, "{method}: {body}");
+        assert_eq!(
+            field(&body, "/reason"),
+            Some(&json!("MethodNotAllowed")),
+            "{method}: {body}"
+        );
+    }
+}
+
+/// # Panics
+/// Panics when a valid ServiceAccount token is not authenticated.
+#[tokio::test]
+async fn token_review_authenticates_service_account_token() {
+    let Some((_dir, s)) = review_server().await else {
+        return;
+    };
+    let Some(token) = issue_default_token(&s).await else {
+        return;
+    };
+    let Some(uid) = default_account_uid(&s).await else {
+        return;
+    };
+    let body = token_review_body(&token, Some(&["https://kubernetes.default.svc"]));
+    let (code, result) = post_review(&s, s.admin(), body).await;
+    assert_eq!(code, 201, "{result}");
+    assert_eq!(
+        field(&result, "/kind"),
+        Some(&json!("TokenReview")),
+        "{result}"
+    );
+    assert_service_account_identity(&result, &uid);
+}
+
+/// # Panics
+/// Panics when TokenReview echoes tokens or mutates storage.
+#[tokio::test]
+async fn token_review_strips_token_and_keeps_storage_revision() {
+    let Some((_dir, s)) = review_server().await else {
+        return;
+    };
+    let Some(token) = issue_default_token(&s).await else {
+        return;
+    };
+    let (_, before) = s
+        .json(s.admin(), "GET", "/api/v1/namespaces", json!({}))
+        .await;
+    let (code, result) = post_review(&s, s.admin(), token_review_body(&token, None)).await;
+    assert_eq!(code, 201, "{result}");
+    assert!(field(&result, "/spec/token").is_none(), "{result}");
+    assert_no_token_echo(&result, &token, "valid review");
+    let (_, after) = s
+        .json(s.admin(), "GET", "/api/v1/namespaces", json!({}))
+        .await;
+    assert_eq!(
+        revision(&before),
+        revision(&after),
+        "TokenReview changed storage revision"
+    );
+}
+
+/// # Panics
+/// Panics when invalid tokens are accepted or echoed.
+#[tokio::test]
+async fn token_review_rejects_invalid_tokens_without_echo() {
+    let Some((_dir, s)) = review_server().await else {
+        return;
+    };
+    let invalid = "0123456789abcdef0123456789abcdef";
+    let (_, before) = s
+        .json(s.admin(), "GET", "/api/v1/namespaces", json!({}))
+        .await;
+    for presented in ["", "short", invalid] {
+        let (code, result) = post_review(&s, s.admin(), token_review_body(presented, None)).await;
+        assert_eq!(code, 201, "{presented}: {result}");
+        assert_unauthenticated(&result, presented);
+        assert_no_token_echo(&result, presented, "invalid review");
+    }
+    let (_, after) = s
+        .json(s.admin(), "GET", "/api/v1/namespaces", json!({}))
+        .await;
+    assert_eq!(
+        revision(&before),
+        revision(&after),
+        "invalid review changed storage revision"
+    );
+}
+
+/// # Panics
+/// Panics when audience mismatches are authenticated or echoed.
+#[tokio::test]
+async fn token_review_rejects_audience_mismatch_without_echo() {
+    let Some((_dir, s)) = review_server().await else {
+        return;
+    };
+    let Some(token) = issue_default_token(&s).await else {
+        return;
+    };
+    let body = token_review_body(&token, Some(&["other-audience"]));
+    let (code, result) = post_review(&s, s.admin(), body).await;
+    assert_eq!(code, 201, "{result}");
+    assert_unauthenticated(&result, "audience mismatch");
+    assert_no_token_echo(&result, &token, "audience mismatch");
+}
+
+/// # Panics
+/// Panics when an unprivileged caller can invoke TokenReview.
+#[tokio::test]
+async fn token_review_unprivileged_caller_is_forbidden() {
+    let Some((_dir, s)) = review_server().await else {
+        return;
+    };
+    let Some(token) = issue_default_token(&s).await else {
+        return;
+    };
+    let Ok(reviewer) = s.pki.issue_client("reviewer", None) else {
+        return;
+    };
+    let Ok(client) = s.pki.client_config(Some(&reviewer)) else {
+        return;
+    };
+    let body = token_review_body(&token, None);
+    let (code, response) = post_review(&s, client, body).await;
+    assert_eq!(code, 403, "{response}");
+    assert_eq!(
+        field(&response, "/reason"),
+        Some(&json!("Forbidden")),
+        "{response}"
+    );
+    assert_no_token_echo(&response, &token, "forbidden review");
+}
+
+/// # Panics
+/// Panics when an expired bound token is accepted or echoed.
+#[tokio::test]
+async fn token_review_expired_token_is_unauthenticated_without_echo() {
+    let Ok(dir) = tempfile::tempdir() else {
+        return;
+    };
+    let Some((pki, store)) = common::shared_registry(dir.path()).await else {
+        return;
+    };
+    let s = Server::start_with_store(
+        std::sync::Arc::clone(&pki),
+        std::sync::Arc::clone(&store),
+        None,
+    )
+    .await;
+    let Some(token) = issue_default_token(&s).await else {
+        return;
+    };
+    if !expire_first_token(&store).await {
+        return;
+    }
+    let (code, result) = post_review(&s, s.admin(), token_review_body(&token, None)).await;
+    assert_eq!(code, 201, "{result}");
+    assert_unauthenticated(&result, "expired token");
+    assert_no_token_echo(&result, &token, "expired review");
+}

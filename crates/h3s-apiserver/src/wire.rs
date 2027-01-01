@@ -177,7 +177,7 @@ fn message_name(kind: &str, version: &str) -> Result<String> {
 fn supported_message(kind: &str, version: &str) -> bool {
     matches!(
         (kind, version),
-        ("Binding", "v1") | ("TokenRequest", "authentication.k8s.io/v1")
+        ("Binding", "v1") | ("TokenRequest" | "TokenReview", "authentication.k8s.io/v1")
     ) || super::resources::RESOURCES
         .iter()
         .any(|resource| resource.kind == kind && resource.api_version() == version)
