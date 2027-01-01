@@ -99,6 +99,9 @@ fn prepare_non_status(resource: &Resource, value: &mut Value, old: Option<&Value
             })
             .unwrap_or_else(|| status_default(resource.kind));
     }
+    if resource.kind == "Service" {
+        super::services::normalize_transition(value, old);
+    }
     prepare_kind(*resource, value, old)?;
     check_existing(value, old, resource.kind)?;
     update_generation(*resource, value, old)
@@ -1308,7 +1311,7 @@ fn service_policy(spec: &mut Value) -> Result<()> {
 /// # Errors
 /// Returns an error when the operation or validation fails.
 fn validate_service_ports(spec: &mut Value) -> Result<()> {
-    let node_port_type = spec["type"] == "NodePort";
+    let node_port_type = matches!(spec["type"].as_str(), Some("NodePort" | "LoadBalancer"));
     let ports = spec
         .get_mut("ports")
         .and_then(Value::as_array_mut)

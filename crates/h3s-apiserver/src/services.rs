@@ -545,7 +545,7 @@ fn plan_create(
     if service_kind(spec) == "ExternalName" {
         return external_name_plan(spec);
     }
-    let node_port = service_kind(spec) == "NodePort";
+    let node_port = matches!(service_kind(spec), "NodePort" | "LoadBalancer");
     allocate_cluster_ip(spec, used_ips, kubernetes_service)?;
     let ports = node_ports_for(spec, node_port, used_ports)?;
     Ok(reservation_for_spec(spec, ports))
@@ -574,31 +574,94 @@ fn preserve_fields(spec: &mut Value, old_spec: &Value) -> Result<()> {
     Ok(())
 }
 
-/// Reject Service type transitions and preserve immutable IP fields.
-///
-/// # Errors
-/// Returns a validation failure for a type transition or changed IP field.
-fn preserve_immutable(spec: &mut Value, old_spec: &Value) -> Result<()> {
-    if service_kind(spec) != service_kind(old_spec) {
-        return Err(invalid("Service type transitions are not yet supported"));
+/// Remove nodePort from each spec port when the Service type no longer allocates them.
+pub(crate) fn strip_node_ports(spec: &mut Value) {
+    if let Some(ports) = spec.get_mut("ports").and_then(Value::as_array_mut) {
+        for port in ports {
+            if let Some(object) = port.as_object_mut() {
+                object.remove("nodePort");
+            }
+        }
     }
-    preserve_fields(spec, old_spec)
 }
 
-/// Plan allocation for an existing Service update.
+/// Strip nodePort fields when an update moves a node-port Service to ClusterIP.
+pub(crate) fn normalize_transition(value: &mut Value, old: Option<&Value>) {
+    let old_kind = old
+        .and_then(|object| object.pointer("/spec/type"))
+        .and_then(Value::as_str);
+    if !matches!(old_kind, Some("NodePort" | "LoadBalancer")) {
+        return;
+    }
+    let new_kind = value
+        .pointer("/spec/type")
+        .and_then(Value::as_str)
+        .unwrap_or("ClusterIP");
+    if new_kind != "ClusterIP" {
+        return;
+    }
+    if let Some(spec) = value.get_mut("spec") {
+        strip_node_ports(spec);
+    }
+}
+
+/// Finish an update whose target type is ExternalName.
+///
+/// # Errors
+/// Returns a validation failure when an ExternalName update changes IP fields.
+fn external_update(spec: &mut Value, old_spec: &Value, old_external: bool) -> Result<Reservation> {
+    if old_external {
+        preserve_fields(spec, old_spec)?;
+    } else {
+        if let Some(object) = spec.as_object_mut() {
+            for field in ["clusterIP", "clusterIPs", "ipFamilies", "ipFamilyPolicy"] {
+                object.remove(field);
+            }
+        }
+        strip_node_ports(spec);
+    }
+    Ok(Reservation::default())
+}
+
+/// Preserve an existing IP allocation or allocate one for an ExternalName update.
+///
+/// # Errors
+/// Returns a validation or exhaustion failure from the selected IP path.
+fn prepare_allocatable_update(
+    spec: &mut Value,
+    old_spec: &Value,
+    old_external: bool,
+    used_ips: &BTreeSet<Ipv4Addr>,
+    kubernetes_service: bool,
+) -> Result<()> {
+    if old_external {
+        allocate_cluster_ip(spec, used_ips, kubernetes_service)
+    } else {
+        preserve_fields(spec, old_spec)
+    }
+}
+
+/// Plan allocation for an existing Service update, including type transitions.
 ///
 /// # Errors
 /// Returns a validation failure from immutability or node port checks.
 fn plan_update(
     spec: &mut Value,
     old_spec: &Value,
+    used_ips: &BTreeSet<Ipv4Addr>,
     used_ports: &mut BTreeSet<u16>,
+    kubernetes_service: bool,
 ) -> Result<Reservation> {
-    preserve_immutable(spec, old_spec)?;
-    let node_port = service_kind(spec) == "NodePort";
-    let ports = if node_port {
-        node_ports(spec, Some(old_spec), used_ports)?
+    let old_external = service_kind(old_spec) == "ExternalName";
+    if service_kind(spec) == "ExternalName" {
+        return external_update(spec, old_spec, old_external);
+    }
+    prepare_allocatable_update(spec, old_spec, old_external, used_ips, kubernetes_service)?;
+    let ports = if matches!(service_kind(spec), "NodePort" | "LoadBalancer") {
+        let previous = (!old_external).then_some(old_spec);
+        node_ports(spec, previous, used_ports)?
     } else {
+        strip_node_ports(spec);
         Vec::new()
     };
     Ok(reservation_for_spec(spec, ports))
@@ -620,7 +683,7 @@ fn plan(
             let old_spec = old
                 .get("spec")
                 .ok_or_else(|| invalid("stored Service spec is missing"))?;
-            plan_update(spec, old_spec, used_ports)
+            plan_update(spec, old_spec, used_ips, used_ports, kubernetes_service)
         }
         None => plan_create(spec, used_ips, used_ports, kubernetes_service),
     }
