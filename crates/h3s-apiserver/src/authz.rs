@@ -815,6 +815,93 @@ pub(crate) async fn review(
         .into_response())
 }
 
+pub(crate) fn is_local_review_path(path: &str) -> bool {
+    matches!(
+        path.split('/').collect::<Vec<_>>().as_slice(),
+        [
+            "",
+            "apis",
+            "authorization.k8s.io",
+            "v1",
+            "namespaces",
+            _,
+            "localsubjectaccessreviews"
+        ]
+    )
+}
+
+/// # Errors
+/// Returns RBAC or authorization failures for a LocalSubjectAccessReview create.
+async fn authorize_local_review(api: &Api, user: &User, namespace: &str) -> Result<()> {
+    let target = Target {
+        resource: crate::resources::LOCAL_SUBJECT_ACCESS_REVIEW,
+        namespace: Some(namespace.to_owned()),
+        name: None,
+        subresource: None,
+    };
+    let selection = Selection::parse("", "", target.resource.kind)?;
+    resource(api, user, &target, "create", selection).await?;
+    Ok(())
+}
+
+/// # Errors
+/// Returns BadRequest for non-resource attributes or a mismatched namespace.
+fn prepare_local_spec(value: &mut Value, namespace: &str) -> Result<()> {
+    let Some(spec) = value.get_mut("spec").and_then(Value::as_object_mut) else {
+        return Ok(());
+    };
+    if spec
+        .get("nonResourceAttributes")
+        .is_some_and(Value::is_object)
+    {
+        return Err(crate::bad(
+            "LocalSubjectAccessReview does not support nonResourceAttributes",
+        ));
+    }
+    let Some(attrs) = spec
+        .get_mut("resourceAttributes")
+        .and_then(Value::as_object_mut)
+    else {
+        return Ok(());
+    };
+    let requested = attrs.get("namespace").and_then(Value::as_str).unwrap_or("");
+    if requested.trim().is_empty() {
+        attrs.insert("namespace".to_owned(), json!(namespace));
+        return Ok(());
+    }
+    if requested != namespace {
+        return Err(crate::bad(
+            "resourceAttributes.namespace must match the request namespace",
+        ));
+    }
+    Ok(())
+}
+
+/// # Errors
+/// Returns method, authorization, validation, decoding, or evaluation failures.
+pub(crate) async fn local_review(
+    api: &Api,
+    user: &User,
+    namespace: &str,
+    request: Request<Body>,
+) -> Result<Response> {
+    crate::table::ensure_post_json(&request, "authorization reviews support only POST")?;
+    authorize_local_review(api, user, namespace).await?;
+    let mut value = decode_review(request).await?;
+    prepare_local_spec(&mut value, namespace)?;
+    let status = evaluate_spec(api, user, false, &value).await?;
+    Ok((
+        StatusCode::CREATED,
+        Json(json!({
+            "apiVersion": "authorization.k8s.io/v1",
+            "kind": "LocalSubjectAccessReview",
+            "metadata": {},
+            "status": status
+        })),
+    )
+        .into_response())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

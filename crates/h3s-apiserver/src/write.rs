@@ -23,6 +23,7 @@ use base64::{engine::general_purpose::STANDARD, Engine};
 use h3s_auth::User;
 use h3s_storage::{ListSelect, Storage, StoreKey, StoredObject};
 use serde_json::{json, Value};
+use std::num::NonZeroU64;
 use std::sync::Arc;
 
 /// # Errors
@@ -1060,7 +1061,7 @@ impl Write<'_> {
         if self.dry_run {
             return Ok(success(200));
         }
-        self.commit_delete(k, current, obj, &uid).await
+        self.commit_delete(k, current, obj, &uid, &options).await
     }
 
     /// # Errors
@@ -1085,6 +1086,7 @@ impl Write<'_> {
         current: StoredObject,
         obj: Value,
         uid: &str,
+        options: &Value,
     ) -> Result<Response> {
         if self.target.resource.kind == "Namespace" {
             return delete_namespace(self.api, k, current, obj).await;
@@ -1092,11 +1094,62 @@ impl Write<'_> {
         if finalizers_pending(&obj) {
             return mark_finalizing(self.api, k, current, obj).await;
         }
-        self.api.store.delete(&k, current.revision).await?;
+        let kind = self.target.resource.kind;
+        delete_committed_object(self.api, &k, &current, &obj, options, kind).await?;
         self.api.cache_write(&k, None);
         services::release(&self.api.store, self.target.resource.kind, uid).await?;
         Ok(success(200))
     }
+}
+
+/// Build the marked Pod revision for graceful deletion when grace applies.
+fn marked_pod_deletion(obj: &Value, options: &Value) -> Option<Value> {
+    if deletion_requested(obj) {
+        return None;
+    }
+    let spec_grace = crate::json_at(obj, &["spec", "terminationGracePeriodSeconds"]).as_i64();
+    let grace = options
+        .get("gracePeriodSeconds")
+        .and_then(Value::as_i64)
+        .or(spec_grace)
+        .unwrap_or(30);
+    let grace = u64::try_from(grace).ok().and_then(NonZeroU64::new)?;
+    let mut marked = obj.clone();
+    let timestamp_path = &["metadata", "deletionTimestamp"];
+    crate::json_set(&mut marked, timestamp_path, now().into());
+    let grace_path = &["metadata", "deletionGracePeriodSeconds"];
+    crate::json_set(&mut marked, grace_path, json!(grace.get()));
+    let spec_path = &["spec", "terminationGracePeriodSeconds"];
+    if crate::json_at(&marked, spec_path).is_null() {
+        crate::json_set(&mut marked, spec_path, json!(30));
+    }
+    Some(marked)
+}
+
+/// Delete a Pod immediately, or stamp deletion metadata first when grace applies.
+///
+/// # Errors
+/// Returns storage or serialization failures while updating or deleting the Pod.
+async fn delete_committed_object(
+    api: &Api,
+    k: &StoreKey,
+    current: &StoredObject,
+    obj: &Value,
+    options: &Value,
+    kind: &str,
+) -> Result<()> {
+    let revision = if let "Pod" = kind {
+        if let Some(marked) = marked_pod_deletion(obj, options) {
+            let update = stored(k.clone(), &marked)?;
+            api.store.update(update, current.revision).await?.revision
+        } else {
+            current.revision
+        }
+    } else {
+        current.revision
+    };
+    api.store.delete(k, revision).await?;
+    Ok(())
 }
 
 /// # Errors
@@ -1959,5 +2012,47 @@ mod tests {
         let mut empty = json!({});
         default_service_status_transition_times(&target(Some("status")), "update", &mut empty);
         assert_eq!(empty, json!({}), "missing conditions untouched");
+    }
+
+    /// # Panics
+    /// Panics when Pod delete helper skips marked, zero-grace, or defaulted paths.
+    #[tokio::test]
+    async fn delete_committed_object_covers_marked_zero_and_grace_branches() {
+        let store: Arc<dyn h3s_storage::Storage> =
+            Arc::new(h3s_storage::SqliteStore::open(":memory:").await.unwrap());
+        let api = Api::new(Arc::clone(&store)).await.unwrap();
+        let cases = [
+            (
+                "marked",
+                json!({"metadata":{"name":"marked","deletionTimestamp":"2026-01-01T00:00:00Z"},"spec":{"terminationGracePeriodSeconds":5}}),
+                json!({}),
+            ),
+            (
+                "zero",
+                json!({"metadata":{"name":"zero"},"spec":{"terminationGracePeriodSeconds":5}}),
+                json!({"gracePeriodSeconds":0}),
+            ),
+            (
+                "default",
+                json!({"metadata":{"name":"default"},"spec":{}}),
+                json!({}),
+            ),
+            (
+                "preserved",
+                json!({"metadata":{"name":"preserved"},"spec":{"terminationGracePeriodSeconds":12}}),
+                json!({"gracePeriodSeconds":17}),
+            ),
+        ];
+        for (suffix, value, options) in cases {
+            let k = key(format!("/registry/pods/team-a/{suffix}")).unwrap();
+            let created = store
+                .create(stored(k.clone(), &value).unwrap())
+                .await
+                .unwrap();
+            delete_committed_object(&api, &k, &created, &value, &options, "Pod")
+                .await
+                .unwrap();
+            assert!(store.get(&k).await.unwrap().is_none(), "{suffix}");
+        }
     }
 }

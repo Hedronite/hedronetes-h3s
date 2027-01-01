@@ -3054,7 +3054,11 @@ async fn authorization_review_discovery_lists_create_only_resources() {
         .json(s.admin(), "GET", "/apis/authorization.k8s.io/v1", json!({}))
         .await;
     assert_eq!(code, 200, "{list}");
-    for name in ["subjectaccessreviews", "selfsubjectaccessreviews"] {
+    for (name, namespaced) in [
+        ("subjectaccessreviews", false),
+        ("selfsubjectaccessreviews", false),
+        ("localsubjectaccessreviews", true),
+    ] {
         let entry = resource_entry(&list, name);
         assert_eq!(
             entry.and_then(|e| e.pointer("/verbs")),
@@ -3063,7 +3067,7 @@ async fn authorization_review_discovery_lists_create_only_resources() {
         );
         assert_eq!(
             entry.and_then(|e| e.pointer("/namespaced")),
-            Some(&json!(false)),
+            Some(&json!(namespaced)),
             "{name}: {list}"
         );
     }
@@ -4443,4 +4447,340 @@ async fn virtual_auth_reviews_reject_table_accept_with_406() {
         assert_eq!(code, 406, "{path}: {value}");
         assert_eq!(value.get("reason"), Some(&json!("NotAcceptable")), "{path}");
     }
+}
+
+fn lsar_path(namespace: &str) -> String {
+    format!("/apis/authorization.k8s.io/v1/namespaces/{namespace}/localsubjectaccessreviews")
+}
+
+fn lsar_spec(user: &str, attrs: &Value) -> Value {
+    json!({"user": user, "groups": [], "resourceAttributes": attrs})
+}
+
+/// # Panics
+/// Panics when LocalSubjectAccessReview evaluation, namespace defaulting, or storage isolation fails.
+#[tokio::test]
+async fn local_subject_review_evaluates_subject_and_defaults_namespace() {
+    let Some((_dir, s)) = review_server().await else {
+        return;
+    };
+    s.namespace("team-a").await;
+    seed_reader_grant(&s, "alice").await;
+    let (_, before) = s
+        .json(s.admin(), "GET", "/api/v1/namespaces", json!({}))
+        .await;
+    let path = lsar_path("team-a");
+    for namespace in ["", "team-a"] {
+        let spec = lsar_spec(
+            "alice",
+            &resource_attrs("", "configmaps", namespace, "get", "settings"),
+        );
+        let (code, result) =
+            post_review_path(&s, s.admin(), &path, "LocalSubjectAccessReview", spec).await;
+        assert_eq!(code, 201, "{result}");
+        assert_eq!(
+            field(&result, "/kind"),
+            Some(&json!("LocalSubjectAccessReview"))
+        );
+        assert_decision(&result, true, "LSAR namespace default/match");
+    }
+    let denied = lsar_spec(
+        "alice",
+        &resource_attrs("", "configmaps", "", "delete", "settings"),
+    );
+    let (code, result) =
+        post_review_path(&s, s.admin(), &path, "LocalSubjectAccessReview", denied).await;
+    assert_eq!(code, 201, "{result}");
+    assert_decision(&result, false, "LSAR denied verb");
+    let (_, after) = s
+        .json(s.admin(), "GET", "/api/v1/namespaces", json!({}))
+        .await;
+    assert_eq!(revision(&before), revision(&after), "LSAR wrote storage");
+}
+
+/// # Panics
+/// Panics when LocalSubjectAccessReview accepts mismatched namespaces or non-resource attributes.
+#[tokio::test]
+async fn local_subject_review_rejects_wrong_namespace_and_non_resource_attributes() {
+    let Some((_dir, s)) = review_server().await else {
+        return;
+    };
+    s.namespace("team-a").await;
+    let path = lsar_path("team-a");
+    let wrong = lsar_spec(
+        "alice",
+        &resource_attrs("", "configmaps", "team-b", "get", "settings"),
+    );
+    let (code, body) =
+        post_review_path(&s, s.admin(), &path, "LocalSubjectAccessReview", wrong).await;
+    assert_eq!(code, 400, "{body}");
+    assert_eq!(
+        field(&body, "/reason"),
+        Some(&json!("BadRequest")),
+        "{body}"
+    );
+    let non_resource =
+        json!({"user":"alice","groups":[],"nonResourceAttributes":{"path":"/api","verb":"get"}});
+    let (code, body) = post_review_path(
+        &s,
+        s.admin(),
+        &path,
+        "LocalSubjectAccessReview",
+        non_resource,
+    )
+    .await;
+    assert_eq!(code, 400, "{body}");
+    assert_eq!(
+        field(&body, "/reason"),
+        Some(&json!("BadRequest")),
+        "{body}"
+    );
+}
+
+/// # Panics
+/// Panics when LocalSubjectAccessReview rejects missing spec attributes incorrectly.
+#[tokio::test]
+async fn local_subject_review_denies_missing_resource_attributes() {
+    let Some((_dir, s)) = review_server().await else {
+        return;
+    };
+    s.namespace("team-a").await;
+    let path = lsar_path("team-a");
+    for body in [
+        json!({"apiVersion":"authorization.k8s.io/v1","kind":"LocalSubjectAccessReview","spec":{}}),
+        json!({"apiVersion":"authorization.k8s.io/v1","kind":"LocalSubjectAccessReview"}),
+    ] {
+        let (code, result) = s.json(s.admin(), "POST", &path, body).await;
+        assert_eq!(code, 201, "{result}");
+        assert_decision(&result, false, "missing resourceAttributes");
+    }
+}
+
+/// # Panics
+/// Panics when an unknown resource path does not return 404 NotFound.
+#[tokio::test]
+async fn unknown_resource_path_returns_404() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = Server::start(dir.path()).await;
+    s.namespace("team-a").await;
+    let (code, body) = s
+        .json(
+            s.admin(),
+            "GET",
+            "/api/v1/namespaces/team-a/unknowns",
+            json!({}),
+        )
+        .await;
+    assert_eq!(code, 404, "{body}");
+    assert_eq!(field(&body, "/reason"), Some(&json!("NotFound")));
+}
+
+/// # Panics
+/// Panics when LocalSubjectAccessReview accepts unsupported methods or Table.
+#[tokio::test]
+async fn local_subject_review_rejects_methods_and_table_accept() {
+    let Some((_dir, s)) = review_server().await else {
+        return;
+    };
+    s.namespace("team-a").await;
+    let path = lsar_path("team-a");
+    for method in ["GET", "DELETE"] {
+        let (code, body) = s.json(s.admin(), method, &path, json!({})).await;
+        assert_eq!(code, 405, "{method}: {body}");
+        assert_eq!(field(&body, "/reason"), Some(&json!("MethodNotAllowed")));
+    }
+    let body = review_body(
+        "LocalSubjectAccessReview",
+        &lsar_spec(
+            "alice",
+            &resource_attrs("", "configmaps", "team-a", "get", "x"),
+        ),
+    );
+    let response = s
+        .raw(
+            s.admin(),
+            "POST",
+            &path,
+            body,
+            &[("accept", "application/json;as=Table;v=v1;g=meta.k8s.io")],
+        )
+        .await;
+    let code = response.status().as_u16();
+    let bytes = response.into_body().collect().await.unwrap().to_bytes();
+    let value: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(code, 406, "{value}");
+    assert_eq!(field(&value, "/reason"), Some(&json!("NotAcceptable")));
+}
+
+/// # Panics
+/// Panics when an unprivileged caller can create a LocalSubjectAccessReview.
+#[tokio::test]
+async fn local_subject_review_unprivileged_caller_is_forbidden() {
+    let Some((_dir, s)) = review_server().await else {
+        return;
+    };
+    s.namespace("team-a").await;
+    let reviewer = s.pki.issue_client("lsar-reviewer", None).unwrap();
+    let client = s.pki.client_config(Some(&reviewer)).unwrap();
+    let spec = lsar_spec(
+        "alice",
+        &resource_attrs("", "configmaps", "team-a", "get", "x"),
+    );
+    let (code, response) = post_review_path(
+        &s,
+        client,
+        &lsar_path("team-a"),
+        "LocalSubjectAccessReview",
+        spec,
+    )
+    .await;
+    assert_eq!(code, 403, "{response}");
+    assert_eq!(field(&response, "/reason"), Some(&json!("Forbidden")));
+}
+
+/// # Panics
+/// Panics when namespaced RBAC for LocalSubjectAccessReview creation is not enforced.
+#[tokio::test]
+async fn local_subject_review_requires_namespaced_rbac_create() {
+    let Some((_dir, s)) = review_server().await else {
+        return;
+    };
+    s.namespace("team-a").await;
+    let role = json!({"apiVersion":"rbac.authorization.k8s.io/v1","kind":"Role","metadata":{"name":"lsar-creator"},"rules":[{"apiGroups":["authorization.k8s.io"],"resources":["localsubjectaccessreviews"],"verbs":["create"]}]});
+    let binding = json!({"apiVersion":"rbac.authorization.k8s.io/v1","kind":"RoleBinding","metadata":{"name":"lsar-creator"},"roleRef":{"apiGroup":"rbac.authorization.k8s.io","kind":"Role","name":"lsar-creator"},"subjects":[{"apiGroup":"rbac.authorization.k8s.io","kind":"User","name":"lsar-user"}]});
+    let _role = create_ok(&s, &format!("{RBAC}/roles"), role).await;
+    let _binding = create_ok(&s, &format!("{RBAC}/rolebindings"), binding).await;
+    let caller = s.pki.issue_client("lsar-user", None).unwrap();
+    let client = s.pki.client_config(Some(&caller)).unwrap();
+    let spec = lsar_spec(
+        "alice",
+        &resource_attrs("", "configmaps", "team-a", "get", "x"),
+    );
+    let (code, result) = post_review_path(
+        &s,
+        client.clone(),
+        &lsar_path("team-a"),
+        "LocalSubjectAccessReview",
+        spec.clone(),
+    )
+    .await;
+    assert_eq!(code, 201, "{result}");
+    let (code, denied) = post_review_path(
+        &s,
+        client,
+        &lsar_path("team-b"),
+        "LocalSubjectAccessReview",
+        spec,
+    )
+    .await;
+    assert_eq!(code, 403, "{denied}");
+    assert_eq!(field(&denied, "/reason"), Some(&json!("Forbidden")));
+}
+
+/// # Panics
+/// Panics when LocalSubjectAccessReview evaluation bypasses the NodeAuthorizer.
+#[tokio::test]
+async fn local_subject_review_enforces_node_authorizer_for_related_pod() {
+    let Some((_dir, s)) = review_server().await else {
+        return;
+    };
+    s.namespace("team-a").await;
+    s.namespace("team-b").await;
+    let mut pod = restricted_pod("node-pod", &json!({}));
+    if let Some(spec) = pod.get_mut("spec").and_then(Value::as_object_mut) {
+        spec.insert("nodeName".into(), json!("worker"));
+    }
+    let _created = create_ok(&s, "/api/v1/namespaces/team-a/pods", pod).await;
+    let groups = json!(["system:nodes", "system:authenticated"]);
+    let spec = json!({"user":"system:node:worker","groups":groups,"resourceAttributes":resource_attrs("","pods","team-a","get","node-pod")});
+    let path = lsar_path("team-a");
+    let (code, allowed) =
+        post_review_path(&s, s.admin(), &path, "LocalSubjectAccessReview", spec).await;
+    assert_eq!(code, 201, "{allowed}");
+    assert_decision(&allowed, true, "node LSAR related pod");
+    let unrelated = json!({"user":"system:node:worker","groups":groups,"resourceAttributes":resource_attrs("","pods","team-a","get","other-pod")});
+    let (code, denied) =
+        post_review_path(&s, s.admin(), &path, "LocalSubjectAccessReview", unrelated).await;
+    assert_eq!(code, 201, "{denied}");
+    assert_decision(&denied, false, "node LSAR unrelated pod");
+}
+
+/// # Panics
+/// Panics when a watched DELETED pod event lacks stamped deletion metadata.
+fn assert_pod_deleted_event(object: &Value, grace: i64) {
+    assert!(
+        object
+            .pointer("/metadata/deletionTimestamp")
+            .and_then(Value::as_str)
+            .is_some_and(|value| !value.is_empty()),
+        "{object}"
+    );
+    assert_eq!(
+        object.pointer("/metadata/deletionGracePeriodSeconds"),
+        Some(&json!(grace)),
+        "{object}"
+    );
+    assert_eq!(
+        object.pointer("/spec/terminationGracePeriodSeconds"),
+        Some(&json!(30)),
+        "{object}"
+    );
+}
+
+/// # Panics
+/// Panics when graceful Pod deletion omits deletion metadata from the storage event.
+#[tokio::test]
+async fn pod_graceful_delete_emits_deleted_event_with_metadata() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = Server::start(dir.path()).await;
+    s.namespace("team-a").await;
+    let base = "/api/v1/namespaces/team-a/pods";
+    let created = create_ok(&s, base, restricted_pod("graceful", &json!({}))).await;
+    let rv = created
+        .pointer("/metadata/resourceVersion")
+        .and_then(Value::as_str)
+        .unwrap();
+    let path = format!("{base}/graceful");
+    let query = format!("{path}?watch=true&resourceVersion={rv}&timeoutSeconds=1");
+    let watch = s.raw(s.admin(), "GET", &query, json!({}), &[]).await;
+    assert_eq!(watch.status(), 200);
+    let delete = json!({"gracePeriodSeconds": 17});
+    let (code, response) = s.json(s.admin(), "DELETE", &path, delete).await;
+    assert_eq!(code, 200, "{response}");
+    let bytes = watch.into_body().collect().await.unwrap().to_bytes();
+    let events: Vec<Value> = std::str::from_utf8(&bytes)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let deleted = events
+        .iter()
+        .rev()
+        .find(|event| event.pointer("/type") == Some(&json!("DELETED")));
+    let object = deleted
+        .and_then(|event| event.get("object"))
+        .expect("DELETED event object");
+    assert_pod_deleted_event(object, 17);
+    assert_eq!(s.json(s.admin(), "GET", &path, json!({})).await.0, 404);
+}
+
+/// # Panics
+/// Panics when zero-grace Pod deletion leaves a Pod behind.
+#[tokio::test]
+async fn pod_zero_grace_delete_removes_immediately() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = Server::start(dir.path()).await;
+    s.namespace("team-a").await;
+    let base = "/api/v1/namespaces/team-a/pods";
+    let mut pod = restricted_pod("instant", &json!({}));
+    if let Some(spec) = pod.get_mut("spec").and_then(Value::as_object_mut) {
+        spec.insert("terminationGracePeriodSeconds".into(), json!(0));
+    }
+    let _created = create_ok(&s, base, pod).await;
+    let path = format!("{base}/instant");
+    let (code, response) = s
+        .json(s.admin(), "DELETE", &path, json!({"gracePeriodSeconds": 0}))
+        .await;
+    assert_eq!(code, 200, "{response}");
+    assert_eq!(s.json(s.admin(), "GET", &path, json!({})).await.0, 404);
 }

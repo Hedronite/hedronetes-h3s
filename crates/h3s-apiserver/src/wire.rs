@@ -186,7 +186,7 @@ fn supported_message(kind: &str, version: &str) -> bool {
         ("Binding", "v1")
             | ("TokenRequest" | "TokenReview", "authentication.k8s.io/v1")
             | (
-                "SubjectAccessReview" | "SelfSubjectAccessReview",
+                "SubjectAccessReview" | "SelfSubjectAccessReview" | "LocalSubjectAccessReview",
                 "authorization.k8s.io/v1"
             )
     ) || super::resources::RESOURCES
@@ -1262,6 +1262,27 @@ mod tests {
             value.pointer("/data/set"),
             Some(&json!("value")),
             "non-empty ConfigMap data value preserved"
+        );
+    }
+
+    #[test]
+    /// # Panics
+    /// Panics when LocalSubjectAccessReview is missing from protobuf decoding.
+    fn protobuf_local_subject_access_review_is_supported() {
+        assert!(supported_message(
+            "LocalSubjectAccessReview",
+            "authorization.k8s.io/v1"
+        ));
+        let message = dynamic("k8s.io.api.authorization.v1.LocalSubjectAccessReview")
+            .expect("LocalSubjectAccessReview descriptor");
+        let value = decode_grouped(
+            "authorization.k8s.io/v1",
+            "LocalSubjectAccessReview",
+            &message,
+        );
+        assert_eq!(
+            value.pointer("/kind"),
+            Some(&json!("LocalSubjectAccessReview"))
         );
     }
 }

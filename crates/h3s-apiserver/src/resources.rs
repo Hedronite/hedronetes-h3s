@@ -1,7 +1,7 @@
 use k8s_openapi::api::{
     apps::v1::{DaemonSet, Deployment, ReplicaSet, StatefulSet},
     authentication::v1::TokenReview,
-    authorization::v1::SubjectAccessReview,
+    authorization::v1::{LocalSubjectAccessReview, SubjectAccessReview},
     batch::v1::{CronJob, Job},
     certificates::v1::CertificateSigningRequest,
     coordination::v1::Lease,
@@ -50,6 +50,15 @@ pub(crate) const SUBJECT_ACCESS_REVIEW: Resource = Resource {
     kind: "SubjectAccessReview",
     namespaced: false,
     convert: convert::<SubjectAccessReview>,
+};
+/// Virtual create-only namespaced LocalSubjectAccessReview used for RBAC; never persisted.
+pub(crate) const LOCAL_SUBJECT_ACCESS_REVIEW: Resource = Resource {
+    group: "authorization.k8s.io",
+    version: "v1",
+    plural: "localsubjectaccessreviews",
+    kind: "LocalSubjectAccessReview",
+    namespaced: true,
+    convert: convert::<LocalSubjectAccessReview>,
 };
 pub(crate) const RESOURCES: &[Resource] = &[
     Resource {

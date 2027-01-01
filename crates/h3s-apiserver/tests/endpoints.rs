@@ -1,6 +1,8 @@
 mod common;
 use common::Server;
-use h3s_controllers::{endpoint_gc_once, endpoints_once, ENDPOINT_CONTROLLER_ID};
+use h3s_controllers::{
+    endpoint_gc_once, endpoints_once, mirror_endpoints_once, ENDPOINT_CONTROLLER_ID,
+};
 use kube::Client;
 use serde_json::{json, Value};
 const SLICES: &str = "/apis/discovery.k8s.io/v1/namespaces/default/endpointslices";
@@ -781,4 +783,228 @@ async fn service_patch_preserves_status_from_status_subresource_body(s: &Server)
         Some(&json!("E2E")),
         "condition preserved: {patched}"
     );
+}
+
+async fn mirror_slices(s: &Server, name: &str) -> Vec<Value> {
+    slices(s)
+        .await
+        .into_iter()
+        .filter(|slice| {
+            slice.pointer("/metadata/labels/kubernetes.io~1service-name") == Some(&json!(name))
+        })
+        .collect()
+}
+
+fn manual_endpoints(name: &str, ip: &str, port: u16) -> Value {
+    json!({
+        "apiVersion":"v1","kind":"Endpoints","metadata":{"name":name},
+        "subsets":[{
+            "addresses":[{"ip":ip,"hostname":"host-a","nodeName":"worker"}],
+            "notReadyAddresses":[{"ip":"10.9.9.2"}],
+            "ports":[{"name":"http","port":port}]
+        }]
+    })
+}
+
+/// # Panics
+/// Panics when mirrored slice labels, ownership, or ports drift.
+fn assert_mirror_metadata(slice: &Value, ep: &Value, port: u16) {
+    assert_eq!(
+        slice.pointer("/metadata/labels/endpointslice.kubernetes.io~1managed-by"),
+        Some(&json!("endpointslice-mirroring-controller.k8s.io")),
+        "managed-by label"
+    );
+    assert_eq!(
+        slice.pointer("/metadata/ownerReferences/0/uid"),
+        ep.pointer("/metadata/uid"),
+        "owner UID"
+    );
+    assert_eq!(
+        slice.pointer("/metadata/ownerReferences/0/kind"),
+        Some(&json!("Endpoints")),
+        "owner kind"
+    );
+    assert_eq!(
+        slice.pointer("/addressType"),
+        Some(&json!("IPv4")),
+        "address type"
+    );
+    assert_eq!(
+        slice.pointer("/ports/0/port"),
+        Some(&json!(port)),
+        "mirrored port"
+    );
+    assert_eq!(
+        slice.pointer("/ports/0/protocol"),
+        Some(&json!("TCP")),
+        "default protocol"
+    );
+}
+
+/// # Panics
+/// Panics when mirrored slice addresses or readiness drift.
+fn assert_mirror_addresses(slice: &Value, ip: &str) {
+    assert_eq!(
+        slice.pointer("/endpoints/0/addresses/0"),
+        Some(&json!(ip)),
+        "mirrored address"
+    );
+    assert_eq!(
+        slice.pointer("/endpoints/0/conditions/ready"),
+        Some(&json!(true)),
+        "ready condition"
+    );
+    assert_eq!(
+        slice.pointer("/endpoints/1/conditions/ready"),
+        Some(&json!(false)),
+        "not-ready condition"
+    );
+}
+
+/// # Panics
+/// Panics when mirrored slice labels, ownership, ports, or addresses drift.
+fn assert_mirror_slice(slice: &Value, ep: &Value, port: u16, ip: &str) {
+    assert_mirror_metadata(slice, ep, port);
+    assert_mirror_addresses(slice, ip);
+}
+
+/// # Panics
+/// Panics when mirrored slices miss labels, ownership, or updates.
+#[tokio::test]
+async fn endpoint_slice_mirroring_creates_and_updates_manual_slices() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = Server::start(dir.path()).await;
+    let c = client(&s).await;
+    let ep = request(
+        &s,
+        "POST",
+        ENDPOINTS,
+        manual_endpoints("manual-mirror", "10.9.9.1", 80),
+    )
+    .await;
+    mirror_endpoints_once(c.clone(), "default", "manual-mirror")
+        .await
+        .unwrap();
+    let found = mirror_slices(&s, "manual-mirror").await;
+    assert_eq!(found.len(), 1, "{found:?}");
+    let slice = found.first().expect("mirrored slice").clone();
+    assert_mirror_slice(&slice, &ep, 80, "10.9.9.1");
+    mirror_endpoints_once(c.clone(), "default", "manual-mirror")
+        .await
+        .unwrap();
+    assert_eq!(mirror_slices(&s, "manual-mirror").await, found);
+    let edited = manual_endpoints("manual-mirror", "10.9.9.9", 8080);
+    let _stored = request(&s, "PUT", &format!("{ENDPOINTS}/manual-mirror"), edited).await;
+    mirror_endpoints_once(c.clone(), "default", "manual-mirror")
+        .await
+        .unwrap();
+    let updated = mirror_slices(&s, "manual-mirror").await;
+    assert_eq!(updated.len(), 1);
+    let updated = updated.first().expect("updated slice");
+    assert_ne!(
+        updated.pointer("/metadata/resourceVersion"),
+        slice.pointer("/metadata/resourceVersion")
+    );
+    assert_mirror_slice(updated, &ep, 8080, "10.9.9.9");
+    assert_eq!(
+        updated.pointer("/metadata/uid"),
+        slice.pointer("/metadata/uid")
+    );
+}
+
+/// # Panics
+/// Panics when mirrored slices survive a selector Service or deleted Endpoints.
+#[tokio::test]
+async fn endpoint_slice_mirroring_deletes_for_selector_service_and_missing_endpoints() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = Server::start(dir.path()).await;
+    let c = client(&s).await;
+    let ep = request(
+        &s,
+        "POST",
+        ENDPOINTS,
+        manual_endpoints("mirror-delete", "10.9.9.3", 80),
+    )
+    .await;
+    mirror_endpoints_once(c.clone(), "default", "mirror-delete")
+        .await
+        .unwrap();
+    assert_eq!(mirror_slices(&s, "mirror-delete").await.len(), 1);
+    let svc = request(
+        &s,
+        "POST",
+        SERVICES,
+        json!({"apiVersion":"v1","kind":"Service","metadata":{"name":"mirror-delete"},"spec":{"selector":{"app":"web"},"ports":[{"port":80}]}}),
+    )
+    .await;
+    mirror_endpoints_once(c.clone(), "default", "mirror-delete")
+        .await
+        .unwrap();
+    assert!(mirror_slices(&s, "mirror-delete").await.is_empty());
+    remove(&s, SERVICES, &svc).await;
+    mirror_endpoints_once(c.clone(), "default", "mirror-delete")
+        .await
+        .unwrap();
+    assert_eq!(mirror_slices(&s, "mirror-delete").await.len(), 1);
+    remove(&s, ENDPOINTS, &ep).await;
+    mirror_endpoints_once(c.clone(), "default", "mirror-delete")
+        .await
+        .unwrap();
+    assert!(mirror_slices(&s, "mirror-delete").await.is_empty());
+}
+
+/// # Panics
+/// Panics when endpoint GC leaves an orphaned mirrored slice behind.
+#[tokio::test]
+async fn endpoint_gc_removes_orphaned_mirrored_slices() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = Server::start(dir.path()).await;
+    let c = client(&s).await;
+    let ep = request(
+        &s,
+        "POST",
+        ENDPOINTS,
+        manual_endpoints("mirror-gc", "10.9.9.4", 80),
+    )
+    .await;
+    mirror_endpoints_once(c.clone(), "default", "mirror-gc")
+        .await
+        .unwrap();
+    assert_eq!(mirror_slices(&s, "mirror-gc").await.len(), 1);
+    remove(&s, ENDPOINTS, &ep).await;
+    let removed = endpoint_gc_once(c).await.unwrap();
+    assert_eq!(removed, 1);
+    assert!(mirror_slices(&s, "mirror-gc").await.is_empty());
+}
+
+/// # Panics
+/// Panics when the running controller fails to mirror manual Endpoints.
+#[tokio::test]
+async fn running_controller_mirrors_manual_endpoints() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = Server::start(dir.path()).await;
+    let c = client(&s).await;
+    let running = tokio::spawn(h3s_controllers::run_endpoint_controller(c));
+    let _ep = request(
+        &s,
+        "POST",
+        ENDPOINTS,
+        manual_endpoints("mirror-live", "10.9.9.5", 8080),
+    )
+    .await;
+    let found = tokio::time::timeout(std::time::Duration::from_secs(15), async {
+        loop {
+            let found = mirror_slices(&s, "mirror-live").await;
+            if !found.is_empty() {
+                return found;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+    })
+    .await;
+    running.abort();
+    let found = found.expect("controller never mirrored manual Endpoints");
+    assert_eq!(found.len(), 1);
+    let slice = found.first().expect("mirrored slice");
+    assert_eq!(slice.pointer("/ports/0/port"), Some(&json!(8080)));
 }

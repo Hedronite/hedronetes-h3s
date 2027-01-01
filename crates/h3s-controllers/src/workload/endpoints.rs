@@ -16,6 +16,7 @@ use std::{
 
 pub const ENDPOINT_CONTROLLER_ID: &str = "system:h3s:endpointslice-controller";
 const MANAGER: &str = "endpointslice-controller.k8s.io";
+const MIRROR_MANAGER: &str = "endpointslice-mirroring-controller.k8s.io";
 const MANAGED_BY: &str = "endpointslice.kubernetes.io/managed-by";
 const SERVICE_NAME: &str = "kubernetes.io/service-name";
 const SLICE_SIZE: usize = 100;
@@ -25,6 +26,11 @@ type SliceSeed = (String, SliceGroup);
 type GcRef<'a> = (&'a str, &'a Value);
 type SliceNames<'a> = BTreeSet<&'a str>;
 type FamilyNames = Vec<&'static str>;
+
+fn log_controller_error(message: String) -> String {
+    eprintln!("{message}");
+    message
+}
 
 /// # Errors
 async fn reconcile_all_services(client: &Client) -> Result<(), Error> {
@@ -36,7 +42,25 @@ async fn reconcile_all_services(client: &Client) -> Result<(), Error> {
             continue;
         };
         if let Err(error) = endpoints_once(client.clone(), &namespace, &service.name_any()).await {
-            eprintln!("EndpointSlice controller: {error}");
+            let _ = log_controller_error(format!("EndpointSlice controller: {error}"));
+        }
+    }
+    Ok(())
+}
+/// # Errors
+/// Returns API listing failures for Endpoints objects.
+async fn reconcile_all_endpoints(client: &Client) -> Result<(), Error> {
+    let endpoints = Api::<Endpoints>::all(client.clone())
+        .list(&ListParams::default())
+        .await?;
+    for endpoints in endpoints.items {
+        let Some(namespace) = endpoints.namespace() else {
+            continue;
+        };
+        if let Err(error) =
+            mirror_endpoints_once(client.clone(), &namespace, &endpoints.name_any()).await
+        {
+            let _ = log_controller_error(format!("EndpointSlice mirroring: {error}"));
         }
     }
     Ok(())
@@ -49,27 +73,25 @@ async fn report_gc(client: &Client) {
             Err(error) => format!("EndpointSlice cleanup timed out: {error}"),
             Ok(Err(error)) => format!("EndpointSlice cleanup: {}", failure(&error)),
         };
-    eprintln!("{error}");
+    let _ = log_controller_error(error);
 }
 /// # Errors
 pub async fn run_endpoint_controller(client: Client) -> Result<(), Error> {
-    let mut services = Box::pin(
-        watcher(
-            Api::<Service>::all(client.clone()),
-            watcher::Config::default(),
-        )
-        .default_backoff(),
-    );
-    let mut slices = Box::pin(
-        watcher(
-            Api::<EndpointSlice>::all(client.clone()),
-            watcher::Config::default(),
-        )
-        .default_backoff(),
-    );
-    let mut pods = Box::pin(
-        watcher(Api::<Pod>::all(client.clone()), watcher::Config::default()).default_backoff(),
-    );
+    macro_rules! watch {
+        ($kind:ty) => {
+            Box::pin(
+                watcher(
+                    Api::<$kind>::all(client.clone()),
+                    watcher::Config::default(),
+                )
+                .default_backoff(),
+            )
+        };
+    }
+    let mut services = watch!(Service);
+    let mut slices = watch!(EndpointSlice);
+    let mut pods = watch!(Pod);
+    let mut endpoints = watch!(Endpoints);
     let mut tick = tokio::time::interval(Duration::from_secs(45));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
@@ -77,10 +99,14 @@ pub async fn run_endpoint_controller(client: Client) -> Result<(), Error> {
             _ = services.next() => {}
             _ = slices.next() => {}
             _ = pods.next() => {}
+            _ = endpoints.next() => {}
             _ = tick.tick() => {}
         }
         if let Err(error) = reconcile_all_services(&client).await {
-            eprintln!("EndpointSlice controller: {error}");
+            let _ = log_controller_error(format!("EndpointSlice controller: {error}"));
+        }
+        if let Err(error) = reconcile_all_endpoints(&client).await {
+            let _ = log_controller_error(format!("EndpointSlice mirroring: {error}"));
         }
         report_gc(&client).await;
     }
@@ -436,6 +462,18 @@ async fn gc_slices(client: &Client) -> Result<ResourceCount, Error> {
     Ok(removed)
 }
 /// # Errors
+async fn gc_mirror_slices(client: &Client) -> Result<ResourceCount, Error> {
+    let slices = list(&Api::<EndpointSlice>::all(client.clone())).await?;
+    let mut removed = 0;
+    for slice in slices {
+        let Some((namespace, reference)) = mirror_reference(&slice)? else {
+            continue;
+        };
+        removed += usize::from(delete_orphan_mirror(client, namespace, &slice, reference).await?);
+    }
+    Ok(removed)
+}
+/// # Errors
 async fn gc_endpoints(client: &Client) -> Result<ResourceCount, Error> {
     let endpoints = list(&Api::<Endpoints>::all(client.clone())).await?;
     let mut removed = 0;
@@ -452,7 +490,276 @@ async fn gc_endpoints(client: &Client) -> Result<ResourceCount, Error> {
 pub async fn endpoint_gc_once(client: Client) -> Result<ResourceCount, Error> {
     let slices = gc_slices(&client).await?;
     let endpoints = gc_endpoints(&client).await?;
-    Ok(slices + endpoints)
+    let mirrors = gc_mirror_slices(&client).await?;
+    Ok(slices + endpoints + mirrors)
+}
+
+fn mirroring(slice: &Value) -> bool {
+    slice
+        .at("metadata")
+        .at("labels")
+        .get(MANAGED_BY)
+        .and_then(Value::as_str)
+        == Some(MIRROR_MANAGER)
+}
+fn mirror_owned(slice: &Value, name: &str, uid: Option<&str>) -> bool {
+    mirroring(slice)
+        && slice
+            .at("metadata")
+            .at("labels")
+            .get(SERVICE_NAME)
+            .and_then(Value::as_str)
+            == Some(name)
+        && values(slice.at("metadata").at("ownerReferences")).count() == 1
+        && controller(slice).is_some_and(|reference| {
+            reference.at("kind") == "Endpoints"
+                && reference.at("name") == name
+                && uid.is_none_or(|value| reference.at("uid") == value)
+        })
+}
+/// # Errors
+async fn mirror_skipped(client: &Client, namespace: &str, name: &str) -> Result<bool, Error> {
+    if namespace == "default" && name == "kubernetes" {
+        return Ok(true);
+    }
+    let service = Api::<Service>::namespaced(client.clone(), namespace)
+        .get_opt(name)
+        .await?;
+    let Some(service) = service else {
+        return Ok(false);
+    };
+    let value = serde_json::to_value(service)?;
+    Ok(value
+        .at("spec")
+        .at("selector")
+        .as_object()
+        .is_some_and(|selector| !selector.is_empty()))
+}
+fn mirror_ports(subset: &Value) -> Value {
+    Value::Array(
+        values(subset.at("ports"))
+            .map(|port| {
+                let mut item = json!({
+                    "port": port.at("port").clone(),
+                    "protocol": port.at("protocol").as_str().unwrap_or("TCP"),
+                });
+                for field in ["name", "appProtocol"] {
+                    if let Some(value) = port.get(field).filter(|value| !value.is_null()) {
+                        if let Some(map) = item.as_object_mut() {
+                            map.insert(field.to_owned(), value.clone());
+                        }
+                    }
+                }
+                item
+            })
+            .collect(),
+    )
+}
+fn mirror_family(subset: &Value) -> &'static str {
+    values(subset.at("addresses"))
+        .chain(values(subset.at("notReadyAddresses")))
+        .filter_map(|address| address.at("ip").as_str()?.parse::<IpAddr>().ok())
+        .map(|ip| if ip.is_ipv6() { "IPv6" } else { "IPv4" })
+        .next()
+        .unwrap_or("IPv4")
+}
+fn mirror_endpoint(address: &Value, ready: bool) -> Value {
+    let mut endpoint = json!({
+        "addresses": [address.at("ip").clone()],
+        "conditions": {"ready": ready}
+    });
+    for field in ["hostname", "nodeName", "targetRef"] {
+        if let Some(value) = address.get(field).filter(|value| !value.is_null()) {
+            if let Some(map) = endpoint.as_object_mut() {
+                map.insert(field.to_owned(), value.clone());
+            }
+        }
+    }
+    endpoint
+}
+/// # Errors
+fn mirror_slice(
+    endpoints: &Value,
+    subset: &Value,
+    index: usize,
+    total: usize,
+) -> Result<Value, Error> {
+    let (namespace, name, _) = identity(endpoints)?;
+    let slice_name = if total <= 1 {
+        name.to_owned()
+    } else {
+        format!("{}-{index}", name.trim_end_matches('-'))
+    };
+    let mut items: Vec<Value> = values(subset.at("addresses"))
+        .map(|address| mirror_endpoint(address, true))
+        .collect();
+    items.extend(
+        values(subset.at("notReadyAddresses")).map(|address| mirror_endpoint(address, false)),
+    );
+    Ok(json!({
+        "apiVersion":"discovery.k8s.io/v1","kind":"EndpointSlice",
+        "metadata":{
+            "namespace":namespace,"name":slice_name,
+            "labels":{SERVICE_NAME:name,MANAGED_BY:MIRROR_MANAGER},
+            "ownerReferences":[owner(endpoints)]
+        },
+        "addressType":mirror_family(subset),"ports":mirror_ports(subset),"endpoints":items
+    }))
+}
+/// # Errors
+fn mirror_plan(endpoints: &Value) -> Result<ValueList, Error> {
+    let subsets: Vec<&Value> = values(endpoints.at("subsets")).collect();
+    let total = subsets.len().max(1);
+    if subsets.is_empty() {
+        let empty = json!({});
+        return Ok(vec![mirror_slice(endpoints, &empty, 0, 1)?]);
+    }
+    subsets
+        .iter()
+        .enumerate()
+        .map(|(index, subset)| mirror_slice(endpoints, subset, index, total))
+        .collect()
+}
+/// # Errors
+async fn publish_mirrors(
+    slices_api: &Api<EndpointSlice>,
+    existing: &[Value],
+    desired: &[Value],
+    name: &str,
+    uid: Option<&str>,
+) -> Result<(), Error> {
+    for desired_slice in desired {
+        publish_mirror(slices_api, existing, desired_slice, name, uid).await?;
+    }
+    Ok(())
+}
+/// # Errors
+async fn publish_mirror(
+    slices_api: &Api<EndpointSlice>,
+    existing: &[Value],
+    desired: &Value,
+    name: &str,
+    uid: Option<&str>,
+) -> Result<(), Error> {
+    let slice_name = text(desired.at("metadata"), "name")?;
+    let current = existing
+        .iter()
+        .find(|slice| slice.at("metadata").at("name") == slice_name);
+    match current {
+        Some(current) => update_mirror(slices_api, current, desired, name, uid).await,
+        None => create_mirror(slices_api, desired).await,
+    }
+}
+/// # Errors
+async fn create_mirror(slices_api: &Api<EndpointSlice>, desired: &Value) -> Result<(), Error> {
+    let slice: EndpointSlice = serde_json::from_value(desired.clone())?;
+    slices_api.create(&PostParams::default(), &slice).await?;
+    Ok(())
+}
+/// # Errors
+async fn update_mirror(
+    slices_api: &Api<EndpointSlice>,
+    current: &Value,
+    desired: &Value,
+    name: &str,
+    uid: Option<&str>,
+) -> Result<(), Error> {
+    if !mirror_owned(current, name, uid) {
+        return Err(Error::Invalid(
+            "EndpointSlice name is owned by another manager or Endpoints",
+        ));
+    }
+    let next = merge_slice(current, desired);
+    if next != *current {
+        replace(slices_api, &next).await?;
+    }
+    Ok(())
+}
+/// # Errors
+async fn mirror_delete_obsolete(
+    slices_api: &Api<EndpointSlice>,
+    existing: &[Value],
+    name: &str,
+    uid: Option<&str>,
+    names: &BTreeSet<&str>,
+) -> Result<(), Error> {
+    for slice in existing {
+        let slice_name = slice.at("metadata").at("name").as_str().unwrap_or("");
+        if mirror_owned(slice, name, uid) && !names.contains(slice_name) {
+            delete(slices_api, slice).await?;
+        }
+    }
+    Ok(())
+}
+/// # Errors
+async fn mirror_desired(
+    client: &Client,
+    namespace: &str,
+    name: &str,
+    endpoints: Option<&Value>,
+) -> Result<ValueList, Error> {
+    let Some(endpoints) = endpoints else {
+        return Ok(Vec::new());
+    };
+    if mirror_skipped(client, namespace, name).await? {
+        return Ok(Vec::new());
+    }
+    mirror_plan(endpoints)
+}
+/// # Errors
+pub async fn mirror_endpoints_once(
+    client: Client,
+    namespace: &str,
+    name: &str,
+) -> Result<(), Error> {
+    let endpoints = load_endpoints(&client, namespace, name).await?;
+    let desired = mirror_desired(&client, namespace, name, endpoints.as_ref()).await?;
+    let uid = endpoints
+        .as_ref()
+        .and_then(|value| value.pointer("/metadata/uid"))
+        .and_then(Value::as_str);
+    let slices_api = Api::<EndpointSlice>::namespaced(client, namespace);
+    let existing = list(&slices_api).await?;
+    let names = slice_names(&desired);
+    publish_mirrors(&slices_api, &existing, &desired, name, uid).await?;
+    mirror_delete_obsolete(&slices_api, &existing, name, uid, &names).await
+}
+fn endpoints_owner(slice: &Value) -> Option<&Value> {
+    controller(slice)
+        .filter(|reference| reference.at("kind") == "Endpoints")
+        .filter(|reference| reference.at("apiVersion") == "v1")
+}
+/// # Errors
+fn mirror_reference<'a>(slice: &'a Value) -> Result<Option<GcRef<'a>>, Error> {
+    if !mirroring(slice) || values(slice.at("metadata").at("ownerReferences")).count() != 1 {
+        return Ok(None);
+    }
+    let Some(reference) = endpoints_owner(slice) else {
+        return Ok(None);
+    };
+    let (namespace, _, _) = identity(slice)?;
+    Ok(Some((namespace, reference)))
+}
+/// # Errors
+async fn delete_orphan_mirror(
+    client: &Client,
+    namespace: &str,
+    slice: &Value,
+    reference: &Value,
+) -> Result<bool, Error> {
+    let name = reference.at("name").as_str().unwrap_or("");
+    let live = Api::<Endpoints>::namespaced(client.clone(), namespace)
+        .get_opt(name)
+        .await?
+        .is_some_and(|endpoints| endpoints.uid().as_deref() == reference.at("uid").as_str());
+    if live && !mirror_skipped(client, namespace, name).await? {
+        return Ok(false);
+    }
+    delete(
+        &Api::<EndpointSlice>::namespaced(client.clone(), namespace),
+        slice,
+    )
+    .await
 }
 
 /// # Errors
@@ -1415,7 +1722,6 @@ mod mutation_tests {
     fn status_ok() -> Value {
         json!({"kind":"Status","status":"Success","code":200})
     }
-
     #[tokio::test]
     /// # Panics
     async fn reconcile_all_services_reports_gc_and_controller_stays_pending() {
@@ -1800,5 +2106,496 @@ mod mutation_tests {
             .map(|(_, path, _)| path.clone())
             .collect();
         assert_eq!(deletes, vec![recreated_delete.to_owned()]);
+    }
+}
+
+#[cfg(test)]
+mod mirror_tests {
+    use super::*;
+    use crate::test_support::{list, set_path, MockApi};
+    use serde_json::{json, Value};
+
+    fn manual() -> Value {
+        json!({
+            "apiVersion":"v1","kind":"Endpoints",
+            "metadata":{"name":"manual","namespace":"default","uid":"ep-uid","resourceVersion":"5"},
+            "subsets":[{"addresses":[{"ip":"10.0.0.1"}],"ports":[{"port":80}]}]
+        })
+    }
+
+    fn mirrored(name: &str, owner_uid: &str) -> Value {
+        json!({
+            "apiVersion":"discovery.k8s.io/v1","kind":"EndpointSlice",
+            "metadata":{
+                "name":name,"namespace":"default","uid":format!("{name}-uid"),
+                "resourceVersion":"5",
+                "labels":{SERVICE_NAME:"manual",MANAGED_BY:MIRROR_MANAGER},
+                "ownerReferences":[{"apiVersion":"v1","kind":"Endpoints","name":"manual","uid":owner_uid,"controller":true}]
+            },
+            "addressType":"IPv4","ports":[{"port":80}],"endpoints":[]
+        })
+    }
+
+    fn at<'a>(value: &'a Value, pointer: &str) -> &'a Value {
+        value.pointer(pointer).unwrap_or(&Value::Null)
+    }
+
+    fn changed(mut value: Value, path: &str, new: Value) -> Value {
+        set_path(&mut value, path, new);
+        value
+    }
+
+    fn status_ok() -> Value {
+        json!({"kind":"Status","status":"Success","code":200})
+    }
+
+    fn route_endpoints(api: &MockApi, value: Value) {
+        api.route(
+            "GET",
+            "/api/v1/namespaces/default/endpoints/manual",
+            200,
+            value,
+        );
+    }
+
+    fn route_slices(api: &MockApi, slices: Vec<Value>) {
+        api.route(
+            "GET",
+            "/apis/discovery.k8s.io/v1/namespaces/default/endpointslices",
+            200,
+            list(slices, "5"),
+        );
+    }
+
+    #[test]
+    /// # Panics
+    /// Panics when mirror plans lose addresses, ports, family, or multi-subset names.
+    fn mirror_plan_shapes_empty_multi_and_family() {
+        let ep = json!({
+            "apiVersion":"v1","kind":"Endpoints",
+            "metadata":{"name":"manual","namespace":"default","uid":"ep-uid"},
+            "subsets":[
+                {
+                    "addresses":[{"ip":"fd00::1","hostname":"h","nodeName":"n","targetRef":{"kind":"Pod","name":"p"}}],
+                    "notReadyAddresses":[{"ip":"fd00::2"}],
+                    "ports":[{"name":"https","port":443,"protocol":"TCP","appProtocol":"https"}]
+                },
+                {"addresses":[{"ip":"10.0.0.1"}],"ports":[{"port":80}]}
+            ]
+        });
+        let planned = Value::Array(mirror_plan(&ep).unwrap());
+        assert_eq!(planned.as_array().map_or(0, Vec::len), 2);
+        assert_eq!(at(&planned, "/0/metadata/name"), &json!("manual-0"));
+        assert_eq!(at(&planned, "/1/metadata/name"), &json!("manual-1"));
+        assert_eq!(at(&planned, "/0/addressType"), &json!("IPv6"));
+        assert_eq!(at(&planned, "/0/ports/0/appProtocol"), &json!("https"));
+        assert_eq!(at(&planned, "/0/endpoints/0/hostname"), &json!("h"));
+        assert_eq!(at(&planned, "/0/endpoints/0/nodeName"), &json!("n"));
+        assert_eq!(
+            at(&planned, "/0/endpoints/0/conditions/ready"),
+            &json!(true)
+        );
+        assert_eq!(
+            at(&planned, "/0/endpoints/1/conditions/ready"),
+            &json!(false)
+        );
+        assert_eq!(at(&planned, "/1/addressType"), &json!("IPv4"));
+        assert_eq!(at(&planned, "/1/ports/0/protocol"), &json!("TCP"));
+        let first = planned
+            .as_array()
+            .and_then(|items| items.first())
+            .expect("planned slice");
+        assert!(mirror_owned(first, "manual", Some("ep-uid")));
+    }
+
+    #[test]
+    /// # Panics
+    /// Panics when an Endpoints object without subsets loses its empty mirror slice.
+    fn mirror_plan_handles_empty_subsets() {
+        let empty = Value::Array(
+            mirror_plan(
+                &json!({"metadata":{"name":"empty","namespace":"default","uid":"u"},"subsets":[]}),
+            )
+            .unwrap(),
+        );
+        assert_eq!(empty.as_array().map_or(0, Vec::len), 1);
+        assert_eq!(at(&empty, "/0/metadata/name"), &json!("empty"));
+        assert_eq!(at(&empty, "/0/endpoints"), &json!([]));
+    }
+
+    #[test]
+    /// # Panics
+    /// Panics when mirror ownership rejects valid slices or accepts foreign ones.
+    fn mirror_ownership_checks_labels_uid_and_extra_owners() {
+        let slice = mirrored("manual", "ep-uid");
+        assert!(mirroring(&slice));
+        assert!(mirror_owned(&slice, "manual", Some("ep-uid")));
+        assert!(mirror_owned(&slice, "manual", None));
+        assert!(!mirror_owned(&slice, "manual", Some("other")));
+        assert!(!mirror_owned(&slice, "other", Some("ep-uid")));
+        assert!(mirror_reference(&slice).unwrap().is_some());
+        let mut foreign = slice.clone();
+        if let Some(map) = foreign
+            .pointer_mut("/metadata/labels")
+            .and_then(Value::as_object_mut)
+        {
+            map.insert(MANAGED_BY.to_owned(), json!("another-controller"));
+        }
+        assert!(!mirroring(&foreign));
+        assert!(mirror_reference(&foreign).unwrap().is_none());
+        let mut extra = slice;
+        if let Some(owners) = extra
+            .pointer_mut("/metadata/ownerReferences")
+            .and_then(Value::as_array_mut)
+        {
+            owners.push(json!({"kind":"Endpoints","uid":"u2","apiVersion":"v1"}));
+        }
+        assert!(!mirror_owned(&extra, "manual", Some("ep-uid")));
+        assert!(mirror_reference(&extra).unwrap().is_none());
+    }
+
+    #[test]
+    /// # Panics
+    /// Panics when mirror GC references accept non-controller or wrong-owner refs.
+    fn mirror_reference_rejects_invalid_endpoints_owners() {
+        let slice = mirrored("manual", "ep-uid");
+        let non_controller = changed(
+            slice.clone(),
+            "/metadata/ownerReferences/0/controller",
+            json!(false),
+        );
+        assert!(mirror_reference(&non_controller).unwrap().is_none());
+        let wrong_kind = changed(
+            slice.clone(),
+            "/metadata/ownerReferences/0/kind",
+            json!("Pod"),
+        );
+        assert!(mirror_reference(&wrong_kind).unwrap().is_none());
+        let wrong_api = changed(slice, "/metadata/ownerReferences/0/apiVersion", json!("v2"));
+        assert!(mirror_reference(&wrong_api).unwrap().is_none());
+    }
+
+    #[tokio::test]
+    /// # Panics
+    /// Panics when mirroring does not replace owned stale slices or create missing ones.
+    async fn mirror_endpoints_once_creates_and_deletes_obsolete() {
+        let api = MockApi::start().await;
+        let slice = mirror_plan(&manual())
+            .unwrap()
+            .into_iter()
+            .next()
+            .expect("desired slice");
+        api.route(
+            "GET",
+            "/api/v1/namespaces/default/endpoints/manual",
+            200,
+            manual(),
+        );
+        api.route(
+            "GET",
+            "/apis/discovery.k8s.io/v1/namespaces/default/endpointslices",
+            200,
+            list(vec![mirrored("stale", "ep-uid")], "5"),
+        );
+        api.route(
+            "POST",
+            "/apis/discovery.k8s.io/v1/namespaces/default/endpointslices",
+            201,
+            slice,
+        );
+        api.route(
+            "DELETE",
+            "/apis/discovery.k8s.io/v1/namespaces/default/endpointslices/stale",
+            200,
+            status_ok(),
+        );
+        mirror_endpoints_once(api.client.clone(), "default", "manual")
+            .await
+            .unwrap();
+        let requests = api.requests();
+        assert!(requests
+            .iter()
+            .any(|(method, path, _)| { method == "POST" && path.ends_with("/endpointslices") }));
+        assert!(requests
+            .iter()
+            .any(|(method, path, _)| { method == "DELETE" && path.ends_with("/stale") }));
+    }
+
+    #[tokio::test]
+    /// # Panics
+    /// Panics when a foreign EndpointSlice name collision is overwritten.
+    async fn mirror_endpoints_once_rejects_foreign_name_collision() {
+        let api = MockApi::start().await;
+        let mut foreign = mirrored("manual", "ep-uid");
+        if let Some(map) = foreign
+            .pointer_mut("/metadata/labels")
+            .and_then(Value::as_object_mut)
+        {
+            map.insert(MANAGED_BY.to_owned(), json!("another-controller"));
+        }
+        api.route(
+            "GET",
+            "/api/v1/namespaces/default/endpoints/manual",
+            200,
+            manual(),
+        );
+        api.route(
+            "GET",
+            "/apis/discovery.k8s.io/v1/namespaces/default/endpointslices",
+            200,
+            list(vec![foreign], "5"),
+        );
+        let error = mirror_endpoints_once(api.client.clone(), "default", "manual")
+            .await
+            .unwrap_err();
+        assert!(matches!(error, Error::Invalid(_)));
+    }
+
+    #[tokio::test]
+    /// # Panics
+    /// Panics when GC fails to delete orphaned mirror slices and keep live ones.
+    async fn mirror_gc_deletes_orphans_and_keeps_live_owner() {
+        let api = MockApi::start().await;
+        api.route(
+            "GET",
+            "/apis/discovery.k8s.io/v1/endpointslices",
+            200,
+            list(
+                vec![mirrored("orphan", "old-uid"), mirrored("manual", "ep-uid")],
+                "6",
+            ),
+        );
+        api.route(
+            "GET",
+            "/api/v1/namespaces/default/endpoints/manual",
+            200,
+            manual(),
+        );
+        api.route("GET", "/api/v1/endpoints", 200, list(vec![], "6"));
+        api.route(
+            "DELETE",
+            "/apis/discovery.k8s.io/v1/namespaces/default/endpointslices/orphan",
+            200,
+            status_ok(),
+        );
+        assert_eq!(endpoint_gc_once(api.client.clone()).await.unwrap(), 1);
+        let deletes: Vec<String> = api
+            .requests()
+            .iter()
+            .filter(|(method, _, _)| method == "DELETE")
+            .map(|(_, path, _)| path.clone())
+            .collect();
+        assert_eq!(
+            deletes,
+            vec!["/apis/discovery.k8s.io/v1/namespaces/default/endpointslices/orphan"]
+        );
+    }
+
+    #[tokio::test]
+    /// # Panics
+    /// Panics when GC keeps a mirror slice whose Service now selects pods.
+    async fn mirror_gc_deletes_when_service_gains_selector() {
+        let api = MockApi::start().await;
+        api.route(
+            "GET",
+            "/apis/discovery.k8s.io/v1/endpointslices",
+            200,
+            list(vec![mirrored("manual", "ep-uid")], "6"),
+        );
+        api.route(
+            "GET",
+            "/api/v1/namespaces/default/endpoints/manual",
+            200,
+            manual(),
+        );
+        api.route(
+            "GET",
+            "/api/v1/namespaces/default/services/manual",
+            200,
+            json!({"apiVersion":"v1","kind":"Service","metadata":{"name":"manual","namespace":"default"},"spec":{"selector":{"app":"web"}}}),
+        );
+        api.route("GET", "/api/v1/endpoints", 200, list(vec![], "6"));
+        api.route(
+            "DELETE",
+            "/apis/discovery.k8s.io/v1/namespaces/default/endpointslices/manual",
+            200,
+            status_ok(),
+        );
+        assert_eq!(endpoint_gc_once(api.client.clone()).await.unwrap(), 1);
+    }
+
+    #[test]
+    /// # Panics
+    /// Panics when log_controller_error drops or mutates the message.
+    fn log_controller_error_returns_the_logged_message() {
+        let message = log_controller_error("mirror failure".to_owned());
+        assert_eq!(
+            message, "mirror failure",
+            "logged message must be preserved"
+        );
+    }
+
+    #[tokio::test]
+    /// # Panics
+    /// Panics when reconcile_all_endpoints skips listing or mirroring Endpoints.
+    async fn reconcile_all_endpoints_lists_and_creates_mirrored_slice() {
+        let api = MockApi::start().await;
+        let desired = mirror_plan(&manual())
+            .unwrap()
+            .into_iter()
+            .next()
+            .expect("desired slice");
+        api.route("GET", "/api/v1/endpoints", 200, list(vec![manual()], "5"));
+        route_endpoints(&api, manual());
+        route_slices(&api, vec![]);
+        api.route(
+            "POST",
+            "/apis/discovery.k8s.io/v1/namespaces/default/endpointslices",
+            201,
+            desired,
+        );
+        reconcile_all_endpoints(&api.client).await.unwrap();
+        let requests = api.requests();
+        assert!(
+            requests
+                .iter()
+                .any(|(method, path, _)| method == "GET" && path == "/api/v1/endpoints"),
+            "reconcile_all_endpoints must list Endpoints"
+        );
+        assert!(
+            requests
+                .iter()
+                .any(|(method, path, _)| { method == "POST" && path.ends_with("/endpointslices") }),
+            "reconcile_all_endpoints must create mirrored slice"
+        );
+    }
+
+    #[tokio::test]
+    /// # Panics
+    /// Panics when mirror_skipped misclassifies default/kubernetes or other services.
+    async fn mirror_skipped_only_skips_default_kubernetes() {
+        let api = MockApi::start().await;
+        let missing = json!({"kind":"Status","status":"Failure","code":404,"reason":"NotFound","message":"missing"});
+        api.route(
+            "GET",
+            "/api/v1/namespaces/kube-system/services/kubernetes",
+            404,
+            missing.clone(),
+        );
+        api.route(
+            "GET",
+            "/api/v1/namespaces/default/services/manual",
+            404,
+            missing,
+        );
+        let skipped = mirror_skipped(&api.client, "default", "kubernetes")
+            .await
+            .unwrap();
+        assert!(skipped, "default/kubernetes must be skipped");
+        let other_ns = mirror_skipped(&api.client, "kube-system", "kubernetes")
+            .await
+            .unwrap();
+        assert!(!other_ns, "kube-system/kubernetes must not be skipped");
+        let other_name = mirror_skipped(&api.client, "default", "manual")
+            .await
+            .unwrap();
+        assert!(!other_name, "default/manual must not be skipped");
+    }
+
+    #[tokio::test]
+    /// # Panics
+    /// Panics when mirroring sends PUT for an already current slice.
+    async fn mirror_update_skips_put_when_slice_is_current() {
+        let api = MockApi::start().await;
+        let mut existing = mirror_plan(&manual())
+            .unwrap()
+            .into_iter()
+            .next()
+            .expect("existing slice");
+        set_path(&mut existing, "/metadata/uid", json!("slice-uid"));
+        set_path(&mut existing, "/metadata/resourceVersion", json!("5"));
+        route_endpoints(&api, manual());
+        route_slices(&api, vec![existing]);
+        mirror_endpoints_once(api.client.clone(), "default", "manual")
+            .await
+            .unwrap();
+        let puts = api
+            .requests()
+            .into_iter()
+            .filter(|(method, _, _)| method == "PUT")
+            .count();
+        assert_eq!(puts, 0, "up-to-date mirror slice must not be updated");
+    }
+
+    #[tokio::test]
+    /// # Panics
+    /// Panics when mirroring skips PUT after a subset IP change.
+    async fn mirror_update_sends_put_when_endpoints_change() {
+        let api = MockApi::start().await;
+        let mut changed = manual();
+        set_path(&mut changed, "/subsets/0/addresses/0/ip", json!("10.0.0.2"));
+        let mut existing = mirror_plan(&manual())
+            .unwrap()
+            .into_iter()
+            .next()
+            .expect("existing slice");
+        set_path(&mut existing, "/metadata/uid", json!("slice-uid"));
+        set_path(&mut existing, "/metadata/resourceVersion", json!("5"));
+        route_endpoints(&api, changed);
+        route_slices(&api, vec![existing.clone()]);
+        api.route(
+            "PUT",
+            "/apis/discovery.k8s.io/v1/namespaces/default/endpointslices/manual",
+            200,
+            existing,
+        );
+        mirror_endpoints_once(api.client.clone(), "default", "manual")
+            .await
+            .unwrap();
+        let requests = api.requests();
+        assert!(
+            requests.iter().any(|(method, path, _)| {
+                method == "PUT" && path.ends_with("/endpointslices/manual")
+            }),
+            "changed slice must be updated with PUT"
+        );
+    }
+
+    #[tokio::test]
+    /// # Panics
+    /// Panics when mirror pruning deletes desired or foreign slices.
+    async fn mirror_delete_obsolete_deletes_only_owned_stale_slice() {
+        let api = MockApi::start().await;
+        let mut current = mirror_plan(&manual())
+            .unwrap()
+            .into_iter()
+            .next()
+            .expect("desired slice");
+        set_path(&mut current, "/metadata/uid", json!("current-uid"));
+        set_path(&mut current, "/metadata/resourceVersion", json!("5"));
+        let foreign = mirrored("foreign", "other-uid");
+        let stale = mirrored("stale", "ep-uid");
+        route_endpoints(&api, manual());
+        route_slices(&api, vec![current, foreign, stale]);
+        api.route(
+            "DELETE",
+            "/apis/discovery.k8s.io/v1/namespaces/default/endpointslices/stale",
+            200,
+            status_ok(),
+        );
+        mirror_endpoints_once(api.client.clone(), "default", "manual")
+            .await
+            .unwrap();
+        let deletes: Vec<String> = api
+            .requests()
+            .into_iter()
+            .filter(|(method, _, _)| method == "DELETE")
+            .map(|(_, path, _)| path)
+            .collect();
+        assert_eq!(
+            deletes,
+            vec!["/apis/discovery.k8s.io/v1/namespaces/default/endpointslices/stale"],
+            "only obsolete owned mirror slice is deleted"
+        );
     }
 }
