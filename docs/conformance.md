@@ -1,12 +1,13 @@
 # Kubernetes conformance evidence (`KP-41`)
 
 **Certification status:** `h3s` is **NOT CNCF Certified Kubernetes**, and this
-page does not claim certification or a passing conformance suite. `KP-41`
-remains **pending**. The measured official Kubernetes `v1.34.0`
-`[Conformance]` baseline is published below, including every failure category,
-because h3s deliberately runs a strict `restricted-v1` runtime profile and
-refuses Pods outside that boundary rather than weakening the profile to chase a
-score.
+page does not claim certification or a fully passing conformance suite. `KP-41`
+remains **pending** and is reserved for `v1.0.0`. The measured official
+Kubernetes `v1.34.0` `[Conformance]` score at `v0.19.0`
+(`07f1a9058f12034cff07d5658c809c73b84a957e`) is **70 / 424 passed** directly
+against the API server with zero proxies, zero shims, and zero `restricted-v1`
+relaxation. `PodDisruptionBudget` and `tetra-cli` `pod_profile_gen.rs` sync are
+slated for `v1.0.0`; they are not claimed in `v0.19.0`.
 
 ## Official test artifact and direct unproxied reproduction
 
@@ -17,6 +18,8 @@ score.
 - Test client target: admin kubeconfig pointing directly at
   `https://127.0.0.1:6443`; **no proxy, shim, port-forward, or request
   rewriting layer** sits between `e2e.test` and the API server.
+- No workarounds: zero `spec.unschedulable` patches, zero manual CoreDNS image
+  xattr stripping, and zero `restricted-v1` relaxation.
 
 Run the non-serial suite (8 Ginkgo nodes, skip `[Serial]`):
 
@@ -51,106 +54,173 @@ Run the serial suite (single Ginkgo node):
   --disable-log-dump=true
 ```
 
-### CoreDNS image disclosure
+## Out-of-box cap-free CoreDNS and live `v1/events`
+
+`v0.19.0` ships the default CoreDNS image
+`ghcr.io/hedronite/hedronetes-h3s/coredns:v1.11.3-nocap` (digest
+`sha256:cbf6a2fdb2c51cb00cdbcd624ae06c5666f1069d57029f3d54c3716da964148d`,
+manifest list for `linux/amd64,linux/arm64`) and a `--coredns-image` override
+(also accepted as `coredns-image` in server config YAML). On the pinned
+Kubernetes `v1.34.0` conformance run:
+
+- **Anonymous pull, zero auth:** no Docker credentials were present before
+  server boot and `ctr -n k8s.io images ls` was empty pre-boot; the default
+  image was pulled anonymously by CRI containerd as part of out-of-box
+  `h3s server` add-on startup.
+- **Zero xattr stripping:** mounting the image rootfs shows `/coredns` mode
+  `-r-xr-xr-x`; `getfattr -d -m - -P /tmp/coredns-mnt/coredns` and
+  `getcap /tmp/coredns-mnt/coredns` both produced empty output (no
+  `security.capability` xattr and no file capabilities). No modification was
+  performed.
+- **Ready under untouched `restricted-v1`:** the `kube-system/coredns` Pod
+  reached `1/1 Running` with `Ready=True` (`KubeletObservedReady`) and zero
+  restarts, with Pod securityContext
+  `{"runAsGroup":65532,"runAsNonRoot":true,"runAsUser":65532,"seccompProfile":{"type":"RuntimeDefault"}}`
+  and container securityContext
+  `{"allowPrivilegeEscalation":false,"capabilities":{"drop":["ALL"]},"readOnlyRootFilesystem":true}`.
+- **In-cluster DNS:** a restricted-v1 proof Pod resolved
+  `kubernetes.default.svc.cluster.local` to `10.43.0.1` and
+  `kube-dns.kube-system.svc.cluster.local` to `10.43.0.10` through Service
+  `kube-dns` (`10.43.0.10`, `53/UDP,53/TCP,9153/TCP`).
+- **Live `v1/events` from `h3s-scheduler`:** `kubectl describe pod` and
+  `kubectl get events -A` showed real core `v1` Events with
+  `source.component: h3s-scheduler` and `reason: Scheduled` for both the
+  CoreDNS Pod and the DNS proof Pod.
 
 The upstream `registry.k8s.io/coredns/coredns:v1.11.3` image carries the file
-capability `cap_net_bind_service=ep` on `/coredns`. Under `restricted-v1`
+capability `cap_net_bind_service=ep` on `/coredns`; under `restricted-v1`
 (drop-ALL capabilities + `no_new_privs`) both `youki` and `runc` fail to exec
-it (`exec /coredns: operation not permitted`). The conformance runs stripped
-that redundant xattr from `/coredns` in the local CoreDNS image copy on the
-throwaway VM. `restricted-v1` was not relaxed. This is an add-on/image
-compatibility item to fix separately.
+it (`exec /coredns: operation not permitted`). `v0.19.0` removes that
+incompatibility at the image source with the cap-free default image instead of
+stripping an xattr on the VM or relaxing `restricted-v1`. For operators who
+override `--coredns-image`, an image whose `/coredns` binary has file
+capabilities remains incompatible with `restricted-v1` and requires a cap-free
+build.
 
-## Measured scorecard: before vs after G3-1
+## Measured scorecard: baseline `24` → `v0.19.0` `70 / 424`
 
-Both runs used a fresh throwaway VM, one out-of-box `h3s server` with embedded
-native agent, and the exact commands above.
+All runs used a fresh throwaway Ubuntu 24.04 GCE `e2-standard-8` VM, one
+out-of-box `h3s server` with embedded native agent and containerd/youki/CNI
+runtime, and the exact commands above. Every row accounts for all `424`
+selected specs with `0` pending.
 
-| Revision | Non-serial (`395` selected) | Serial (`29` selected) | Combined (`424` selected) |
+| Stage | Revision | Non-serial (`395` selected) | Serial (`29` selected) | Combined (`424` selected) |
+| :--- | :--- | ---: | ---: | ---: |
+| Before G3-1 | `b47b688c` | 0 Passed / 395 Failed | 0 Passed / 29 Failed | **0 Passed / 424 Failed / 0 Pending** |
+| G3-1 baseline | `6cb2b017` | 20 Passed / 375 Failed | 4 Passed / 25 Failed | **24 Passed / 400 Failed / 0 Pending** |
+| Run 1 | `b4828f93` | 38 Passed / 357 Failed | 8 Passed / 21 Failed | **46 Passed / 378 Failed / 0 Pending** |
+| Run 2 | `2c403be0` | 58 Passed / 337 Failed | 8 Passed / 21 Failed | **66 Passed / 358 Failed / 0 Pending** |
+| **Run 3 (`v0.19.0`)** | **`07f1a905`** | **62 Passed / 333 Failed** | **8 Passed / 21 Failed** | **70 Passed / 354 Failed / 0 Pending** |
+
+Run 3 timing and accounting: non-serial ran `395` of `7132` specs in
+`2751.058 s` (suite `45m56.8s`); serial ran `29` of `7132` specs in
+`2298.250 s` (suite `38m21.2s`). JSON/JUnit/Ginkgo reports account for all
+`395 + 29 = 424` selected specs: **70 passed, 354 failed, 0 pending**.
+
+- **`v1/events` `observeEventAfterAction` hangs: `0`.** Both logs contain `0`
+  occurrences of `observeEventAfterAction` and `0` occurrences of
+  `failed to list *v1.Event`. Both previously hanging serial scheduler
+  predicates (`validates resource limits of pods that are allowed to run` and
+  `validates that NodeSelector is respected if not matching`) passed.
+- **API chunking worker panics: `0`.** The two API chunking specs ran to
+  normal completion: one passed (`should return chunks of results for list
+  calls`) and one failed with a normal assertion (`Expected <int>: 440 to be
+  == <int>: 400` at `chunking.go:202`). No API chunking panic or worker crash
+  occurred.
+- **Observed panics:** 11 upstream goroutine `Fail()` entries (`7` non-serial
+  at `apimachinery/resource_quota.go:2477`, `4` serial at
+  `framework/daemonset/fixtures.go:85`); none is API chunking and none dropped
+  a spec from the reports.
+
+### Run 3 (`07f1a905`) deltas from Run 2 (`2c403be0`)
+
+The `+4` passing delta comes from the G3-4a and G3-4b fixes:
+
+- `[sig-network] ServiceCIDR and IPAddress API | should support IPAddress API operations [Conformance]`
+- `[sig-network] ServiceCIDR and IPAddress API | should support ServiceCIDR API operations [Conformance]`
+- `[sig-instrumentation] Events API | should ensure that an event can be fetched, patched, deleted, and listed [Conformance]` (Event `source` field selector)
+- `[sig-node] Pods | should delete a collection of pods [Conformance]` (DeleteCollection 409 retry)
+
+## Failure breakdown: `354 = 237 A + 50 B + 67 C`
+
+Buckets follow the brief: **A** = `restricted-v1` security boundary refusals;
+**B** = out-of-scope optional APIs / Pack B `PDB`; **C** = remaining safe
+API/kubelet/controller gaps.
+
+### Bucket A — `restricted-v1` security boundary refusals: 237
+
+Pods outside the `restricted-v1` runtime profile are intentionally refused;
+the profile was not weakened. Exact profile reason counts:
+
+| Reason | Non-serial | Serial | Total |
 | :--- | ---: | ---: | ---: |
-| Before `b47b688c` | 0 Passed / 395 Failed | 0 Passed / 29 Failed | **0 Passed / 424 Failed / 0 Pending** |
-| After `6cb2b017` | 20 Passed / 375 Failed | 4 Passed / 25 Failed | **24 Passed / 400 Failed / 0 Pending** |
+| `exactly one ConfigMap or Secret volume source is required` | 100 | 0 | **100** |
+| `runtime requires an explicit non-root UID` | 66 | 3 | **69** |
+| `Pod contains an unsupported execution field` | 59 | 1 | **60** |
+| `runtime requires allowPrivilegeEscalation=false` | 4 | 0 | **4** |
+| `termination message policy is unsupported` | 3 | 0 | **3** |
+| `runtime requires all capabilities dropped` | 1 | 0 | **1** |
+| **Total** | **233** | **4** | **237** |
 
-The baseline (`b47b688c`) had all 424 specs fail in `BeforeEach` while
-`framework.CreateTestingNS` retried namespace creation: namespace admission
-rejected the standard `pod-security.kubernetes.io/audit` and `/warn` labels.
-After G3-1 (`6cb2b017`), namespace creation, Pod creation, watch, discovery,
-and kubectl flows reach the real API/kubelet behavior. No `spec.unschedulable`
-patch is required after G3-1a; `fieldSelector=spec.unschedulable=false`
-matches a Node whose `spec.unschedulable` is absent.
+### Bucket B — out-of-scope optional APIs / Pack B `PDB`: 50
 
-### Report reconciliation notes
+| Category | Non-serial | Serial | Total |
+| :--- | ---: | ---: | ---: |
+| CRDs / `apiextensions.k8s.io` | 22 | 0 | **22** |
+| Optional CSI plugin APIs (`CSIDriver`/`CSINode`/`CSIStorageCapacity`/`CSIInlineVolumes`/`VolumeAttachment`/CSI PV source) | 7 | 0 | **7** |
+| PriorityClass / scheduler preemption | 0 | 5 | **5** |
+| PodDisruptionBudget / DisruptionController | 5 | 0 | **5** |
+| ValidatingAdmissionPolicy | 4 | 0 | **4** |
+| Admission webhooks / `admissionregistration.k8s.io` discovery | 3 | 0 | **3** |
+| API Priority and Fairness (`FlowSchema`/`PriorityLevelConfiguration`) | 2 | 0 | **2** |
+| Ingress / IngressClass API | 0 | 0 | **0** |
+| Optional `events.k8s.io/v1` Events API | 0 | 0 | **0** |
+| Multi-node-only conformance requirements (`>= 2` nodes) | 1 | 1 | **2** |
+| **Total** | **44** | **6** | **50** |
 
-- The initial non-serial `--nodes=8` pass completed in `20m27.6s` and streamed
-  377 failed-spec reports. The upstream `API chunking` `BeforeEach` calls
-  `Failf` from a goroutine without `GinkgoRecover` when `PodTemplate` creation
-  fails, which crashes that worker before aggregate report flush. Direct
-  unproxied reruns resolved the 18 unreported specs (16 Passed, 2 Failed) and
-  17 `[sig-cli]` specs whose first attempt lacked `kubectl` on `PATH`
-  (4 Passed, 13 Failed). Final non-serial accounting is **20 / 375**.
-- The initial serial pass reported 13 failures, then hung in
-  `observeEventAfterAction` waiting on unimplemented `v1/events` for
-  `SchedulerPredicates [Serial] validates resource limits of pods that are
-  allowed to run`; it was interrupted after 35m04s and that spec is recorded
-  as Failed. Remaining serial specs were run directly in bounded passes;
-  `SchedulerPredicates ... NodeSelector ... if not matching` also hung in the
-  same `v1/events` observer and is recorded as Failed. Final serial accounting
-  is **4 / 25**.
+### Bucket C — remaining safe API/kubelet/controller gaps: 67
 
-## Failure breakdown: `400 = 221 A + 58 B + 121 C`
+| Category | Non-serial | Serial | Total |
+| :--- | ---: | ---: | ---: |
+| Workload/controller/kubelet pod startup or controller completion timeout (Jobs, CronJobs, StatefulSets, DaemonSets, ControllerRevision, activeDeadlineSeconds) | 25 | 7 | **32** |
+| Unimplemented API resource/subresource/verb (`ResourceQuota` 12, `LimitRange` 2) | 14 | 0 | **14** |
+| ReplicationController API missing | 11 | 4 | **15** |
+| Service proxy `SessionAffinity` (`ClientIP`) not implemented | 4 | 0 | **4** |
+| RuntimeClass overhead | 1 | 0 | **1** |
+| API chunking `remainingItemCount` continue/metadata semantics | 1 | 0 | **1** |
+| Core `v1` Event field selector (`source`) | 0 | 0 | **0** |
+| Pod DeleteCollection resourceVersion conflict | 0 | 0 | **0** |
+| **Total** | **56** | **11** | **67** |
 
-**Bucket A — `restricted-v1` security boundary refusals: 221.** Pods outside
-the `restricted-v1` runtime profile are intentionally refused; the profile was
-not weakened. Exact profile reason counts:
+Representative exact messages across the remaining failures:
 
-| Reason | Count |
-| :--- | ---: |
-| `exactly one ConfigMap or Secret volume source is required` | 91 |
-| `runtime requires an explicit non-root UID` | 66 |
-| `Pod contains an unsupported execution field` | 60 |
-| `runtime requires allowPrivilegeEscalation=false` | 3 |
-| `runtime requires all capabilities dropped` | 1 |
+```text
+Error creating Pod: Pod cannot run under the restricted-v1 runtime profile (k8s-1.34-h3s-0.9.1):
+exactly one ConfigMap or Secret volume source is required
 
-**Bucket B — out-of-scope / unimplemented optional Kubernetes APIs: 58.**
+creating CustomResourceDefinition: resource or subresource is not implemented
+Waiting for the pdb to be created with minAvailable 0 in namespace disruption-4985: resource or subresource is not implemented
+Conformance test suite needs a cluster with at least 2 nodes.
 
-| Category | Count |
-| :--- | ---: |
-| CRDs / `apiextensions.k8s.io` | 22 |
-| Optional CSI plugin APIs (CSIDriver/CSINode/CSIStorageCapacity/CSIInlineVolumes/VolumeAttachment/CSI PV source) | 7 |
-| `v1/events` (Events API and `v1/events` observer hangs) | 6 |
-| PodDisruptionBudget / DisruptionController | 5 |
-| PriorityClass / scheduler preemption | 5 |
-| ValidatingAdmissionPolicy | 4 |
-| Admission webhooks / `admissionregistration.k8s.io` | 3 |
-| API Priority and Fairness | 2 |
-| Ingress / IngressClass API | 2 |
-| Multi-node-only conformance requirements (`>= 2` nodes) | 2 |
+failed to ensure job completion in namespace: job-701: Timed out after 900.000s.
+expected job "job-701/indexed-job" to have 4 successful pods. got 0
+ClientIP affinity is not implemented by the native Service proxy
+failed to create RuntimeClass resource: RuntimeClass overhead is not supported
+Expected <int>: 440 to be == <int>: 400
+```
 
-**Bucket C — remaining safe API/kubelet/controller gaps: 121.** Top categories:
+`restricted-v1` remains enforced and untouched.
 
-| Category | Count |
-| :--- | ---: |
-| Unimplemented API resource/subresource/verb | 26 |
-| Missing protobuf API group/kind support (`batch`, `storage.k8s.io`, etc.) | 23 |
-| `metadata.name` validation mismatch on Pod/ConfigMap create | 15 |
-| Workload/controller/kubelet pod startup timeout | 14 |
-| ReplicationController API missing | 10 |
-| `DeleteCollection` / collection verb not implemented | 7 |
-| Service proxy `SessionAffinity` (`ClientIP`) not implemented | 4 |
-| EndpointSlice/Endpoints/Service status convergence | 3 |
-| Auth review / Certificates API gaps | 3 |
-| PodTemplate API missing (API chunking `BeforeEach`) | 2 |
-| Service type transitions not supported | 2 |
-| Websocket exec/log streaming framing gaps | 2 |
-| Update requires `metadata.resourceVersion` semantics | 2 |
-| Other single-spec API gaps (Pod graceful deletion timestamp, RuntimeClass overhead, empty Secret key, `dryRun`, kubectl proxy version subresource, Namespace status patch annotation, Endpoints strategic merge, Table 406/404) | 8 |
+## What this means for `KP-41`
 
-The 24 passing specs after G3-1 are 16 recovered non-serial specs (watch,
-EndpointSlice/Service, immutable ConfigMap/Secret, Pod/Node/SA lifecycle,
-server version), 4 `[sig-cli]` specs (`version`, `cluster-info`,
-`api-versions`, proxy `--unix-socket`), and 4 serial namespace/scheduler specs.
+`KP-41` stays **pending**: `h3s` is **not CNCF Certified Kubernetes** and the
+official `v1.34.0` suite passes **70 of 424** `[Conformance]` specs at
+`v0.19.0` (`07f1a905`). The published number is the measured direct unproxied
+scorecard, with the full remaining failure ledger above. `PodDisruptionBudget`
+and `tetra-cli` `pod_profile_gen.rs` sync are slated for `v1.0.0`; `v1.0.0` is
+not claimed, and `restricted-v1` remains enforced.
 
-## Live 50-node HA Postgres `TLSv1.3` soak (`KP-42`)
+## Live 50-node HA Postgres `TLSv1.3` soak (`KP-42`, `v0.18.0`)
 
 Measured on a throwaway VM with **3 active-active `h3s server` processes** and
 **50 real `h3s agent` processes** (`node-01`..`node-50`) sharing one PostgreSQL
@@ -178,11 +248,3 @@ leader Lease:
   cycles completed during failover/test with **0 errors**; the restarted
   former leader rejoined as follower; all 3 servers `/readyz=ok` and Postgres
   still `TLSv1.3 | 27`.
-
-## What this means for `KP-41`
-
-`KP-41` stays **pending**: `h3s` is not CNCF Certified Kubernetes and the
-official suite currently passes 24 of 424 `[Conformance]` specs. The published
-number is an honest baseline measured directly against the API server; the
-remaining safe Bucket C work is tracked separately and `restricted-v1` remains
-enforced.

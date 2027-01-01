@@ -1288,6 +1288,55 @@ Shipped on `e64c14c4fa9b00035a6f65fcf2ef974ed354464c`, merged in PR #71 on
   IPv6 `NetworkPolicy`, Firecracker, `libkrun`, macOS `h3s agent`, and full
   `KP-41` certification remain unshipped; `v1.0.0` stays reserved.
 
+### v0.19.0 — conformance uplift to 70/424, cap-free CoreDNS, and API surface (shipped)
+
+- **Measured direct unproxied `v1.34.0` `[Conformance]` scorecard
+  (`07f1a9058f12034cff07d5658c809c73b84a957e`):** official `e2e.test` v1.34.0 /
+  Ginkgo `2.21.0` against `https://127.0.0.1:6443` with zero proxies, shims, or
+  `restricted-v1` relaxation reached **70 / 424 passed** (`62` non-serial +
+  `8` serial), **354 failed**, **0 pending**. Progression: `24/424` baseline
+  (`6cb2b017`) → `46/424` Run 1 (`b4828f93`) → `66/424` Run 2 (`2c403be0`) →
+  **`70/424` Run 3 (`07f1a905`)**. Failure ledger: **237 Bucket A**
+  `restricted-v1` security boundary refusals (`100` volume-source shape, `69`
+  non-root UID, `60` unsupported execution field, `4` privilege escalation,
+  `3` termination-message policy, `1` capabilities drop), **50 Bucket B**
+  out-of-scope optional APIs / Pack B `PDB` (`22` CRDs, `7` CSI optional APIs,
+  `5` PriorityClass/preemption, `5` PDB, `4` ValidatingAdmissionPolicy, `3`
+  admission webhooks/discovery, `2` APF, `2` multi-node-only), and **67
+  Bucket C** remaining safe gaps (`32` workload/controller timeouts, `14`
+  ResourceQuota/LimitRange APIs, `15` ReplicationController, `4` Service proxy
+  `ClientIP`, `1` RuntimeClass overhead, `1` API chunking metadata). `0`
+  `observeEventAfterAction` hangs and `0` API chunking panics; 11 upstream
+  goroutine `Fail()` entries did not drop any spec from the reports.
+- **Conformance API and runtime surface (PRs `#133`–`#156`):** pinned
+  protobuf groups, core/v1 `Event` plus `events.k8s.io/v1` Event with list
+  projection, scheduler-emitted Pod Events with node/scheduler RBAC, core/v1
+  Event `source` field selector, `IngressClass`, `PodTemplate`,
+  `ServiceCIDR`/`IPAddress`, `CertificateSigningRequest` CRUD/approval (PEM
+  validation; no auto-approve or automatic signer), virtual POST-only
+  `TokenReview`/`SubjectAccessReview`/`SelfSubjectAccessReview`/
+  `LocalSubjectAccessReview` (zero storage writes, zero token echo),
+  `DeleteCollection` with `409` retry, side-effect-free `dryRun=All`,
+  Service type transitions and Endpoints convergence, Pod logs over
+  HTTP/WebSocket and v5/legacy exec framing, Pod graceful deletion,
+  EndpointSlice mirroring, NodeAuthorizer namespaced core/v1 Event writes and
+  Pod deletecollection deny, and Namespace `/status` PSA revalidation.
+- **Cap-free CoreDNS out of the box:** default image
+  `ghcr.io/hedronite/hedronetes-h3s/coredns:v1.11.3-nocap` with
+  `--coredns-image` / `coredns-image` override; anonymous GHCR pull, Pod
+  `Ready=True` under untouched `restricted-v1`, `getfattr`/`getcap` empty, no
+  xattr stripping, and in-cluster DNS via `10.43.0.10`. Live
+  `h3s-scheduler` core/v1 Events displayed by `kubectl describe pod` and
+  `kubectl get events -A`.
+- **Honest boundaries:** `h3s` is **not CNCF Certified Kubernetes** and
+  `KP-41` remains pending. `PodDisruptionBudget` (and Pack B `PDB`) and
+  `tetra-cli` `pod_profile_gen.rs` sync are slated for `v1.0.0`; CRDs,
+  admission webhooks, automatic root CA rotation, IPv6 `NetworkPolicy`,
+  Firecracker, `libkrun`, macOS `h3s agent`, and `v1.0.0` itself remain
+  unshipped. `restricted-v1` is untouched; see
+  [`docs/conformance.md`](./docs/conformance.md) for exact commands,
+  scorecard, and failure ledger.
+
 ### v1.0.0 — M2 (reserved; contains the old “v0.3” and “v1.0” scopes)
 
 Not shipped. Nothing below is present tense.
@@ -1299,8 +1348,12 @@ Not shipped. Nothing below is present tense.
   hardening slices. Server-Side Apply, Geode secrets encryption, and Traefik
   and ServiceLB shipped in v0.11.0; bound ServiceAccount tokens in v0.10.0.
 - Full Kubernetes conformance at the k3s bar for the pinned minor;
-  official conformance baseline (`KP-41`, direct `v1.34.0` `[Conformance]`)
-  is measured and pending (`24 / 424` passed; not CNCF Certified).
+  official conformance scorecard (`KP-41`, direct `v1.34.0` `[Conformance]`)
+  is measured at `70 / 424` passed in `v0.19.0` (`07f1a905`) and remains
+  pending (not CNCF Certified). `PodDisruptionBudget` and `tetra-cli`
+  `pod_profile_gen.rs` sync are slated for `v1.0.0`; CRDs, admission
+  webhooks, automatic CA rotation, Firecracker, `libkrun`, and macOS
+  `h3s agent` remain unshipped.
 - musl static release binaries, `amd64` + `arm64`, and the external lazy
   runtime installer shipped in v0.14.0 (`KP-39`). Offline `h3s backup`,
   `h3s restore`, and the written upgrade sentence shipped in v0.11.1.
