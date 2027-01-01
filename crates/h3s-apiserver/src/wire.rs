@@ -744,6 +744,35 @@ mod tests {
 
     #[test]
     /// # Panics
+    /// Panics when a core/v1 PodTemplate protobuf envelope fails to round-trip.
+    fn protobuf_podtemplate_round_trip() {
+        let mut labels = DynamicMessage::new(
+            POOL.get_message_by_name("k8s.io.apimachinery.pkg.apis.meta.v1.ObjectMeta")
+                .expect("ObjectMeta descriptor"),
+        );
+        labels.set_field_by_name("name", Pb::String("tmpl".into()));
+        let mut template =
+            dynamic("k8s.io.api.core.v1.PodTemplateSpec").expect("PodTemplateSpec descriptor");
+        template.set_field_by_name("metadata", Pb::Message(labels));
+        let mut podtemplate =
+            dynamic("k8s.io.api.core.v1.PodTemplate").expect("PodTemplate descriptor");
+        podtemplate.set_field_by_name("template", Pb::Message(template));
+        let value = decode_grouped("v1", "PodTemplate", &podtemplate);
+        assert_eq!(
+            value.pointer("/apiVersion"),
+            Some(&json!("v1")),
+            "apiVersion"
+        );
+        assert_eq!(value.pointer("/kind"), Some(&json!("PodTemplate")), "kind");
+        assert_eq!(
+            value.pointer("/template/metadata/name"),
+            Some(&json!("tmpl")),
+            "template name"
+        );
+    }
+
+    #[test]
+    /// # Panics
     /// Panics when unsupported protobuf groups or unregistered kinds are accepted.
     fn protobuf_rejects_unsupported_groups_and_unregistered_kinds() {
         let object = dynamic("k8s.io.api.core.v1.ConfigMap").expect("ConfigMap descriptor");

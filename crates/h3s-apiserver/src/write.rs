@@ -430,7 +430,8 @@ fn normalized_name(verb: &str, value: &mut Value) -> Result<String> {
             .map(str::to_owned)
         {
             let suffix = uuid::Uuid::new_v4().simple().to_string();
-            let short = suffix.get(..8).unwrap_or(&suffix);
+            let short = suffix.get(..5).unwrap_or(&suffix);
+            let prefix: String = prefix.chars().take(58).collect();
             crate::json_set(
                 value,
                 &["metadata", "name"],

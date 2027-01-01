@@ -581,3 +581,41 @@ async fn dry_run_scale_patch_leaves_store_unchanged() {
         "stored replicas unchanged"
     );
 }
+
+/// # Panics
+/// Panics when empty Secret or ConfigMap keys are accepted or valid keys rejected.
+#[tokio::test]
+async fn secret_rejects_empty_data_and_string_data_keys() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = Server::start(dir.path()).await;
+    s.namespace("team-a").await;
+    let secrets = "/api/v1/namespaces/team-a/secrets";
+    let bad_data = json!({"apiVersion":"v1","kind":"Secret","metadata":{"name":"bad-data"},"data":{"":"eA=="}});
+    let (code, body) = s.json(s.admin(), "POST", secrets, bad_data).await;
+    assert_eq!(code, 422, "{body}");
+    assert_eq!(body.pointer("/reason"), Some(&json!("Invalid")), "reason");
+    let bad_string = json!({"apiVersion":"v1","kind":"Secret","metadata":{"name":"bad-string"},"stringData":{"":"x"}});
+    let (code, body) = s.json(s.admin(), "POST", secrets, bad_string).await;
+    assert_eq!(code, 422, "{body}");
+    assert_eq!(body.pointer("/reason"), Some(&json!("Invalid")), "reason");
+    let good =
+        json!({"apiVersion":"v1","kind":"Secret","metadata":{"name":"good"},"data":{"key":"eA=="}});
+    let (code, body) = s.json(s.admin(), "POST", secrets, good).await;
+    assert_eq!(code, 201, "{body}");
+    let cm =
+        json!({"apiVersion":"v1","kind":"ConfigMap","metadata":{"name":"bad-cm"},"data":{"":"x"}});
+    let (code, body) = s
+        .json(
+            s.admin(),
+            "POST",
+            "/api/v1/namespaces/team-a/configmaps",
+            cm,
+        )
+        .await;
+    assert_eq!(code, 422, "{body}");
+    assert_eq!(
+        body.pointer("/reason"),
+        Some(&json!("Invalid")),
+        "cm reason"
+    );
+}
