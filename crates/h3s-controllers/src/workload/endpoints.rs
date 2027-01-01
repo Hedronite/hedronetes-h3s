@@ -1409,6 +1409,12 @@ mod mutation_tests {
         set_path(&mut ep, "/metadata/ownerReferences/0/uid", json!(uid));
         ep
     }
+    fn service_json(name: &str, uid: &str) -> Value {
+        json!({"apiVersion":"v1","kind":"Service","metadata":{"name":name,"namespace":"default","uid":uid}})
+    }
+    fn status_ok() -> Value {
+        json!({"kind":"Status","status":"Success","code":200})
+    }
 
     #[tokio::test]
     /// # Panics
@@ -1756,11 +1762,15 @@ mod mutation_tests {
 
     #[tokio::test]
     /// # Panics
-    async fn endpoint_gc_removes_orphaned_endpoints_and_keeps_named_owner() {
+    async fn endpoint_gc_keeps_same_uid_and_deletes_recreated_service_endpoints() {
         let api = MockApi::start().await;
         let svc = service();
-        let orphan = endpoint_owned("orphan", "missing", "gone", &svc);
-        let owned = endpoint_owned("ghost", "ghost", "ghost-uid", &svc);
+        let live = endpoint_owned("live", "live", "same-uid", &svc);
+        let recreated = endpoint_owned("recreated", "recreated", "old-uid", &svc);
+        let live_service = "/api/v1/namespaces/default/services/live";
+        let recreated_service = "/api/v1/namespaces/default/services/recreated";
+        let live_delete = "/api/v1/namespaces/default/endpoints/live";
+        let recreated_delete = "/api/v1/namespaces/default/endpoints/recreated";
         api.route(
             "GET",
             "/apis/discovery.k8s.io/v1/endpointslices",
@@ -1771,23 +1781,24 @@ mod mutation_tests {
             "GET",
             "/api/v1/endpoints",
             200,
-            list(vec![orphan, owned], "7"),
+            list(vec![live, recreated], "7"),
         );
+        api.route("GET", live_service, 200, service_json("live", "same-uid"));
         api.route(
             "GET",
-            "/api/v1/namespaces/default/services/ghost",
+            recreated_service,
             200,
-            json!({"apiVersion":"v1","kind":"Service","metadata":{"name":"ghost","namespace":"default","uid":"ghost-uid"}}),
+            service_json("recreated", "new-uid"),
         );
-        api.route(
-            "DELETE",
-            "/api/v1/namespaces/default/endpoints/orphan",
-            200,
-            json!({"kind":"Status","status":"Success","code":200}),
-        );
+        api.route("DELETE", live_delete, 200, status_ok());
+        api.route("DELETE", recreated_delete, 200, status_ok());
         assert_eq!(endpoint_gc_once(api.client.clone()).await.unwrap(), 1);
-        assert!(api.requests().iter().any(|(method, path, _)| {
-            method == "DELETE" && path.ends_with("/endpoints/orphan")
-        }));
+        let deletes: Vec<String> = api
+            .requests()
+            .iter()
+            .filter(|(method, _, _)| method == "DELETE")
+            .map(|(_, path, _)| path.clone())
+            .collect();
+        assert_eq!(deletes, vec![recreated_delete.to_owned()]);
     }
 }

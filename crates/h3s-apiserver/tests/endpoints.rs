@@ -356,15 +356,13 @@ async fn endpoints(s: &Server, name: &str) -> (u16, Value) {
 
 /// # Panics
 /// Panics when endpoint reconciliation or garbage collection fails.
-#[expect(
-    clippy::expect_used,
-    reason = "test fixture reconciliation must succeed"
-)]
 async fn tick_named(client: &Client, name: &str) {
-    endpoints_once(client.clone(), "default", name)
-        .await
-        .expect("endpoint reconciliation");
-    endpoint_gc_once(client.clone()).await.expect("endpoint GC");
+    if let Err(error) = endpoints_once(client.clone(), "default", name).await {
+        panic!("endpoint reconciliation failed: {error}");
+    }
+    if let Err(error) = endpoint_gc_once(client.clone()).await {
+        panic!("endpoint GC failed: {error}");
+    }
 }
 
 fn subset_for(endpoints: &Value, port: i64) -> Option<&Value> {
@@ -380,9 +378,10 @@ fn subset_for(endpoints: &Value, port: i64) -> Option<&Value> {
 
 /// # Panics
 /// Panics when the temporary test directory cannot be created.
-#[expect(clippy::expect_used, reason = "test fixture tempdir must be created")]
 async fn server() -> (tempfile::TempDir, Server) {
-    let dir = tempfile::tempdir().expect("test tempdir must be created");
+    let Ok(dir) = tempfile::tempdir() else {
+        panic!("test tempdir must be created");
+    };
     let s = Server::start(dir.path()).await;
     (dir, s)
 }
