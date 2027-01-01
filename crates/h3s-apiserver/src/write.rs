@@ -299,6 +299,28 @@ async fn collect_matching_objects(
 }
 
 /// # Errors
+/// Returns an error when per-object delete fails after 409 retries.
+async fn delete_collection_item(single: &Write<'_>) -> Result<bool> {
+    for _ in 0..4 {
+        let error = match single.delete(json!({})).await {
+            Ok(_) => return Ok(true),
+            Err(error) => error,
+        };
+        if matches!(error.code, 404) {
+            return Ok(false);
+        }
+        if !matches!(error.code, 409) {
+            return Err(error);
+        }
+    }
+    Err(Failure::new(
+        409,
+        "Conflict",
+        "delete collection retries exhausted",
+    ))
+}
+
+/// # Errors
 /// Returns an error when collection selectors, listing, or per-object delete fails.
 async fn delete_collection_write(write: &Write<'_>, query: &Query) -> Result<Response> {
     let selection = selectors::Selection::parse(
@@ -326,8 +348,9 @@ async fn delete_collection_write(write: &Write<'_>, query: &Query) -> Result<Res
             verb: "delete",
             dry_run: write.dry_run,
         };
-        let _response = single.delete(json!({})).await?;
-        items.push(value);
+        if delete_collection_item(&single).await? {
+            items.push(value);
+        }
     }
     Ok(Json(json!({
         "apiVersion": write.target.resource.api_version(),
@@ -1551,7 +1574,12 @@ async fn bind(api: &Api, target: &Target, value: Value) -> Result<Response> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use h3s_storage::{Error, Lease, LeaseId, ObjectList, SqliteStore, WatchSelect, WatchStream};
+    use std::future::Future;
+    use std::pin::Pin;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
+    use std::time::Duration;
 
     /// # Panics
     ///
@@ -2059,5 +2087,305 @@ mod tests {
                 .unwrap();
             assert!(store.get(&k).await.unwrap().is_none(), "{suffix}");
         }
+    }
+
+    struct ConflictOnDelete {
+        inner: SqliteStore,
+        conflicts: AtomicUsize,
+    }
+
+    impl ConflictOnDelete {
+        fn new(inner: SqliteStore, conflicts: usize) -> Self {
+            Self {
+                inner,
+                conflicts: AtomicUsize::new(conflicts),
+            }
+        }
+    }
+
+    impl Storage for ConflictOnDelete {
+        fn get<'life0, 'life1, 'async_trait>(
+            &'life0 self,
+            key: &'life1 StoreKey,
+        ) -> Pin<
+            Box<
+                dyn Future<Output = h3s_storage::Result<Option<StoredObject>>>
+                    + Send
+                    + 'async_trait,
+            >,
+        >
+        where
+            'life0: 'async_trait,
+            'life1: 'async_trait,
+            Self: 'async_trait,
+        {
+            Box::pin(async move { self.inner.get(key).await })
+        }
+
+        fn list<'life0, 'async_trait>(
+            &'life0 self,
+            sel: ListSelect,
+        ) -> Pin<Box<dyn Future<Output = h3s_storage::Result<ObjectList>> + Send + 'async_trait>>
+        where
+            'life0: 'async_trait,
+            Self: 'async_trait,
+        {
+            Box::pin(async move { self.inner.list(sel).await })
+        }
+
+        fn create<'life0, 'async_trait>(
+            &'life0 self,
+            obj: StoredObject,
+        ) -> Pin<Box<dyn Future<Output = h3s_storage::Result<StoredObject>> + Send + 'async_trait>>
+        where
+            'life0: 'async_trait,
+            Self: 'async_trait,
+        {
+            Box::pin(async move { self.inner.create(obj).await })
+        }
+
+        fn update<'life0, 'async_trait>(
+            &'life0 self,
+            obj: StoredObject,
+            rv: h3s_storage::ResourceVersion,
+        ) -> Pin<Box<dyn Future<Output = h3s_storage::Result<StoredObject>> + Send + 'async_trait>>
+        where
+            'life0: 'async_trait,
+            Self: 'async_trait,
+        {
+            Box::pin(async move { self.inner.update(obj, rv).await })
+        }
+
+        fn delete<'life0, 'life1, 'async_trait>(
+            &'life0 self,
+            key: &'life1 StoreKey,
+            rv: h3s_storage::ResourceVersion,
+        ) -> Pin<Box<dyn Future<Output = h3s_storage::Result<()>> + Send + 'async_trait>>
+        where
+            'life0: 'async_trait,
+            'life1: 'async_trait,
+            Self: 'async_trait,
+        {
+            Box::pin(async move {
+                let remaining = self.conflicts.load(Ordering::SeqCst);
+                if remaining > 0 {
+                    self.conflicts.store(remaining - 1, Ordering::SeqCst);
+                    return Err(Error::Conflict {
+                        expected: rv,
+                        actual: rv.saturating_add(1),
+                    });
+                }
+                self.inner.delete(key, rv).await
+            })
+        }
+
+        fn watch<'life0, 'async_trait>(
+            &'life0 self,
+            sel: WatchSelect,
+        ) -> Pin<Box<dyn Future<Output = h3s_storage::Result<WatchStream>> + Send + 'async_trait>>
+        where
+            'life0: 'async_trait,
+            Self: 'async_trait,
+        {
+            Box::pin(async move { self.inner.watch(sel).await })
+        }
+
+        fn compact<'life0, 'async_trait>(
+            &'life0 self,
+            rev: h3s_storage::ResourceVersion,
+        ) -> Pin<Box<dyn Future<Output = h3s_storage::Result<()>> + Send + 'async_trait>>
+        where
+            'life0: 'async_trait,
+            Self: 'async_trait,
+        {
+            Box::pin(async move { self.inner.compact(rev).await })
+        }
+
+        fn maintain<'life0, 'async_trait>(
+            &'life0 self,
+            window: h3s_storage::ResourceVersion,
+        ) -> Pin<Box<dyn Future<Output = h3s_storage::Result<u64>> + Send + 'async_trait>>
+        where
+            'life0: 'async_trait,
+            Self: 'async_trait,
+        {
+            Box::pin(async move { self.inner.maintain(window).await })
+        }
+
+        fn lease_grant<'life0, 'async_trait>(
+            &'life0 self,
+            ttl: Duration,
+        ) -> Pin<Box<dyn Future<Output = h3s_storage::Result<Lease>> + Send + 'async_trait>>
+        where
+            'life0: 'async_trait,
+            Self: 'async_trait,
+        {
+            Box::pin(async move { self.inner.lease_grant(ttl).await })
+        }
+
+        fn lease_keepalive<'life0, 'async_trait>(
+            &'life0 self,
+            id: LeaseId,
+        ) -> Pin<Box<dyn Future<Output = h3s_storage::Result<()>> + Send + 'async_trait>>
+        where
+            'life0: 'async_trait,
+            Self: 'async_trait,
+        {
+            Box::pin(async move { self.inner.lease_keepalive(id).await })
+        }
+    }
+
+    /// # Panics
+    /// Panics when the fixed test user cannot be built.
+    fn test_user() -> h3s_auth::User {
+        h3s_auth::User {
+            name: "alice".into(),
+            groups: vec![],
+        }
+    }
+
+    fn delete_write_fixture<'a>(api: &'a Api, user: &'a User, target: &'a Target) -> Write<'a> {
+        Write {
+            api,
+            user,
+            target,
+            verb: "delete",
+            dry_run: false,
+        }
+    }
+
+    /// # Panics
+    /// Panics when delete_collection_item handles missing or malformed objects incorrectly.
+    #[tokio::test]
+    async fn delete_collection_item_skips_missing_and_propagates_errors() {
+        let store: Arc<dyn Storage> = Arc::new(SqliteStore::open(":memory:").await.unwrap());
+        let api = Api::new(Arc::clone(&store)).await.unwrap();
+        let user = test_user();
+        let missing = write_target("ConfigMap", Some("team-a"), Some("missing"));
+        let single = delete_write_fixture(&api, &user, &missing);
+        assert_eq!(
+            delete_collection_item(&single).await.ok(),
+            Some(false),
+            "missing object skipped"
+        );
+        let bad_key = key("/registry/configmaps/team-a/bad".into()).unwrap();
+        store
+            .create(StoredObject {
+                key: bad_key,
+                value: b"{invalid".to_vec(),
+                revision: 0,
+            })
+            .await
+            .unwrap();
+        let bad = write_target("ConfigMap", Some("team-a"), Some("bad"));
+        let single = delete_write_fixture(&api, &user, &bad);
+        let failure = delete_collection_item(&single).await.unwrap_err();
+        assert_eq!(
+            failure.code, 500,
+            "malformed stored object error propagated"
+        );
+    }
+
+    /// # Panics
+    /// Panics when delete_collection_item does not retry up to four conflicts.
+    #[tokio::test]
+    async fn delete_collection_item_retries_conflicts_up_to_four_attempts() {
+        let user = test_user();
+        for (conflicts, expected) in [(3usize, Ok(true)), (4usize, Err(409))] {
+            let store = Arc::new(ConflictOnDelete::new(
+                SqliteStore::open(":memory:").await.unwrap(),
+                conflicts,
+            ));
+            let cloned: Arc<ConflictOnDelete> = Arc::clone(&store);
+            let storage: Arc<dyn Storage> = cloned;
+            let api = Api::new(Arc::clone(&storage)).await.unwrap();
+            let k = key("/registry/configmaps/team-a/held".into()).unwrap();
+            storage
+                .create(StoredObject {
+                    key: k.clone(),
+                    value: serde_json::to_vec(&json!({
+                        "apiVersion": "v1", "kind": "ConfigMap",
+                        "metadata": {"name": "held", "namespace": "team-a"}
+                    }))
+                    .unwrap(),
+                    revision: 0,
+                })
+                .await
+                .unwrap();
+            let target = write_target("ConfigMap", Some("team-a"), Some("held"));
+            let single = delete_write_fixture(&api, &user, &target);
+            let outcome = delete_collection_item(&single)
+                .await
+                .map_err(|error| error.code);
+            assert_eq!(outcome, expected, "conflicts={conflicts}");
+            assert_eq!(
+                store.conflicts.load(Ordering::SeqCst),
+                0,
+                "conflict count consumed"
+            );
+            assert_eq!(
+                storage.get(&k).await.unwrap().is_none(),
+                expected.is_ok(),
+                "object deletion outcome conflicts={conflicts}"
+            );
+        }
+    }
+
+    /// # Panics
+    /// Panics when deletecollection rejects invalid selectors incorrectly.
+    #[tokio::test]
+    async fn delete_collection_write_rejects_invalid_selector() {
+        let store: Arc<dyn Storage> = Arc::new(SqliteStore::open(":memory:").await.unwrap());
+        let api = Api::new(Arc::clone(&store)).await.unwrap();
+        let user = test_user();
+        let target = write_target("ConfigMap", Some("team-a"), None);
+        let write = Write {
+            api: &api,
+            user: &user,
+            target: &target,
+            verb: "deletecollection",
+            dry_run: false,
+        };
+        let query = Query {
+            params: std::collections::BTreeMap::from([("fieldSelector".into(), "invalid".into())]),
+            commands: Vec::new(),
+        };
+        let failure = delete_collection_write(&write, &query).await.unwrap_err();
+        assert_eq!(failure.code, 400, "invalid selector error");
+    }
+
+    /// # Panics
+    /// Panics when deletecollection fails on a stored object without metadata.name.
+    #[tokio::test]
+    async fn delete_collection_write_skips_objects_without_metadata_name() {
+        let store: Arc<dyn Storage> = Arc::new(SqliteStore::open(":memory:").await.unwrap());
+        let api = Api::new(Arc::clone(&store)).await.unwrap();
+        let k = key("/registry/configmaps/team-a/nameless".into()).unwrap();
+        store
+            .create(StoredObject {
+                key: k,
+                value: serde_json::to_vec(&json!({
+                    "apiVersion": "v1", "kind": "ConfigMap", "metadata": {}
+                }))
+                .unwrap(),
+                revision: 0,
+            })
+            .await
+            .unwrap();
+        let user = test_user();
+        let target = write_target("ConfigMap", Some("team-a"), None);
+        let write = Write {
+            api: &api,
+            user: &user,
+            target: &target,
+            verb: "deletecollection",
+            dry_run: false,
+        };
+        let query = Query {
+            params: std::collections::BTreeMap::new(),
+            commands: Vec::new(),
+        };
+        let response = delete_collection_write(&write, &query).await.unwrap();
+        assert_eq!(response.status(), 200, "nameless object skipped");
     }
 }

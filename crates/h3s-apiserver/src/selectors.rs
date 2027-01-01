@@ -94,6 +94,11 @@ fn field_value(value: &Value, path: &str) -> String {
     if current.is_null() && path == "spec.unschedulable" {
         return "false".into();
     }
+    if matches!(path, "source") {
+        if let Value::Object(map) = current {
+            return scalar_field_value(map.get("component").unwrap_or(&Value::Null));
+        }
+    }
     scalar_field_value(current)
 }
 
@@ -449,6 +454,7 @@ fn supported_field_selector(kind: &str, key: &str) -> bool {
         ("Event", "involvedObject.fieldPath"),
         ("Event", "reason"),
         ("Event", "reportingComponent"),
+        ("Event", "source"),
         ("Event", "type"),
         ("Event", "regarding.kind"),
         ("Event", "regarding.namespace"),
@@ -686,6 +692,40 @@ mod tests {
         assert!(
             !miss.matches(&event),
             "non-matching regarding name rejected"
+        );
+    }
+
+    /// # Panics
+    /// Panics when Event source component selectors stop matching core Source objects.
+    #[test]
+    fn event_source_selector_matches_component() {
+        let projected = json!({"source":{"component":"test-controller","host":"node-1"}});
+        let selected = Selection::parse("", "source=test-controller", "Event").unwrap();
+        assert!(selected.matches(&projected), "source selector matches");
+        assert!(
+            !Selection::parse("", "source=other", "Event")
+                .unwrap()
+                .matches(&projected),
+            "other source rejected"
+        );
+        assert_eq!(
+            field_value(&json!({"source":{"component":"kubelet"}}), "source"),
+            "kubelet",
+            "nested source component"
+        );
+        assert_eq!(
+            field_value(&json!({"other":{"component":"x"}}), "other"),
+            "",
+            "non-source object stays scalar"
+        );
+        assert_eq!(
+            field_value(&json!({"source":"literal"}), "source"),
+            "literal",
+            "plain source string"
+        );
+        assert!(
+            Selection::parse("", "source=test-controller", "ConfigMap").is_err(),
+            "source selector is Event-only"
         );
     }
 }

@@ -13,7 +13,7 @@ use h3s_storage::{
     WatchSelect,
 };
 use serde::{Deserialize, Serialize};
-use serde_json::json;
+use serde_json::{json, Value};
 use std::{collections::BTreeMap, convert::Infallible, sync::Arc, time::Duration};
 
 fn format_read_response(
@@ -294,6 +294,122 @@ async fn list_step(
     })
 }
 
+fn project_events_v1_to_core(value: &Value) -> Value {
+    json!({
+        "apiVersion": "v1",
+        "kind": "Event",
+        "metadata": value.get("metadata").cloned().unwrap_or_default(),
+        "involvedObject": value.get("regarding").cloned().unwrap_or_default(),
+        "reason": value.get("reason").cloned().unwrap_or_default(),
+        "message": value.get("note").cloned().unwrap_or_default(),
+        "type": value.get("type").cloned().unwrap_or_default(),
+        "action": value.get("action").cloned().unwrap_or_default(),
+        "eventTime": value.get("eventTime").cloned().unwrap_or_default(),
+        "series": value.get("series").cloned().unwrap_or_default(),
+        "reportingComponent": value.get("reportingController").cloned().unwrap_or_default(),
+        "reportingInstance": value.get("reportingInstance").cloned().unwrap_or_default(),
+        "source": {
+            "component": value.get("reportingController").cloned().unwrap_or_default(),
+            "host": value.get("reportingInstance").cloned().unwrap_or_default()
+        }
+    })
+}
+
+/// # Errors
+/// Returns an error when decoding or projecting stored Event objects fails.
+fn project_event_page(
+    page: ObjectList,
+    selection: &crate::selectors::Selection,
+    values: &mut Vec<Value>,
+) -> Result<()> {
+    for stored in page.items {
+        let value = project_events_v1_to_core(&object(stored)?);
+        if selection.matches(&value) {
+            values.push(value);
+        }
+    }
+    Ok(())
+}
+
+/// # Errors
+/// Returns an error when listing events.k8s.io Event storage fails.
+async fn projected_events_v1(
+    api: &Api,
+    target: &Target,
+    selection: &crate::selectors::Selection,
+    values: &mut Vec<Value>,
+) -> Result<()> {
+    let prefix = match &target.namespace {
+        Some(namespace) => format!("/registry/events.k8s.io/events/{namespace}/"),
+        None => "/registry/events.k8s.io/events/".to_owned(),
+    };
+    let mut select = ListSelect::new(prefix);
+    loop {
+        let page = api.store.list(select.clone()).await?;
+        select.at_revision = Some(page.revision);
+        let next = page.next_after.clone();
+        project_event_page(page, selection, values)?;
+        let Some(next) = next else {
+            break;
+        };
+        select.start_after = Some(next);
+    }
+    Ok(())
+}
+
+/// # Errors
+/// Returns an error when serializing projected Event list items fails.
+fn append_projected_item_lines(
+    mut items: Vec<Value>,
+    projected: Vec<Value>,
+    lines: &mut Vec<u8>,
+) -> Result<()> {
+    let key = |value: &Value| {
+        format!(
+            "{}/{}",
+            crate::json_at(value, &["metadata", "namespace"])
+                .as_str()
+                .unwrap_or(""),
+            crate::json_at(value, &["metadata", "name"])
+                .as_str()
+                .unwrap_or("")
+        )
+    };
+    let names: Vec<String> = items.iter().map(&key).collect();
+    let count = items.len();
+    for value in projected {
+        if names.contains(&key(&value)) {
+            continue;
+        }
+        items.push(value);
+    }
+    let mut extra = Vec::new();
+    let mut returned = count;
+    for value in items.into_iter().skip(count) {
+        append_list_value(Some(value), &mut extra, &mut returned)
+            .map_err(|error| bad(error.to_string()))?;
+    }
+    extra.iter().for_each(|line| lines.extend_from_slice(line));
+    Ok(())
+}
+
+/// # Errors
+/// Returns an error when core/v1 Event projection or serialization fails.
+async fn append_projected_events(call: &ListCall<'_>, lines: &mut Vec<u8>) -> Result<()> {
+    let target_event = matches!(
+        (call.target.resource.group, call.target.resource.kind),
+        ("", "Event")
+    );
+    if target_event && call.query.select.start_after.is_none() {
+        let wrapped = [b"[".as_slice(), lines.as_slice(), b"]".as_slice()].concat();
+        let items: Vec<Value> = serde_json::from_slice(&wrapped)?;
+        let mut projected = Vec::new();
+        projected_events_v1(call.api, call.target, &call.selection, &mut projected).await?;
+        append_projected_item_lines(items, projected, lines)?;
+    }
+    Ok(())
+}
+
 fn list_start(target: &Target) -> String {
     format!(
         "{{\"apiVersion\":{},\"kind\":{},\"items\":[",
@@ -560,15 +676,16 @@ async fn collect_list_body(
 async fn list_json(call: ListCall<'_>) -> Result<Response> {
     let limit = call.query.limit;
     let start = list_start(call.target);
-    let body = collect_list_body(
+    let mut body = collect_list_body(
         call.api,
         &call.selection,
         call.read_guard.as_ref(),
-        call.query.select,
-        call.page,
+        call.query.select.clone(),
+        call.page.clone(),
         limit,
     )
     .await?;
+    append_projected_events(&call, &mut body.lines).await?;
     let token = continue_token(
         call.revision,
         body.next.as_ref(),
@@ -1299,6 +1416,44 @@ mod tests {
     fn selection() -> crate::selectors::Selection {
         crate::selectors::Selection::parse("", "", "ConfigMap").unwrap()
     }
+    /// # Panics
+    /// Panics when the Event list target fixture cannot be built.
+    fn event_target() -> Target {
+        Target {
+            resource: *RESOURCES
+                .iter()
+                .find(|r| r.group.is_empty() && r.kind == "Event")
+                .unwrap(),
+            namespace: Some("team-a".into()),
+            name: None,
+            subresource: None,
+        }
+    }
+
+    /// # Panics
+    /// Panics when the Event list call fixture cannot be built.
+    async fn event_list_call<'a>(
+        api: &'a Api,
+        target: &'a Target,
+        selection: crate::selectors::Selection,
+    ) -> ListCall<'a> {
+        let select = ListSelect::new(target.prefix());
+        let page = api.store.list(select.clone()).await.unwrap();
+        ListCall {
+            api,
+            target,
+            query: ListQuery {
+                labels: String::new(),
+                fields: String::new(),
+                limit: 256,
+                select,
+            },
+            selection,
+            read_guard: None,
+            page,
+            revision: 0,
+        }
+    }
 
     fn query_map(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
         pairs
@@ -1904,5 +2059,134 @@ mod tests {
             Some(&serde_json::json!("a=2,z=1"))
         );
         assert_eq!(format_scale_selector(&serde_json::json!({})), "");
+    }
+
+    /// # Panics
+    /// Panics when events.k8s.io Event projection omits or mistypes core fields.
+    #[test]
+    fn project_events_v1_to_core_maps_event_fields() {
+        let source = json!({
+            "metadata": {"name": "ev", "namespace": "team-a"},
+            "eventTime": "2026-01-01T00:00:00.000000Z",
+            "series": {"count": 2, "lastObservedTime": "2026-01-01T00:01:00.000000Z"},
+            "reportingController": "test-controller",
+            "reportingInstance": "node-1",
+            "action": "Binding",
+            "reason": "Scheduled",
+            "type": "Normal",
+            "regarding": {"kind": "Pod", "name": "web", "namespace": "team-a"},
+            "note": "projected"
+        });
+        let expected = json!({
+            "apiVersion": "v1",
+            "kind": "Event",
+            "metadata": {"name": "ev", "namespace": "team-a"},
+            "involvedObject": {"kind": "Pod", "name": "web", "namespace": "team-a"},
+            "reason": "Scheduled",
+            "message": "projected",
+            "type": "Normal",
+            "action": "Binding",
+            "eventTime": "2026-01-01T00:00:00.000000Z",
+            "series": {"count": 2, "lastObservedTime": "2026-01-01T00:01:00.000000Z"},
+            "reportingComponent": "test-controller",
+            "reportingInstance": "node-1",
+            "source": {"component": "test-controller", "host": "node-1"}
+        });
+        assert_eq!(
+            project_events_v1_to_core(&source),
+            expected,
+            "projected event"
+        );
+    }
+
+    /// # Panics
+    /// Panics when non-Event list targets pick up projected v1 Events.
+    #[tokio::test]
+    async fn append_projected_events_skips_non_event_targets() {
+        let store: Arc<dyn Storage> = Arc::new(SqliteStore::open(":memory:").await.unwrap());
+        let api = Api::new(Arc::clone(&store)).await.unwrap();
+        let value = json!({
+            "apiVersion": "events.k8s.io/v1", "kind": "Event",
+            "metadata": {"name": "ev", "namespace": "team-a"},
+            "reportingController": "test-controller"
+        });
+        store
+            .create(StoredObject {
+                key: StoreKey::new("/registry/events.k8s.io/events/team-a/ev").unwrap(),
+                value: serde_json::to_vec(&value).unwrap(),
+                revision: 0,
+            })
+            .await
+            .unwrap();
+        let selection = crate::selectors::Selection::parse("", "", "ConfigMap").unwrap();
+        let target = target();
+        let call = event_list_call(&api, &target, selection).await;
+        let mut lines = Vec::new();
+        append_projected_events(&call, &mut lines).await.unwrap();
+        assert!(lines.is_empty(), "non-event list must not project events");
+    }
+
+    /// # Panics
+    /// Panics when core/v1 Event projection duplicates existing list items.
+    #[tokio::test]
+    async fn append_projected_events_skips_duplicate_namespace_and_name() {
+        let store: Arc<dyn Storage> = Arc::new(SqliteStore::open(":memory:").await.unwrap());
+        let api = Api::new(Arc::clone(&store)).await.unwrap();
+        let v1 = json!({
+            "apiVersion": "events.k8s.io/v1", "kind": "Event",
+            "metadata": {"name": "same", "namespace": "team-a"},
+            "note": "projected", "reportingController": "test-controller"
+        });
+        store
+            .create(StoredObject {
+                key: StoreKey::new("/registry/events.k8s.io/events/team-a/same").unwrap(),
+                value: serde_json::to_vec(&v1).unwrap(),
+                revision: 0,
+            })
+            .await
+            .unwrap();
+        let existing = json!({
+            "apiVersion": "v1", "kind": "Event",
+            "metadata": {"name": "same", "namespace": "team-a"},
+            "message": "core"
+        });
+        let mut lines = serde_json::to_vec(&existing).unwrap();
+        let original = lines.clone();
+        let target = event_target();
+        let selection = crate::selectors::Selection::parse("", "", "Event").unwrap();
+        let call = event_list_call(&api, &target, selection).await;
+        append_projected_events(&call, &mut lines).await.unwrap();
+        assert_eq!(lines, original, "duplicate namespace/name skipped");
+    }
+
+    /// # Panics
+    /// Panics when projected Event listing does not continue across storage pages.
+    #[tokio::test]
+    async fn projected_events_v1_reads_multiple_storage_pages() {
+        let store: Arc<dyn Storage> = Arc::new(SqliteStore::open(":memory:").await.unwrap());
+        let api = Api::new(Arc::clone(&store)).await.unwrap();
+        for index in 0..257 {
+            let value = json!({
+                "apiVersion": "events.k8s.io/v1", "kind": "Event",
+                "metadata": {"name": format!("ev-{index}"), "namespace": "team-a"},
+                "reportingController": "test-controller"
+            });
+            store
+                .create(StoredObject {
+                    key: StoreKey::new(format!("/registry/events.k8s.io/events/team-a/ev-{index}"))
+                        .unwrap(),
+                    value: serde_json::to_vec(&value).unwrap(),
+                    revision: 0,
+                })
+                .await
+                .unwrap();
+        }
+        let target = event_target();
+        let selection = crate::selectors::Selection::parse("", "", "Event").unwrap();
+        let mut values = Vec::new();
+        projected_events_v1(&api, &target, &selection, &mut values)
+            .await
+            .unwrap();
+        assert_eq!(values.len(), 257, "all pages projected");
     }
 }
