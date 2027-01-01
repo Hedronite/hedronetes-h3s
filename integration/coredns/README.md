@@ -14,7 +14,7 @@ privilege gain contract.
 ## Reproducible cap-free image
 
 `integration/coredns/Dockerfile` repacks the pinned multi-arch upstream binary
-using `FROM --platform=BUILDPLATFORM alpine:3.21`. It copies the binary through
+using `FROM --platform=$BUILDPLATFORM alpine:3.21`. It copies the binary through
 `cat /tmp/coredns > /coredns`, `chmod 0555`, and `cmp` verification. Writing a
 new file through a POSIX shell strips file capabilities/xattrs reliably and
 works on any POSIX shell. The final `scratch` image contains only the CA bundle

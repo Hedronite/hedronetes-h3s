@@ -2,8 +2,8 @@
 # Repack the pinned upstream multi-arch CoreDNS binary into a scratch image
 # without the security.capability xattr (cap_net_bind_service=+ep).
 ARG COREDNS_VERSION=v1.11.3
-FROM --platform=$TARGETPLATFORM registry.k8s.io/coredns/coredns:${COREDNS_VERSION} AS upstream
-FROM --platform=BUILDPLATFORM alpine:3.21 AS repack
+FROM registry.k8s.io/coredns/coredns:${COREDNS_VERSION} AS upstream
+FROM --platform=$BUILDPLATFORM alpine:3.21 AS repack
 COPY --from=upstream /coredns /tmp/coredns
 RUN apk add --no-cache ca-certificates
 RUN cat /tmp/coredns > /coredns && chmod 0555 /coredns && cmp /tmp/coredns /coredns
