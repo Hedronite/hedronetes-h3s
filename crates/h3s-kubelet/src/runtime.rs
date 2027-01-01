@@ -1549,7 +1549,7 @@ fn format_log_output(
 }
 fn log_cutoff(seconds: u64) -> Option<time::OffsetDateTime> {
     let seconds = i64::try_from(seconds).ok()?;
-    Some(time::OffsetDateTime::now_utc() - time::Duration::seconds(seconds))
+    time::OffsetDateTime::now_utc().checked_sub(time::Duration::seconds(seconds))
 }
 fn log_before_cutoff(line: &str, cutoff: time::OffsetDateTime) -> bool {
     let Some((ts, _, _)) = parse_cri(line) else {
@@ -1701,6 +1701,21 @@ mod tests {
         assert_eq!(
             format_container_log(b"raw\n", false, None, Some(u64::MAX), None),
             b"raw\n"
+        );
+    }
+    /// # Panics
+    /// Panics when extreme sinceSeconds cutoff overflows date arithmetic.
+    #[test]
+    fn format_container_log_extreme_since_seconds_preserves_lines() {
+        assert_eq!(
+            format_container_log(
+                b"2026-01-01T00:00:00Z stdout F keep\n",
+                false,
+                None,
+                Some(i64::MAX as u64),
+                None
+            ),
+            b"keep\n"
         );
     }
     #[test]
