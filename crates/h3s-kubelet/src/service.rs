@@ -275,6 +275,8 @@ struct LogQuery<'a> {
     attempt: u32,
     timestamps: bool,
     tail_lines: Option<usize>,
+    since_seconds: Option<u64>,
+    limit_bytes: Option<usize>,
 }
 struct ExecQuery {
     container_id: String,
@@ -371,6 +373,8 @@ fn container_logs(
                 &bytes,
                 query.timestamps,
                 query.tail_lines,
+                query.since_seconds,
+                query.limit_bytes,
             )),
         },
         Err(_) => HttpReply::text(404, "container log not found\n"),
@@ -388,7 +392,13 @@ fn parse_log_params(
         }
         if !matches!(
             k.as_str(),
-            "uid" | "container" | "attempt" | "timestamps" | "tailLines"
+            "uid"
+                | "container"
+                | "attempt"
+                | "timestamps"
+                | "tailLines"
+                | "sinceSeconds"
+                | "limitBytes"
         ) {
             return Err(HttpError(400, "unsupported log query parameter\n"));
         }
@@ -400,16 +410,44 @@ fn parse_log_params(
 fn parse_log_query(pairs: &[(String, String)]) -> std::result::Result<LogQuery<'_>, HttpError> {
     let q = parse_log_params(pairs)?;
     let (uid, container) = parse_log_ids(&q)?;
-    let attempt = parse_u32_param(q.get("attempt").copied())?;
-    let tail_lines = parse_tail_lines(q.get("tailLines").copied())?;
-    let timestamps = matches!(q.get("timestamps").copied(), Some("true" | "1"));
+    parse_log_values(&q, uid, container)
+}
+/// # Errors
+/// Returns HTTP 400 when a log query parameter is malformed.
+fn parse_log_values<'a>(
+    q: &BTreeMap<&'a str, &'a str>,
+    uid: &'a str,
+    container: &'a str,
+) -> std::result::Result<LogQuery<'a>, HttpError> {
     Ok(LogQuery {
         uid,
         container,
-        attempt,
-        timestamps,
-        tail_lines,
+        attempt: parse_u32_param(q.get("attempt").copied())?,
+        timestamps: matches!(q.get("timestamps").copied(), Some("true" | "1")),
+        tail_lines: parse_tail_lines(q.get("tailLines").copied())?,
+        since_seconds: parse_since_seconds(q.get("sinceSeconds").copied())?,
+        limit_bytes: parse_limit_bytes(q.get("limitBytes").copied())?,
     })
+}
+/// # Errors
+/// Returns HTTP 400 when `sinceSeconds` is not a valid non-negative integer.
+fn parse_since_seconds(value: Option<&str>) -> std::result::Result<Option<u64>, HttpError> {
+    let Some(raw) = value else {
+        return Ok(None);
+    };
+    raw.parse::<u64>()
+        .map(Some)
+        .map_err(|_error| HttpError(400, "invalid sinceSeconds\n"))
+}
+/// # Errors
+/// Returns HTTP 400 when `limitBytes` is not a valid non-negative integer.
+fn parse_limit_bytes(value: Option<&str>) -> std::result::Result<Option<usize>, HttpError> {
+    let Some(raw) = value else {
+        return Ok(None);
+    };
+    raw.parse::<usize>()
+        .map(Some)
+        .map_err(|_error| HttpError(400, "invalid limitBytes\n"))
 }
 /// # Errors
 /// Returns HTTP 400 when `uid` or `container` is missing or invalid.
@@ -910,6 +948,41 @@ mod tests {
             ("timestamps", "true"),
         ]);
         assert_eq!(container_logs("GET", &q, Some(&rt)).status, 200);
+    }
+
+    /// # Panics
+    /// Panics when sinceSeconds/limitBytes query parsing or filtering regresses.
+    #[tokio::test]
+    async fn container_logs_applies_since_seconds_and_limit_bytes() {
+        let Some(dir) = tempfile::tempdir().ok() else {
+            return;
+        };
+        let Some(rt) = runtime(dir.path()) else {
+            return;
+        };
+        let log_file = rt.container_log_file("u", "c", 0);
+        if let Some(parent) = log_file.parent() {
+            assert!(std::fs::create_dir_all(parent).is_ok(), "create log dir");
+        }
+        let content = b"2999-01-01T00:00:00Z stdout F newer\n";
+        assert!(std::fs::write(&log_file, content).is_ok(), "write log");
+        let path = pairs(&[
+            ("uid", "u"),
+            ("container", "c"),
+            ("sinceSeconds", "60"),
+            ("limitBytes", "5"),
+        ]);
+        let reply = container_logs("GET", &path, Some(&rt));
+        assert_eq!(reply.status, 200, "window success");
+        assert_eq!(reply.body.as_ref(), b"newer", "limitBytes truncation");
+        for (name, value) in [("sinceSeconds", "x"), ("limitBytes", "x")] {
+            let bad = pairs(&[("uid", "u"), ("container", "c"), (name, value)]);
+            assert_eq!(
+                container_logs("GET", &bad, Some(&rt)).status,
+                400,
+                "invalid {name}"
+            );
+        }
     }
 
     /// # Panics
