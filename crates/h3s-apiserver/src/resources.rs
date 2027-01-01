@@ -3,6 +3,7 @@ use k8s_openapi::api::{
     authentication::v1::TokenReview,
     authorization::v1::SubjectAccessReview,
     batch::v1::{CronJob, Job},
+    certificates::v1::CertificateSigningRequest,
     coordination::v1::Lease,
     core::v1::{
         ConfigMap, Endpoints, Event, Namespace, Node, PersistentVolume, PersistentVolumeClaim, Pod,
@@ -283,6 +284,14 @@ pub(crate) const RESOURCES: &[Resource] = &[
         namespaced: false,
         convert: convert::<IngressClass>,
     },
+    Resource {
+        group: "certificates.k8s.io",
+        version: "v1",
+        plural: "certificatesigningrequests",
+        kind: "CertificateSigningRequest",
+        namespaced: false,
+        convert: convert::<CertificateSigningRequest>,
+    },
 ];
 impl Resource {
     pub fn valid_name(&self, name: &str) -> bool {
@@ -315,6 +324,7 @@ impl Resource {
                 | "CronJob"
                 | "PersistentVolumeClaim"
                 | "Ingress"
+                | "CertificateSigningRequest"
         )
     }
     pub fn has_generation(&self) -> bool {

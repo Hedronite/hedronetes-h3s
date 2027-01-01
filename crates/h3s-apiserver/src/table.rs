@@ -282,6 +282,19 @@ const EVENT_COLS: &[ColDef] = &[
     col("OBJECT", "string", 0, "Involved object kind and name"),
     col("MESSAGE", "string", 0, "Event message"),
 ];
+const CSR_COLS: &[ColDef] = &[
+    col("NAME", "string", 0, "Name of the certificatesigningrequest"),
+    col("AGE", "string", 0, "Time since creation"),
+    col("SIGNERNAME", "string", 0, "Requested signer name"),
+    col("REQUESTOR", "string", 0, "User that created the request"),
+    col(
+        "REQUESTEDDURATION",
+        "string",
+        0,
+        "Requested certificate duration",
+    ),
+    col("CONDITION", "string", 0, "Approval or issuance condition"),
+];
 const GENERIC_COLS: &[ColDef] = &[
     col("NAME", "string", 0, "Name of the object"),
     col("AGE", "string", 0, "Time since creation"),
@@ -312,6 +325,7 @@ const KIND_COLUMNS: &[(&str, &[ColDef])] = &[
     ("RuntimeClass", RC_COLS),
     ("Lease", LEASE_COLS),
     ("Event", EVENT_COLS),
+    ("CertificateSigningRequest", CSR_COLS),
 ];
 
 fn columns_for(kind: &str) -> &'static [ColDef] {
@@ -687,6 +701,29 @@ fn event_cells(item: &Value) -> Vec<Value> {
         str_or(item, &["message"], ""),
     ]
 }
+fn csr_cells(item: &Value) -> Vec<Value> {
+    let condition = json_at(item, &["status", "conditions"])
+        .as_array()
+        .and_then(|conditions| {
+            conditions.iter().find_map(|condition| {
+                let kind = condition.get("type").and_then(Value::as_str)?;
+                matches!(kind, "Approved" | "Denied" | "Failed").then(|| kind.to_owned())
+            })
+        })
+        .unwrap_or_else(|| "Pending".to_owned());
+    let duration = json_at(item, &["spec", "expirationSeconds"])
+        .as_i64()
+        .filter(|seconds| *seconds != 0)
+        .map_or_else(|| "<none>".to_owned(), |seconds| format!("{seconds}s"));
+    vec![
+        str_or(item, &["metadata", "name"], ""),
+        age_cell(item),
+        str_or(item, &["spec", "signerName"], ""),
+        str_or(item, &["spec", "username"], ""),
+        json!(duration),
+        json!(condition),
+    ]
+}
 fn generic_cells(item: &Value) -> Vec<Value> {
     vec![str_or(item, &["metadata", "name"], ""), age_cell(item)]
 }
@@ -716,6 +753,7 @@ const KIND_CELLS: &[(&str, CellFn)] = &[
     ("RuntimeClass", runtimeclass_cells),
     ("Lease", lease_cells),
     ("Event", event_cells),
+    ("CertificateSigningRequest", csr_cells),
 ];
 fn row_cells(kind: &str, item: &Value) -> Vec<Value> {
     let renderer = KIND_CELLS
@@ -1958,5 +1996,45 @@ mod tests {
                 "fallback returns plain response"
             );
         }
+    }
+
+    /// # Panics
+    /// Panics when CertificateSigningRequest cells or conditions drift.
+    #[test]
+    fn csr_cells_render_signer_requestor_duration_and_condition() {
+        let pending = json!({
+            "metadata": {"name": "pending-csr"},
+            "spec": {"signerName": "kubernetes.io/kube-apiserver-client", "username": "alice"}
+        });
+        let cells = csr_cells(&pending);
+        assert_eq!(cells.first(), Some(&json!("pending-csr")), "name");
+        assert_eq!(
+            cells.get(2),
+            Some(&json!("kubernetes.io/kube-apiserver-client")),
+            "signer"
+        );
+        assert_eq!(cells.get(3), Some(&json!("alice")), "requestor");
+        assert_eq!(cells.get(4), Some(&json!("<none>")), "duration");
+        assert_eq!(cells.get(5), Some(&json!("Pending")), "pending");
+        for kind in ["Approved", "Denied", "Failed"] {
+            let item = json!({
+                "metadata": {"name": "csr"},
+                "spec": {"expirationSeconds": 3600},
+                "status": {"conditions": [
+                    {"type": "Other", "status": "False"},
+                    {"type": kind, "status": "True"}
+                ]}
+            });
+            let cells = csr_cells(&item);
+            assert_eq!(cells.get(4), Some(&json!("3600s")), "duration seconds");
+            assert_eq!(cells.get(5), Some(&json!(kind)), "condition {kind}");
+        }
+        let zero = json!({"spec": {"expirationSeconds": 0}});
+        assert_eq!(csr_cells(&zero).get(4), Some(&json!("<none>")), "zero");
+        assert_eq!(
+            columns_for("CertificateSigningRequest").len(),
+            CSR_COLS.len(),
+            "columns"
+        );
     }
 }

@@ -38,12 +38,12 @@ prost = "0.14"
 json-patch = { version = "4.2.0", default-features = false }
 ipnet = "2"
 percent-encoding = "2.3.2"
+rcgen = { version = "0.14.10", default-features = false, features = ["aws_lc_rs", "pem", "x509-parser"] }
 
 [dev-dependencies]
 h3s-scheduler = { path = "../h3s-scheduler", version = "0.18.0" }
 tokio-tungstenite = { version = "0.29.0", default-features = false, features = ["connect", "rustls-tls-webpki-roots"] }
 h3s-kubelet = { path = "../h3s-kubelet", version = "0.18.0" }
-rcgen = { version = "0.14.10", default-features = false, features = ["aws_lc_rs", "pem", "x509-parser"] }
 tempfile = "3"
 # tests/ncl_profile.rs posts examples/supported-pod.yaml as written; already in the lock via kube.
 serde_yaml = "0.9"

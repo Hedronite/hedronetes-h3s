@@ -1,4 +1,5 @@
 mod common;
+use base64::{engine::general_purpose::STANDARD, Engine};
 use common::Server;
 use h3s_storage::SqliteStore;
 use http_body_util::BodyExt;
@@ -3168,4 +3169,649 @@ async fn self_subject_review_evaluates_caller_and_ignores_spoofed_user() {
         post_review_path(&s, s.admin(), SSAR, "SelfSubjectAccessReview", admin_spoof).await;
     assert_eq!(code, 201, "{result}");
     assert_decision(&result, true, "admin caller evaluated as self");
+}
+
+const CSR_BASE: &str = "/apis/certificates.k8s.io/v1/certificatesigningrequests";
+const CSR_SIGNER: &str = "kubernetes.io/kube-apiserver-client";
+
+fn valid_csr_pem() -> Option<String> {
+    let (_key, csr) = h3s_certs::node_key_and_csr().ok()?;
+    Some(csr)
+}
+
+fn encoded_csr() -> Option<String> {
+    Some(STANDARD.encode(valid_csr_pem()?))
+}
+
+fn csr_body(name: &str, request: &str) -> Value {
+    json!({
+        "apiVersion": "certificates.k8s.io/v1",
+        "kind": "CertificateSigningRequest",
+        "metadata": {"name": name},
+        "spec": {
+            "request": request,
+            "signerName": CSR_SIGNER,
+            "usages": ["digital signature", "client auth"]
+        }
+    })
+}
+
+fn csr_envelope(pool: &DescriptorPool, object: &DynamicMessage) -> Option<Vec<u8>> {
+    let mut meta =
+        DynamicMessage::new(pool.get_message_by_name("k8s.io.apimachinery.pkg.runtime.TypeMeta")?);
+    meta.set_field_by_name("apiVersion", Pb::String("certificates.k8s.io/v1".into()));
+    meta.set_field_by_name("kind", Pb::String("CertificateSigningRequest".into()));
+    let mut envelope =
+        DynamicMessage::new(pool.get_message_by_name("k8s.io.apimachinery.pkg.runtime.Unknown")?);
+    envelope.set_field_by_name("typeMeta", Pb::Message(meta));
+    envelope.set_field_by_name("raw", Pb::Bytes(object.encode_to_vec().into()));
+    let mut wire = b"k8s\0".to_vec();
+    wire.extend(envelope.encode_to_vec());
+    Some(wire)
+}
+
+fn csr_protobuf(
+    pem: &str,
+    name: &str,
+    rv: Option<&str>,
+    username: Option<&str>,
+    groups: &[String],
+) -> Option<Vec<u8>> {
+    let pool =
+        DescriptorPool::decode(include_bytes!("../proto/kubernetes-v1.34.bin").as_ref()).ok()?;
+    let mut metadata = DynamicMessage::new(
+        pool.get_message_by_name("k8s.io.apimachinery.pkg.apis.meta.v1.ObjectMeta")?,
+    );
+    metadata.set_field_by_name("name", Pb::String(name.into()));
+    if let Some(rv) = rv {
+        metadata.set_field_by_name("resourceVersion", Pb::String(rv.into()));
+    }
+    let mut spec = DynamicMessage::new(
+        pool.get_message_by_name("k8s.io.api.certificates.v1.CertificateSigningRequestSpec")?,
+    );
+    spec.set_field_by_name("request", Pb::Bytes(pem.as_bytes().to_vec().into()));
+    spec.set_field_by_name("signerName", Pb::String(CSR_SIGNER.into()));
+    if let Some(username) = username {
+        spec.set_field_by_name("username", Pb::String(username.into()));
+    }
+    if !groups.is_empty() {
+        spec.set_field_by_name(
+            "groups",
+            Pb::List(groups.iter().map(|g| Pb::String(g.clone())).collect()),
+        );
+    }
+    let mut object = DynamicMessage::new(
+        pool.get_message_by_name("k8s.io.api.certificates.v1.CertificateSigningRequest")?,
+    );
+    object.set_field_by_name("metadata", Pb::Message(metadata));
+    object.set_field_by_name("spec", Pb::Message(spec));
+    csr_envelope(&pool, &object)
+}
+
+async fn csr_protobuf_request(s: &Server, method: &str, path: &str, body: Vec<u8>) -> (u16, Value) {
+    let response = s
+        .raw_bytes(
+            s.admin(),
+            method,
+            path,
+            body,
+            &[("Content-Type", "application/vnd.kubernetes.protobuf")],
+        )
+        .await;
+    let code = response.status().as_u16();
+    let Ok(bytes) = response.into_body().collect().await else {
+        return (code, Value::Null);
+    };
+    (
+        code,
+        serde_json::from_slice(&bytes.to_bytes()).unwrap_or(Value::Null),
+    )
+}
+
+async fn csr_protobuf_create(s: &Server, name: &str, pem: &str) -> Option<(u16, Value)> {
+    let wire = csr_protobuf(pem, name, None, None, &[])?;
+    Some(csr_protobuf_request(s, "POST", CSR_BASE, wire).await)
+}
+
+async fn grant_csr(s: &Server, role: &str, resources: &[&str]) -> bool {
+    let rules = json!([{
+        "apiGroups": ["certificates.k8s.io"],
+        "resources": resources,
+        "verbs": ["create", "get", "update", "patch"]
+    }]);
+    let role_body = json!({
+        "apiVersion": "rbac.authorization.k8s.io/v1",
+        "kind": "ClusterRole",
+        "metadata": {"name": role},
+        "rules": rules
+    });
+    let roles_path = "/apis/rbac.authorization.k8s.io/v1/clusterroles";
+    if s.json(s.admin(), "POST", roles_path, role_body).await.0 != 201 {
+        return false;
+    }
+    let binding = json!({
+        "apiVersion": "rbac.authorization.k8s.io/v1",
+        "kind": "ClusterRoleBinding",
+        "metadata": {"name": role},
+        "roleRef": {"apiGroup": "rbac.authorization.k8s.io", "kind": "ClusterRole", "name": role},
+        "subjects": [{"kind": "User", "apiGroup": "rbac.authorization.k8s.io", "name": "alice"}]
+    });
+    let bindings_path = "/apis/rbac.authorization.k8s.io/v1/clusterrolebindings";
+    s.json(s.admin(), "POST", bindings_path, binding).await.0 == 201
+}
+
+async fn alice_client(s: &Server) -> Option<rustls::ClientConfig> {
+    let alice = s.pki.issue_client("alice", Some("developers")).ok()?;
+    s.pki.client_config(Some(&alice)).ok()
+}
+
+fn csr_groups(created: &Value) -> Vec<String> {
+    created
+        .pointer("/spec/groups")
+        .and_then(Value::as_array)
+        .map_or(Vec::new(), |list| {
+            list.iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect()
+        })
+}
+
+fn with_spec_field(base: &Value, field: &str, value: Value) -> Value {
+    let mut changed = base.clone();
+    if let Some(spec) = changed.get_mut("spec").and_then(Value::as_object_mut) {
+        spec.insert(field.into(), value);
+    }
+    changed
+}
+
+fn with_status(base: &Value, status: Value) -> Value {
+    let mut changed = base.clone();
+    if let Some(object) = changed.as_object_mut() {
+        object.insert("status".into(), status);
+    }
+    changed
+}
+
+/// # Panics
+/// Panics when CSR discovery lacks resource metadata or short name.
+#[tokio::test]
+async fn csr_discovery_lists_resource_short_name() {
+    let Ok(dir) = tempfile::tempdir() else {
+        return;
+    };
+    let s = Server::start(dir.path()).await;
+    let (code, discovery) = s
+        .json(s.admin(), "GET", "/apis/certificates.k8s.io/v1", json!({}))
+        .await;
+    assert_eq!(code, 200, "{discovery}");
+    let resources = discovery
+        .get("resources")
+        .and_then(Value::as_array)
+        .map_or(&[][..], Vec::as_slice);
+    let entry = resources
+        .iter()
+        .find(|r| r.pointer("/name") == Some(&json!("certificatesigningrequests")));
+    assert_eq!(
+        entry.and_then(|v| v.pointer("/kind")),
+        Some(&json!("CertificateSigningRequest")),
+        "kind"
+    );
+    assert_eq!(
+        entry.and_then(|v| v.pointer("/namespaced")),
+        Some(&json!(false)),
+        "cluster-scoped"
+    );
+    assert_eq!(
+        entry.and_then(|v| v.pointer("/shortNames/0")),
+        Some(&json!("csr")),
+        "short name"
+    );
+}
+
+/// # Panics
+/// Panics when CSR discovery omits status subresource or group.
+#[tokio::test]
+async fn csr_discovery_advertises_group_and_status_subresource() {
+    let Ok(dir) = tempfile::tempdir() else {
+        return;
+    };
+    let s = Server::start(dir.path()).await;
+    let (code, discovery) = s
+        .json(s.admin(), "GET", "/apis/certificates.k8s.io/v1", json!({}))
+        .await;
+    assert_eq!(code, 200, "{discovery}");
+    let resources = discovery
+        .get("resources")
+        .and_then(Value::as_array)
+        .map_or(&[][..], Vec::as_slice);
+    assert!(
+        resources
+            .iter()
+            .any(|r| r.pointer("/name") == Some(&json!("certificatesigningrequests/status"))),
+        "discovery includes status subresource"
+    );
+    let (code, groups) = s.json(s.admin(), "GET", "/apis", json!({})).await;
+    assert_eq!(code, 200, "{groups}");
+    assert!(
+        groups
+            .pointer("/groups")
+            .and_then(Value::as_array)
+            .is_some_and(|list| list
+                .iter()
+                .any(|g| g.pointer("/name") == Some(&json!("certificates.k8s.io")))),
+        "certificates group advertised"
+    );
+}
+
+/// # Panics
+/// Panics when JSON CSR create/get breaks or server identity is not populated.
+#[tokio::test]
+async fn csr_json_create_and_get_populate_identity() {
+    let Ok(dir) = tempfile::tempdir() else {
+        return;
+    };
+    let s = Server::start(dir.path()).await;
+    let Some(request) = encoded_csr() else {
+        return;
+    };
+    let body = with_spec_field(
+        &with_spec_field(&csr_body("json-csr", &request), "username", json!("forged")),
+        "groups",
+        json!(["forged-group"]),
+    );
+    let (code, created) = s.json(s.admin(), "POST", CSR_BASE, body).await;
+    assert_eq!(code, 201, "{created}");
+    assert_eq!(
+        created.pointer("/spec/username"),
+        Some(&json!("h3s-admin")),
+        "server username"
+    );
+    let groups = csr_groups(&created);
+    assert!(
+        groups.iter().any(|g| g == "system:masters") && !groups.iter().any(|g| g == "forged-group"),
+        "server groups: {groups:?}"
+    );
+    let item = format!("{CSR_BASE}/json-csr");
+    let (code, read) = s.json(s.admin(), "GET", &item, json!({})).await;
+    assert_eq!(code, 200, "{read}");
+    assert_eq!(
+        read.pointer("/spec/request"),
+        created.pointer("/spec/request"),
+        "request preserved"
+    );
+}
+
+/// # Panics
+/// Panics when JSON CSR list or delete breaks.
+#[tokio::test]
+async fn csr_json_list_and_delete() {
+    let Ok(dir) = tempfile::tempdir() else {
+        return;
+    };
+    let s = Server::start(dir.path()).await;
+    let Some(request) = encoded_csr() else {
+        return;
+    };
+    let item = format!("{CSR_BASE}/json-list-csr");
+    let _created = create_ok(&s, CSR_BASE, csr_body("json-list-csr", &request)).await;
+    let (code, listed) = s.json(s.admin(), "GET", CSR_BASE, json!({})).await;
+    assert_eq!(code, 200, "{listed}");
+    assert!(
+        listed
+            .pointer("/items")
+            .and_then(Value::as_array)
+            .is_some_and(|items| items
+                .iter()
+                .any(|i| { i.pointer("/metadata/name") == Some(&json!("json-list-csr")) })),
+        "list contains csr"
+    );
+    let (code, deleted) = s.json(s.admin(), "DELETE", &item, json!({})).await;
+    assert_eq!(code, 200, "{deleted}");
+    assert_eq!(
+        s.json(s.admin(), "GET", &item, json!({})).await.0,
+        404,
+        "deleted"
+    );
+}
+
+/// # Panics
+/// Panics when CSR rejects immutable updates or breaks mutable metadata.
+#[tokio::test]
+async fn csr_update_rejects_immutable_spec_fields() {
+    let Ok(dir) = tempfile::tempdir() else {
+        return;
+    };
+    let s = Server::start(dir.path()).await;
+    let (Some(request), Some(other)) = (encoded_csr(), encoded_csr()) else {
+        return;
+    };
+    let created = create_ok(&s, CSR_BASE, csr_body("immutable-csr", &request)).await;
+    let item = format!("{CSR_BASE}/immutable-csr");
+    for (field, value) in [
+        ("request", json!(other)),
+        ("signerName", json!("example.com/other-signer")),
+        ("username", json!("mallory")),
+        ("groups", json!(["evil"])),
+    ] {
+        let changed = with_spec_field(&created, field, value);
+        let (code, rejected) = s.json(s.admin(), "PUT", &item, changed).await;
+        assert_eq!(code, 422, "{field}: {rejected}");
+        assert_eq!(
+            rejected.pointer("/reason"),
+            Some(&json!("Invalid")),
+            "{field} reason"
+        );
+    }
+    let mut allowed = created;
+    if let Some(meta) = allowed.get_mut("metadata").and_then(Value::as_object_mut) {
+        meta.insert("labels".into(), json!({"tier": "gold"}));
+    }
+    let (code, updated) = s.json(s.admin(), "PUT", &item, allowed).await;
+    assert_eq!(code, 200, "{updated}");
+    assert_eq!(
+        updated.pointer("/metadata/labels/tier"),
+        Some(&json!("gold")),
+        "metadata updated"
+    );
+}
+
+/// # Panics
+/// Panics when invalid CSR base64 or PEM input is not rejected with 422.
+#[tokio::test]
+async fn csr_create_rejects_invalid_request_pem() {
+    let Ok(dir) = tempfile::tempdir() else {
+        return;
+    };
+    let s = Server::start(dir.path()).await;
+    let invalid = [
+        "not-base64!!!".to_owned(),
+        STANDARD.encode("not a PEM block"),
+        STANDARD.encode("-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n"),
+        STANDARD.encode(
+            "-----BEGIN CERTIFICATE REQUEST-----\nAAAA\n-----END CERTIFICATE REQUEST-----\n",
+        ),
+        String::new(),
+    ];
+    for (index, request) in invalid.iter().enumerate() {
+        let body = csr_body(&format!("bad-request-{index}"), request);
+        let (code, rejected) = s.json(s.admin(), "POST", CSR_BASE, body).await;
+        assert_eq!(code, 422, "case {index}: {rejected}");
+    }
+}
+
+/// # Panics
+/// Panics when CSR accepts empty signerName or unsupported usages.
+#[tokio::test]
+async fn csr_create_requires_signer_and_valid_usages() {
+    let Ok(dir) = tempfile::tempdir() else {
+        return;
+    };
+    let s = Server::start(dir.path()).await;
+    let Some(request) = encoded_csr() else {
+        return;
+    };
+    let no_signer = with_spec_field(&csr_body("no-signer", &request), "signerName", json!(""));
+    let (code, rejected) = s.json(s.admin(), "POST", CSR_BASE, no_signer).await;
+    assert_eq!(code, 422, "empty signer: {rejected}");
+    let bad_usage = with_spec_field(
+        &csr_body("bad-usage", &request),
+        "usages",
+        json!(["digital signature", "teleportation"]),
+    );
+    let (code, rejected) = s.json(s.admin(), "POST", CSR_BASE, bad_usage).await;
+    assert_eq!(code, 422, "bad usage: {rejected}");
+    let mut no_usages = csr_body("no-usages", &request);
+    if let Some(spec) = no_usages.get_mut("spec").and_then(Value::as_object_mut) {
+        spec.remove("usages");
+    }
+    let (code, created) = s.json(s.admin(), "POST", CSR_BASE, no_usages).await;
+    assert_eq!(code, 201, "optional usages: {created}");
+}
+
+/// # Panics
+/// Panics when /status mutates spec or fails to set the certificate.
+#[tokio::test]
+async fn csr_status_updates_certificate_and_preserves_spec() {
+    let Ok(dir) = tempfile::tempdir() else {
+        return;
+    };
+    let s = Server::start(dir.path()).await;
+    let Some(request) = encoded_csr() else {
+        return;
+    };
+    let created = create_ok(&s, CSR_BASE, csr_body("csr-status", &request)).await;
+    let item = format!("{CSR_BASE}/csr-status");
+    let cert = STANDARD.encode("-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n");
+    let body = with_status(
+        &with_spec_field(&created, "signerName", json!("forged.example.com/signer")),
+        json!({"certificate": cert}),
+    );
+    let (code, updated) = s
+        .json(s.admin(), "PUT", &format!("{item}/status"), body)
+        .await;
+    assert_eq!(code, 200, "{updated}");
+    assert_eq!(
+        updated.pointer("/spec/signerName"),
+        Some(&json!(CSR_SIGNER)),
+        "status preserved spec"
+    );
+    assert_eq!(
+        updated.pointer("/status/certificate"),
+        Some(&json!(cert)),
+        "certificate set"
+    );
+}
+
+/// # Panics
+/// Panics when an unprivileged caller can create a CSR.
+#[tokio::test]
+async fn csr_rbac_denies_ungranted_create() {
+    let Ok(dir) = tempfile::tempdir() else {
+        return;
+    };
+    let s = Server::start(dir.path()).await;
+    let Some(request) = encoded_csr() else {
+        return;
+    };
+    let Some(client) = alice_client(&s).await else {
+        return;
+    };
+    let body = csr_body("alice-denied", &request);
+    let (code, denied) = s.json(client, "POST", CSR_BASE, body).await;
+    assert_eq!(code, 403, "{denied}");
+}
+
+/// # Panics
+/// Panics when a creator caller can update CSR status.
+#[tokio::test]
+async fn csr_rbac_denies_ungranted_status() {
+    let Ok(dir) = tempfile::tempdir() else {
+        return;
+    };
+    let s = Server::start(dir.path()).await;
+    let Some(request) = encoded_csr() else {
+        return;
+    };
+    let Some(client) = alice_client(&s).await else {
+        return;
+    };
+    assert!(
+        grant_csr(&s, "csr-creators", &["certificatesigningrequests"]).await,
+        "grant create"
+    );
+    let body = csr_body("alice-csr", &request);
+    let (code, created) = s.json(client.clone(), "POST", CSR_BASE, body).await;
+    assert_eq!(code, 201, "{created}");
+    assert_eq!(
+        created.pointer("/spec/username"),
+        Some(&json!("alice")),
+        "server username"
+    );
+    let item = format!("{CSR_BASE}/alice-csr");
+    let status = with_status(&created, json!({"certificate": STANDARD.encode("forged")}));
+    let (code, rejected) = s
+        .json(client, "PUT", &format!("{item}/status"), status)
+        .await;
+    assert_eq!(code, 403, "status without grant: {rejected}");
+}
+
+/// # Panics
+/// Panics when granted status RBAC does not permit the transition.
+#[tokio::test]
+async fn csr_rbac_allows_granted_status() {
+    let Ok(dir) = tempfile::tempdir() else {
+        return;
+    };
+    let s = Server::start(dir.path()).await;
+    let Some(request) = encoded_csr() else {
+        return;
+    };
+    let Some(client) = alice_client(&s).await else {
+        return;
+    };
+    let resources = [
+        "certificatesigningrequests",
+        "certificatesigningrequests/status",
+    ];
+    assert!(
+        grant_csr(&s, "csr-all", &resources).await,
+        "grant CSR status permissions"
+    );
+    let body = csr_body("alice-allowed", &request);
+    let (code, created) = s.json(client.clone(), "POST", CSR_BASE, body).await;
+    assert_eq!(code, 201, "{created}");
+    let item = format!("{CSR_BASE}/alice-allowed");
+    let status = with_status(&created, json!({"certificate": STANDARD.encode("issued")}));
+    let (code, updated) = s
+        .json(client, "PUT", &format!("{item}/status"), status)
+        .await;
+    assert_eq!(code, 200, "granted status: {updated}");
+}
+
+/// # Panics
+/// Panics when CSR protobuf create does not decode and persist through certificates/v1.
+#[tokio::test]
+async fn csr_protobuf_create_round_trip() {
+    let Ok(dir) = tempfile::tempdir() else {
+        return;
+    };
+    let s = Server::start(dir.path()).await;
+    let Some(pem) = valid_csr_pem() else {
+        return;
+    };
+    let Some((code, created)) = csr_protobuf_create(&s, "proto-csr", &pem).await else {
+        return;
+    };
+    assert_eq!(code, 201, "{created}");
+    assert_eq!(
+        created.pointer("/apiVersion"),
+        Some(&json!("certificates.k8s.io/v1")),
+        "apiVersion"
+    );
+    assert_eq!(
+        created.pointer("/kind"),
+        Some(&json!("CertificateSigningRequest")),
+        "kind"
+    );
+    assert_eq!(
+        created.pointer("/spec/signerName"),
+        Some(&json!(CSR_SIGNER)),
+        "signer"
+    );
+    assert_eq!(
+        created.pointer("/spec/username"),
+        Some(&json!("h3s-admin")),
+        "username"
+    );
+}
+
+/// # Panics
+/// Panics when CSR protobuf update does not preserve identity or advance revision.
+#[tokio::test]
+async fn csr_protobuf_update_round_trip() {
+    let Ok(dir) = tempfile::tempdir() else {
+        return;
+    };
+    let s = Server::start(dir.path()).await;
+    let Some(pem) = valid_csr_pem() else {
+        return;
+    };
+    let request = STANDARD.encode(&pem);
+    let created = create_ok(&s, CSR_BASE, csr_body("proto-update", &request)).await;
+    let rv = created
+        .pointer("/metadata/resourceVersion")
+        .and_then(Value::as_str);
+    let groups = csr_groups(&created);
+    let Some(wire) = csr_protobuf(&pem, "proto-update", rv, Some("h3s-admin"), &groups) else {
+        return;
+    };
+    let item = format!("{CSR_BASE}/proto-update");
+    let (code, updated) = csr_protobuf_request(&s, "PUT", &item, wire).await;
+    assert_eq!(code, 200, "{updated}");
+    assert_ne!(
+        updated.pointer("/metadata/resourceVersion"),
+        created.pointer("/metadata/resourceVersion"),
+        "resourceVersion advances"
+    );
+    assert_eq!(
+        updated.pointer("/spec/username"),
+        Some(&json!("h3s-admin")),
+        "username retained"
+    );
+}
+
+fn table_columns(table: &Value) -> Vec<&str> {
+    table
+        .pointer("/columnDefinitions")
+        .and_then(Value::as_array)
+        .map_or(Vec::new(), |columns| {
+            columns
+                .iter()
+                .filter_map(|c| c.pointer("/name").and_then(Value::as_str))
+                .collect()
+        })
+}
+
+/// # Panics
+/// Panics when CSR Table output lacks columns or expected cells.
+#[tokio::test]
+async fn csr_table_renders_columns_and_cells() {
+    let Ok(dir) = tempfile::tempdir() else {
+        return;
+    };
+    let s = Server::start(dir.path()).await;
+    let Some(request) = encoded_csr() else {
+        return;
+    };
+    let _created = create_ok(&s, CSR_BASE, csr_body("table-csr", &request)).await;
+    let (code, table) =
+        get_accept(&s, CSR_BASE, "application/json;as=Table;v=v1;g=meta.k8s.io").await;
+    assert_eq!(code, 200, "{table}");
+    assert_eq!(table.pointer("/kind"), Some(&json!("Table")), "kind");
+    assert_eq!(
+        table_columns(&table),
+        [
+            "NAME",
+            "AGE",
+            "SIGNERNAME",
+            "REQUESTOR",
+            "REQUESTEDDURATION",
+            "CONDITION"
+        ],
+        "columns"
+    );
+    let cells = table
+        .pointer("/rows/0/cells")
+        .and_then(Value::as_array)
+        .map_or(&[][..], Vec::as_slice);
+    for (index, expected) in [
+        (0, "table-csr"),
+        (2, CSR_SIGNER),
+        (3, "h3s-admin"),
+        (4, "<none>"),
+        (5, "Pending"),
+    ] {
+        assert_eq!(cells.get(index), Some(&json!(expected)), "cell {index}");
+    }
 }

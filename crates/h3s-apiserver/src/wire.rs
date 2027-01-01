@@ -742,7 +742,7 @@ mod tests {
             group_for_version("certificates.k8s.io/v1"),
             Some("certificates")
         );
-        assert!(!supported_message(
+        assert!(supported_message(
             "CertificateSigningRequest",
             "certificates.k8s.io/v1"
         ));
@@ -792,13 +792,12 @@ mod tests {
             unsupported_group.message,
             "unsupported protobuf API version"
         );
-        let csr = dynamic("k8s.io.api.certificates.v1.CertificateSigningRequest")
-            .expect("CertificateSigningRequest descriptor");
+        let range = dynamic("k8s.io.api.core.v1.LimitRange").expect("LimitRange descriptor");
         let unregistered = decode(
-            &envelope("certificates.k8s.io/v1", "CertificateSigningRequest", &csr),
+            &envelope("v1", "LimitRange", &range),
             "application/vnd.kubernetes.protobuf",
         )
-        .expect_err("unregistered CSR kind rejected");
+        .expect_err("unregistered LimitRange kind rejected");
         assert_eq!(unregistered.code, 400);
         assert_eq!(unregistered.message, "unsupported protobuf kind");
     }

@@ -6,7 +6,7 @@
 //! Delete and Pod binding decode their own option objects and commit under
 //! the same admission lock, but never run the resource strategy.
 use crate::{
-    admission, apply, authz, bad, http,
+    admission, apply, authz, bad, certificates, http,
     http::Query,
     key, named, node_cidrs, nodes, now, object, patch, pvc,
     resources::{self, Target},
@@ -823,6 +823,9 @@ impl Write<'_> {
     /// Kind strategy: defaults, validation and immutability against the
     /// stored object. Secret stringData folds into data first.
     fn prepare(&self, mut value: Value, old: Option<&Value>) -> Result<Value> {
+        if self.target.resource.kind == "CertificateSigningRequest" {
+            certificates::prepare(&mut value, old, self.user, self.target.subresource)?;
+        }
         if self.target.resource.kind == "Secret" {
             if let Some(strings) = value.as_object_mut().and_then(|v| v.remove("stringData")) {
                 let strings = strings
