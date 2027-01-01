@@ -164,8 +164,13 @@ fn type_meta(envelope: &DynamicMessage) -> Result<(String, String)> {
 /// # Errors
 /// Returns an error when the operation or validation fails.
 fn message_name(kind: &str, version: &str) -> Result<String> {
-    if kind == "DeleteOptions" && matches!(version, "v1" | "meta.k8s.io/v1") {
-        return Ok("k8s.io.apimachinery.pkg.apis.meta.v1.DeleteOptions".to_owned());
+    if matches!(kind, "DeleteOptions") {
+        if matches!(version, "" | "meta.k8s.io/v1") {
+            return Ok("k8s.io.apimachinery.pkg.apis.meta.v1.DeleteOptions".to_owned());
+        }
+        if group_for_version(version).is_some() {
+            return Ok("k8s.io.apimachinery.pkg.apis.meta.v1.DeleteOptions".to_owned());
+        }
     }
     let group =
         group_for_version(version).ok_or_else(|| bad("unsupported protobuf API version"))?;
@@ -1009,6 +1014,36 @@ mod tests {
             other_message_json("k8s.io.api.core.v1.Namespace", &namespace, 0, &mut 100).is_ok()
         );
     }
+    /// # Panics
+    /// Panics when DeleteOptions version gating rejects supported or accepts unsupported versions.
+    #[test]
+    fn delete_options_accepts_empty_meta_and_supported_api_versions() {
+        for version in [
+            "",
+            "v1",
+            "meta.k8s.io/v1",
+            "batch/v1",
+            "coordination.k8s.io/v1",
+            "networking.k8s.io/v1",
+        ] {
+            assert_eq!(
+                message_name("DeleteOptions", version).unwrap(),
+                "k8s.io.apimachinery.pkg.apis.meta.v1.DeleteOptions",
+                "supported DeleteOptions version {version:?}"
+            );
+        }
+        for version in ["example.com/v1", "bogus/v1"] {
+            assert!(
+                message_name("DeleteOptions", version).is_err(),
+                "unsupported DeleteOptions version {version:?}"
+            );
+        }
+        assert!(
+            message_name("Other", "v1").is_err(),
+            "only DeleteOptions bypasses regular kind gating"
+        );
+    }
+
     /// # Panics
     /// Panics when budget accounting or depth guards allow over-limit nested values.
     #[test]

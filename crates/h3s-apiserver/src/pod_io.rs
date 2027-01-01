@@ -16,6 +16,12 @@ use serde_json::{json, Value};
 use std::{collections::BTreeMap, time::Duration};
 
 const LOG_BYTES: usize = 2 * 1024 * 1024;
+const LOG_WS_PROTOCOLS: [&str; 4] = [
+    "v5.channel.k8s.io",
+    "v4.channel.k8s.io",
+    "channel.k8s.io",
+    "binary.k8s.io",
+];
 
 /// # Errors
 /// Returns an error when the operation or validation fails.
@@ -252,14 +258,23 @@ async fn websocket_logs(
         .await
         .map_err(|error| bad(format!("websocket upgrade failed: {error}")))?;
     Ok(ws
-        .protocols(["v5.channel.k8s.io", "v4.channel.k8s.io", "channel.k8s.io"])
+        .protocols(LOG_WS_PROTOCOLS)
         .on_upgrade(move |mut socket| async move {
+            let binary = matches!(
+                socket.protocol().and_then(|value| value.to_str().ok()),
+                Some("binary.k8s.io")
+            );
             let mut stream = Box::pin(log_stream(api, target, log, follow, initial));
             loop {
                 tokio::select! {
                     chunk = stream.next() => match chunk {
                         Some(Ok(bytes)) => {
-                            if socket.send(channel(1, &bytes)).await.is_err() {
+                            let frame = if binary {
+                                Message::Binary(bytes)
+                            } else {
+                                channel(1, &bytes)
+                            };
+                            if socket.send(frame).await.is_err() {
                                 break;
                             }
                         }
@@ -445,8 +460,15 @@ pub async fn exec(
 }
 
 #[derive(Clone, Copy)]
+enum ExecProtocol {
+    V5,
+    V4,
+    Legacy,
+}
+
+#[derive(Clone, Copy)]
 struct ExecOutput {
-    v5: bool,
+    protocol: ExecProtocol,
     stdout: bool,
     stderr: bool,
 }
@@ -461,25 +483,29 @@ async fn websocket_exec(
     stdout: bool,
     stderr: bool,
 ) -> Result<axum::response::Response> {
-    let v5 = request
-        .headers()
-        .get_all("sec-websocket-protocol")
-        .iter()
-        .filter_map(|value| value.to_str().ok())
-        .flat_map(|value| value.split(','))
-        .any(|token| token.trim() == "v5.channel.k8s.io");
-    let output = ExecOutput { v5, stdout, stderr };
     let ws = WebSocketUpgrade::from_request(request, &())
         .await
         .map_err(|_| bad("websocket upgrade failed"))?;
-    Ok(ws
-        .protocols([
-            "v5.channel.k8s.io",
-            "v4.channel.k8s.io",
-            "v3.channel.k8s.io",
-            "channel.k8s.io",
-        ])
-        .on_upgrade(move |socket| websocket_exec_session(socket, api, node, query, output)))
+    let ws = ws.protocols([
+        "v5.channel.k8s.io",
+        "v4.channel.k8s.io",
+        "v3.channel.k8s.io",
+        "channel.k8s.io",
+    ]);
+    let selected = ws.selected_protocol().and_then(|value| value.to_str().ok());
+    let protocol = if matches!(selected, Some("v5.channel.k8s.io")) {
+        ExecProtocol::V5
+    } else if matches!(selected, Some("v4.channel.k8s.io")) {
+        ExecProtocol::V4
+    } else {
+        ExecProtocol::Legacy
+    };
+    let output = ExecOutput {
+        protocol,
+        stdout,
+        stderr,
+    };
+    Ok(ws.on_upgrade(move |socket| websocket_exec_session(socket, api, node, query, output)))
 }
 
 async fn websocket_exec_session(
@@ -569,10 +595,8 @@ fn exec_success_frames(value: &Value, output: ExecOutput) -> Vec<Message> {
             .map(|text| channel(id, text.as_bytes()))
     })
     .collect();
-    let closes = [
-        (output.v5, output.stdout, 1u8),
-        (output.v5, output.stderr, 2u8),
-    ];
+    let is_v5 = matches!(output.protocol, ExecProtocol::V5);
+    let closes = [(is_v5, output.stdout, 1u8), (is_v5, output.stderr, 2u8)];
     frames.extend(closes.into_iter().filter_map(|(v5, enabled, id)| {
         if matches!((v5, enabled), (true, true)) {
             Some(channel(255, &[id]))
@@ -581,7 +605,9 @@ fn exec_success_frames(value: &Value, output: ExecOutput) -> Vec<Message> {
         }
     }));
     let exit = value.get("exitCode").and_then(Value::as_i64).unwrap_or(0);
-    frames.push(exit_status_frame(exit));
+    if !matches!((output.protocol, exit), (ExecProtocol::Legacy, 0)) {
+        frames.push(exit_status_frame(exit));
+    }
     frames
 }
 
@@ -731,7 +757,23 @@ mod tests {
     }
 
     fn output(v5: bool, stdout: bool, stderr: bool) -> ExecOutput {
-        ExecOutput { v5, stdout, stderr }
+        ExecOutput {
+            protocol: if v5 {
+                ExecProtocol::V5
+            } else {
+                ExecProtocol::V4
+            },
+            stdout,
+            stderr,
+        }
+    }
+
+    fn legacy_output(stdout: bool, stderr: bool) -> ExecOutput {
+        ExecOutput {
+            protocol: ExecProtocol::Legacy,
+            stdout,
+            stderr,
+        }
     }
 
     fn status_value(message: &Message) -> Value {
@@ -1135,6 +1177,35 @@ mod tests {
             .await
             .unwrap_or_default();
         assert_eq!(chunks.len(), 1, "ends when kubelet/node unavailable");
+    }
+
+    /// # Panics
+    /// Panics when legacy exec success omits status while errors or modern protocols keep it.
+    #[test]
+    fn legacy_exec_omits_only_zero_exit_status_frame() {
+        let zero = json!({"stdout": "out", "stderr": "err", "exitCode": 0});
+        assert_eq!(
+            exec_success_frames(&zero, legacy_output(true, true))
+                .iter()
+                .map(frame_id)
+                .collect::<Vec<_>>(),
+            vec![1, 2],
+            "legacy zero exit omits status"
+        );
+        let failed = json!({"stdout": "out", "exitCode": 7});
+        assert_eq!(
+            exec_success_frames(&failed, legacy_output(true, false))
+                .iter()
+                .map(frame_id)
+                .collect::<Vec<_>>(),
+            vec![1, 3],
+            "legacy nonzero exit keeps status"
+        );
+        assert_eq!(
+            exec_success_frames(&json!({"exitCode": 0}), legacy_output(false, false)).len(),
+            0,
+            "empty legacy success emits no frames"
+        );
     }
 
     /// # Panics
