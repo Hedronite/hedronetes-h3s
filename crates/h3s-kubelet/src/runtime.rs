@@ -1513,16 +1513,50 @@ async fn publish(agent: &Agent, p: &Value, status: Value) -> Result<()> {
 }
 /// Convert CRI log lines (`timestamp stream P|F message`) or raw bytes into
 /// kubectl log output. Partial (`P`) lines are concatenated until a full (`F`).
-pub fn format_container_log(bytes: &[u8], timestamps: bool, tail_lines: Option<usize>) -> Vec<u8> {
+pub(crate) fn format_container_log(
+    bytes: &[u8],
+    timestamps: bool,
+    tail_lines: Option<usize>,
+    since_seconds: Option<u64>,
+    limit_bytes: Option<usize>,
+) -> Vec<u8> {
+    format_log_output(bytes, timestamps, tail_lines, since_seconds, limit_bytes)
+}
+fn format_log_output(
+    bytes: &[u8],
+    timestamps: bool,
+    tail_lines: Option<usize>,
+    since_seconds: Option<u64>,
+    limit_bytes: Option<usize>,
+) -> Vec<u8> {
+    let cutoff = since_seconds.and_then(log_cutoff);
     let mut lines = Vec::new();
     let mut partial = String::new();
     for raw in bytes.split_inclusive(|b| *b == b'\n') {
         let line = std::str::from_utf8(raw)
             .unwrap_or("")
             .trim_end_matches(['\n', '\r']);
+        if cutoff.is_some_and(|cutoff| log_before_cutoff(line, cutoff)) {
+            continue;
+        }
         apply_log_line(line, timestamps, &mut partial, &mut lines);
     }
-    finish_log_output(lines, partial, tail_lines)
+    let mut out = finish_log_output(lines, partial, tail_lines);
+    if let Some(limit) = limit_bytes {
+        out.truncate(limit);
+    }
+    out
+}
+fn log_cutoff(seconds: u64) -> Option<time::OffsetDateTime> {
+    let seconds = i64::try_from(seconds).ok()?;
+    Some(time::OffsetDateTime::now_utc() - time::Duration::seconds(seconds))
+}
+fn log_before_cutoff(line: &str, cutoff: time::OffsetDateTime) -> bool {
+    let Some((ts, _, _)) = parse_cri(line) else {
+        return false;
+    };
+    time::OffsetDateTime::parse(ts, &time::format_description::well_known::Rfc3339)
+        .is_ok_and(|stamp| stamp < cutoff)
 }
 fn apply_log_line(line: &str, timestamps: bool, partial: &mut String, lines: &mut Vec<String>) {
     let Some((ts, tag, content)) = parse_cri(line) else {
@@ -1614,15 +1648,60 @@ mod tests {
             "2026-01-01T00:00:01.100000000Z stdout F rld\n",
         );
         assert_eq!(
-            format_container_log(raw.as_bytes(), false, None),
+            format_container_log(raw.as_bytes(), false, None, None, None),
             b"hello\nworld\n"
         );
         assert_eq!(
-            format_container_log(raw.as_bytes(), true, Some(1)),
+            format_container_log(raw.as_bytes(), true, Some(1), None, None),
             b"2026-01-01T00:00:01.100000000Z world\n"
         );
-        assert_eq!(format_container_log(b"ready\n", false, None), b"ready\n");
-        assert_eq!(format_container_log(b"", false, None), b"");
+        assert_eq!(
+            format_container_log(b"ready\n", false, None, None, None),
+            b"ready\n"
+        );
+        assert_eq!(format_container_log(b"", false, None, None, None), b"");
+    }
+    /// # Panics
+    /// Panics when sinceSeconds or limitBytes filtering drifts.
+    #[test]
+    fn format_container_log_filters_since_seconds_and_limit_bytes() {
+        let raw = concat!(
+            "2026-01-01T00:00:00.000000000Z stdout F hello\n",
+            "2026-01-01T00:00:01.000000000Z stdout P wo\n",
+            "2026-01-01T00:00:01.100000000Z stdout F rld\n",
+        );
+        let now = time::OffsetDateTime::now_utc();
+        let old_ts = (now - time::Duration::seconds(60))
+            .format(&time::format_description::well_known::Rfc3339)
+            .unwrap_or_default();
+        let new_ts = (now + time::Duration::seconds(60))
+            .format(&time::format_description::well_known::Rfc3339)
+            .unwrap_or_default();
+        let windowed = format!("{old_ts} stdout F old\n{new_ts} stdout F new\n");
+        assert_eq!(
+            format_container_log(windowed.as_bytes(), false, None, Some(30), None),
+            b"new\n"
+        );
+        assert_eq!(
+            format_container_log(raw.as_bytes(), false, None, None, Some(4)),
+            b"hell"
+        );
+        assert_eq!(
+            format_container_log(b"raw\n", false, None, Some(30), None),
+            b"raw\n"
+        );
+        assert_eq!(
+            format_container_log(raw.as_bytes(), false, None, None, Some(0)),
+            b""
+        );
+        assert_eq!(
+            format_container_log(b"bad-T stdout F x\n", false, None, Some(1), None),
+            b"x\n"
+        );
+        assert_eq!(
+            format_container_log(b"raw\n", false, None, Some(u64::MAX), None),
+            b"raw\n"
+        );
     }
     #[test]
     fn restart_policy_adopts_created_running_and_terminal_containers() {
@@ -3402,7 +3481,13 @@ mod tests {
         assert!(!hash_matches(&[&good], &diff));
         assert!(ensure_owned_containers(&[good], "worker", Some(&"u1".into())).is_ok());
         assert_eq!(
-            format_container_log(b"2026-01-01T00:00:00Z stdout P hi\nraw\n", false, None),
+            format_container_log(
+                b"2026-01-01T00:00:00Z stdout P hi\nraw\n",
+                false,
+                None,
+                None,
+                None
+            ),
             b"hi\nraw\n"
         );
     }

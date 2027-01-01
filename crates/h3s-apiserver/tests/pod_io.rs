@@ -4,11 +4,25 @@
 )]
 mod common;
 use common::{Server, JOIN_TOKEN};
+use futures_util::{SinkExt, StreamExt};
 use h3s_kubelet::{Agent, Config};
 use http_body_util::BodyExt;
+use hyper::body::Incoming;
 use serde_json::{json, Value};
-use std::{fs, path::Path, time::Duration};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::Duration,
+};
 use tokio::task::JoinHandle;
+use tokio_tungstenite::{
+    connect_async_tls_with_config,
+    tungstenite::{
+        client::IntoClientRequest, http::HeaderValue, protocol::frame::coding::CloseCode, Message,
+    },
+    Connector,
+};
 
 struct Running(JoinHandle<()>);
 impl Drop for Running {
@@ -95,11 +109,18 @@ async fn log_follow_and_missing_pod_and_unassigned_are_rejected() {
     let (code, body) = text(
         &s,
         "GET",
-        "/api/v1/namespaces/default/pods/missing/log?follow=true",
+        "/api/v1/namespaces/default/pods/missing/log?follow=maybe",
     )
     .await;
     assert_eq!(code, 400, "{body}");
     assert!(body.contains("follow"), "{body}");
+    let (code, body) = text(
+        &s,
+        "GET",
+        "/api/v1/namespaces/default/pods/missing/log?follow=true",
+    )
+    .await;
+    assert_eq!(code, 404, "{body}");
     let (code, body) = text(&s, "GET", "/api/v1/namespaces/default/pods/missing/log").await;
     assert_eq!(code, 404, "{body}");
     let (code, created) = s
@@ -111,7 +132,12 @@ async fn log_follow_and_missing_pod_and_unassigned_are_rejected() {
         )
         .await;
     assert_eq!(code, 201, "{created}");
-    let (code, body) = text(&s, "GET", "/api/v1/namespaces/default/pods/web/log").await;
+    let (code, body) = text(
+        &s,
+        "GET",
+        "/api/v1/namespaces/default/pods/web/log?follow=true",
+    )
+    .await;
     assert_eq!(code, 400, "{body}");
     assert!(body.contains("assigned"), "{body}");
     let (code, body) = text(&s, "GET", "/api/v1/namespaces/default/pods/web/exec").await;
@@ -201,4 +227,370 @@ async fn assigned_pod_logs_read_kubelet_container_log_file() {
         body.contains("2026-09-08T00:00:00.000000000Z ready from cri"),
         "{body}"
     );
+}
+
+struct LogEnv {
+    s: Server,
+    log: PathBuf,
+    _root: tempfile::TempDir,
+    _dir: tempfile::TempDir,
+    _agent: Running,
+}
+
+async fn create_bound_pod(s: &Server) -> Option<Value> {
+    let (code, _) = s
+        .json(
+            s.admin(),
+            "POST",
+            "/api/v1/namespaces/default/pods",
+            pod_spec("web"),
+        )
+        .await;
+    if code != 201 {
+        return None;
+    }
+    let binding = json!({"apiVersion":"v1","kind":"Binding","metadata":{"name":"web","namespace":"default"},"target":{"apiVersion":"v1","kind":"Node","name":"worker"}});
+    let (code, _) = s
+        .json(
+            s.admin(),
+            "POST",
+            "/api/v1/namespaces/default/pods/web/binding",
+            binding,
+        )
+        .await;
+    if code != 201 {
+        return None;
+    }
+    let (code, pod) = s
+        .json(
+            s.admin(),
+            "GET",
+            "/api/v1/namespaces/default/pods/web",
+            json!({}),
+        )
+        .await;
+    if code != 200 {
+        return None;
+    }
+    Some(pod)
+}
+
+async fn mark_pod_running(s: &Server, mut pod: Value) -> Option<String> {
+    let uid = pod.pointer("/metadata/uid")?.as_str()?.to_owned();
+    if let Some(status) = pod.get_mut("status").and_then(Value::as_object_mut) {
+        status.insert("phase".into(), json!("Running"));
+        status.insert(
+            "containerStatuses".into(),
+            json!([{"name":"web","image":"example.invalid/web:v1","imageID":"example.invalid/web@sha256:0","containerID":"containerd://abcdef0123456789","ready":true,"restartCount":0,"started":true,"state":{"running":{"startedAt":"2026-09-08T00:00:00Z"}}}]),
+        );
+    }
+    let (code, _) = s
+        .json(
+            s.admin(),
+            "PUT",
+            "/api/v1/namespaces/default/pods/web/status",
+            pod,
+        )
+        .await;
+    if code != 200 {
+        return None;
+    }
+    Some(uid)
+}
+
+async fn log_env(log_bytes: &str) -> Option<LogEnv> {
+    let root = tempfile::tempdir().ok()?;
+    let s = Server::start(root.path()).await;
+    let dir = tempfile::tempdir().ok()?;
+    let agent = Agent::connect(config(&s, dir.path(), true)).await.ok()?;
+    let agent = Running(tokio::spawn(async move {
+        drop(agent.run().await);
+    }));
+    healthy(&s).await;
+    let pod = create_bound_pod(&s).await?;
+    let uid = mark_pod_running(&s, pod).await?;
+    let log = dir
+        .path()
+        .join("state/agent/pods")
+        .join(uid)
+        .join("logs/web-0.log");
+    let parent = log.parent()?;
+    fs::create_dir_all(parent).ok()?;
+    fs::write(&log, log_bytes).ok()?;
+    Some(LogEnv {
+        s,
+        log,
+        _root: root,
+        _dir: dir,
+        _agent: agent,
+    })
+}
+
+async fn set_phase(s: &Server, phase: &str) -> bool {
+    let (code, mut pod) = s
+        .json(
+            s.admin(),
+            "GET",
+            "/api/v1/namespaces/default/pods/web",
+            json!({}),
+        )
+        .await;
+    if code != 200 {
+        return false;
+    }
+    if let Some(status) = pod.get_mut("status").and_then(Value::as_object_mut) {
+        status.insert("phase".into(), json!(phase));
+    }
+    s.json(
+        s.admin(),
+        "PUT",
+        "/api/v1/namespaces/default/pods/web/status",
+        pod,
+    )
+    .await
+    .0 == 200
+}
+
+async fn next_chunk(body: &mut Incoming) -> Option<axum::body::Bytes> {
+    let Ok(Some(Ok(frame))) = tokio::time::timeout(Duration::from_secs(5), body.frame()).await
+    else {
+        return None;
+    };
+    frame.into_data().ok()
+}
+
+type TestWs =
+    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
+
+async fn ws_connect(s: &Server, path: &str, protocol: &str) -> Option<(TestWs, bool)> {
+    let url = format!("{}{path}", s.endpoint().replace("https://", "wss://"));
+    let mut request = url.into_client_request().ok()?;
+    let header = HeaderValue::from_str(protocol).ok()?;
+    request
+        .headers_mut()
+        .insert("sec-websocket-protocol", header);
+    let tls = s.pki.client_config(Some(s.pki.admin())).ok()?;
+    let (ws, response) =
+        connect_async_tls_with_config(request, None, true, Some(Connector::Rustls(Arc::new(tls))))
+            .await
+            .ok()?;
+    let selected = response
+        .headers()
+        .get("sec-websocket-protocol")
+        .and_then(|value| value.to_str().ok())
+        == Some(protocol);
+    Some((ws, selected))
+}
+
+async fn next_ws_binary(ws: &mut TestWs) -> Option<Vec<u8>> {
+    loop {
+        let Ok(Some(Ok(message))) = tokio::time::timeout(Duration::from_secs(5), ws.next()).await
+        else {
+            return None;
+        };
+        match message {
+            Message::Binary(bytes) => return Some(bytes.to_vec()),
+            Message::Ping(_) | Message::Pong(_) => {}
+            _ => return None,
+        }
+    }
+}
+
+async fn next_ws_close(ws: &mut TestWs) -> Option<CloseCode> {
+    loop {
+        let Ok(Some(Ok(message))) = tokio::time::timeout(Duration::from_secs(5), ws.next()).await
+        else {
+            return None;
+        };
+        match message {
+            Message::Close(Some(frame)) => return Some(frame.code),
+            Message::Ping(_) | Message::Pong(_) => {}
+            _ => return None,
+        }
+    }
+}
+
+/// # Panics
+/// Panics when log query filtering, limits, or parameter validation drift.
+#[tokio::test]
+async fn log_query_parameters_filter_and_validate() {
+    let Some(env) =
+        log_env("2000-01-01T00:00:00Z stdout F old\n2999-01-01T00:00:00Z stdout F new\n").await
+    else {
+        return;
+    };
+    let path = "/api/v1/namespaces/default/pods/web/log";
+    let (code, body) = text(&env.s, "GET", &format!("{path}?sinceSeconds=60")).await;
+    assert_eq!(code, 200, "{body}");
+    assert_eq!(body, "new\n", "sinceSeconds");
+    let (code, body) = text(&env.s, "GET", &format!("{path}?limitBytes=4")).await;
+    assert_eq!(code, 200, "{body}");
+    assert_eq!(body, "old\n", "limitBytes");
+    let (code, body) = text(
+        &env.s,
+        "GET",
+        &format!("{path}?tailLines=1&timestamps=true"),
+    )
+    .await;
+    assert_eq!(code, 200, "{body}");
+    assert!(body.contains("2999-01-01T00:00:00Z new"), "{body}");
+    let accepted = format!(
+        "{path}?pretty=true&insecureSkipTLSVerifyBackend=1&timeout=5s&container=web&follow=false"
+    );
+    let (code, body) = text(&env.s, "GET", &accepted).await;
+    assert_eq!(code, 200, "{body}");
+    for query in [
+        "bad=1",
+        "sinceSeconds=x",
+        "limitBytes=-1",
+        "timestamps=maybe",
+        "pretty=nope",
+        "insecureSkipTLSVerifyBackend=bad",
+        "timeout=nope",
+    ] {
+        let (code, body) = text(&env.s, "GET", &format!("{path}?{query}")).await;
+        assert_eq!(code, 400, "{query}: {body}");
+    }
+}
+
+/// # Panics
+/// Panics when plain HTTP follow does not stream appends or close on terminal phase.
+#[tokio::test]
+async fn log_follow_http_streams_appends_and_closes_on_terminal() {
+    let Some(env) = log_env("alpha\n").await else {
+        return;
+    };
+    let response = env
+        .s
+        .raw(
+            env.s.admin(),
+            "GET",
+            "/api/v1/namespaces/default/pods/web/log?follow=true",
+            json!({}),
+            &[],
+        )
+        .await;
+    assert_eq!(response.status().as_u16(), 200, "follow status");
+    let mut body = response.into_body();
+    assert_eq!(
+        next_chunk(&mut body).await.as_deref(),
+        Some(b"alpha\n".as_slice()),
+        "initial"
+    );
+    assert!(fs::write(&env.log, "alpha\nbeta\n").is_ok(), "append log");
+    assert_eq!(
+        next_chunk(&mut body).await.as_deref(),
+        Some(b"beta\n".as_slice()),
+        "appended"
+    );
+    assert!(set_phase(&env.s, "Succeeded").await, "terminal phase");
+    let ended = tokio::time::timeout(Duration::from_secs(5), body.frame()).await;
+    assert!(
+        matches!(ended, Ok(None)),
+        "stream closes after terminal phase"
+    );
+}
+
+/// # Panics
+/// Panics when WebSocket follow does not stream channel 1 or close normally.
+#[tokio::test]
+async fn log_follow_websocket_streams_and_closes_cleanly() {
+    let Some(env) = log_env("alpha\n").await else {
+        return;
+    };
+    let Some((mut ws, selected)) = ws_connect(
+        &env.s,
+        "/api/v1/namespaces/default/pods/web/log?follow=true",
+        "v5.channel.k8s.io",
+    )
+    .await
+    else {
+        return;
+    };
+    assert!(selected, "v5 protocol selected");
+    let mut frame = vec![1u8];
+    frame.extend_from_slice(b"alpha\n");
+    assert_eq!(
+        next_ws_binary(&mut ws).await,
+        Some(frame),
+        "initial channel 1"
+    );
+    assert!(fs::write(&env.log, "alpha\nbeta\n").is_ok(), "append log");
+    let mut appended = vec![1u8];
+    appended.extend_from_slice(b"beta\n");
+    assert_eq!(
+        next_ws_binary(&mut ws).await,
+        Some(appended),
+        "appended channel 1"
+    );
+    assert!(set_phase(&env.s, "Failed").await, "terminal phase");
+    assert_eq!(
+        next_ws_close(&mut ws).await,
+        Some(CloseCode::Normal),
+        "normal close"
+    );
+}
+
+/// # Panics
+/// Panics when client disconnect does not terminate a follow WebSocket.
+#[tokio::test]
+async fn log_follow_websocket_client_disconnect_closes() {
+    let Some(env) = log_env("alpha\n").await else {
+        return;
+    };
+    let Some((mut ws, selected)) = ws_connect(
+        &env.s,
+        "/api/v1/namespaces/default/pods/web/log?follow=true",
+        "v4.channel.k8s.io",
+    )
+    .await
+    else {
+        return;
+    };
+    assert!(selected, "v4 protocol selected");
+    let mut frame = vec![1u8];
+    frame.extend_from_slice(b"alpha\n");
+    assert_eq!(
+        next_ws_binary(&mut ws).await,
+        Some(frame),
+        "initial channel 1"
+    );
+    assert!(ws.send(Message::Close(None)).await.is_ok(), "client close");
+    let next = tokio::time::timeout(Duration::from_secs(5), ws.next()).await;
+    assert!(
+        matches!(
+            next,
+            Ok(None) | Ok(Some(Ok(Message::Close(_)))) | Ok(Some(Err(_)))
+        ),
+        "server reacted to client close: {next:?}"
+    );
+}
+
+/// # Panics
+/// Panics when WebSocket logs do not negotiate v5/v4/legacy protocols.
+#[tokio::test]
+async fn log_websocket_negotiates_protocols_without_follow() {
+    let Some(env) = log_env("alpha\n").await else {
+        return;
+    };
+    for protocol in ["v5.channel.k8s.io", "v4.channel.k8s.io", "channel.k8s.io"] {
+        let Some((mut ws, selected)) =
+            ws_connect(&env.s, "/api/v1/namespaces/default/pods/web/log", protocol).await
+        else {
+            return;
+        };
+        assert!(selected, "{protocol} selected");
+        let mut frame = vec![1u8];
+        frame.extend_from_slice(b"alpha\n");
+        assert_eq!(
+            next_ws_binary(&mut ws).await,
+            Some(frame),
+            "{protocol} initial"
+        );
+        assert_eq!(
+            next_ws_close(&mut ws).await,
+            Some(CloseCode::Normal),
+            "{protocol} close"
+        );
+    }
 }

@@ -3,17 +3,17 @@
 //! tunnel with the cluster kubelet client — never the caller's certificate.
 use crate::{bad, key, kubelet, object, Api, Failure, Result, Target};
 use axum::{
-    body::{to_bytes, Body},
+    body::{to_bytes, Body, Bytes},
     extract::{
         ws::{close_code, CloseFrame, Message, WebSocketUpgrade},
         FromRequest,
     },
     http::{Request, StatusCode},
-    response::Response,
+    response::{IntoResponse, Response},
 };
-use futures_util::SinkExt;
+use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, time::Duration};
 
 const LOG_BYTES: usize = 2 * 1024 * 1024;
 
@@ -23,7 +23,16 @@ fn validate_log_query(q: &BTreeMap<String, String>) -> Result<()> {
     for key in q.keys() {
         if !matches!(
             key.as_str(),
-            "container" | "follow" | "previous" | "timestamps" | "tailLines" | "timeout" | "pretty"
+            "container"
+                | "follow"
+                | "previous"
+                | "timestamps"
+                | "tailLines"
+                | "sinceSeconds"
+                | "limitBytes"
+                | "timeout"
+                | "pretty"
+                | "insecureSkipTLSVerifyBackend"
         ) {
             return Err(bad("unsupported log query parameter"));
         }
@@ -103,8 +112,71 @@ fn log_request(pod: &Value, q: &BTreeMap<String, String>) -> Result<LogRequest> 
     let node = assigned_node(pod)?.to_owned();
     let (container, attempt) = log_attempt(pod, q)?;
     let uid = pod_uid(pod)?;
-    let query = log_query(q, container, attempt, uid)?;
+    let mut query = log_query(q, container, attempt, uid)?;
+    append_log_filters(&mut query, q);
     Ok(LogRequest { node, query })
+}
+
+fn append_log_filters(query: &mut Vec<(String, String)>, q: &BTreeMap<String, String>) {
+    for key in ["sinceSeconds", "limitBytes"] {
+        if let Some(value) = q.get(key) {
+            query.push((key.to_owned(), value.clone()));
+        }
+    }
+}
+
+/// # Errors
+/// Returns 400 when a boolean log flag is not true/false/1/0.
+fn validate_log_flags(q: &BTreeMap<String, String>) -> Result<()> {
+    for name in [
+        "timestamps",
+        "previous",
+        "pretty",
+        "insecureSkipTLSVerifyBackend",
+    ] {
+        flag(q, name)?;
+    }
+    Ok(())
+}
+
+/// # Errors
+/// Returns 400 for an invalid timeout duration log option.
+fn validate_log_timeout(q: &BTreeMap<String, String>) -> Result<()> {
+    if let Some(timeout) = q.get("timeout") {
+        let digits = timeout.trim_end_matches(['s', 'm', 'h']);
+        if digits.is_empty() || digits.parse::<u64>().is_err() {
+            return Err(bad("invalid timeout parameter"));
+        }
+    }
+    Ok(())
+}
+
+/// # Errors
+/// Returns 400 for invalid duration or numeric log options.
+fn validate_log_options(q: &BTreeMap<String, String>) -> Result<()> {
+    validate_log_flags(q)?;
+    for name in ["sinceSeconds", "limitBytes"] {
+        if q.get(name)
+            .is_some_and(|value| value.parse::<u64>().is_err())
+        {
+            return Err(bad(format!("invalid {name} parameter")));
+        }
+    }
+    validate_log_timeout(q)
+}
+
+/// # Errors
+/// Returns an error when the operation or validation fails.
+async fn resolve_log(
+    api: &Api,
+    target: &Target,
+    q: &BTreeMap<String, String>,
+) -> Result<(bool, LogRequest)> {
+    validate_log_options(q)?;
+    let follow = flag(q, "follow")?;
+    let pod = load_pod(api, target).await?;
+    let request = log_request(&pod, q)?;
+    Ok((follow, request))
 }
 
 /// # Errors
@@ -113,26 +185,127 @@ pub async fn logs(
     api: &Api,
     target: &Target,
     q: &BTreeMap<String, String>,
+    request: Request<Body>,
 ) -> Result<axum::response::Response> {
     validate_log_query(q)?;
-    if flag(q, "follow")? {
-        return Err(Failure::new(
-            400,
-            "BadRequest",
-            "log follow is not implemented",
-        ));
-    }
-    let pod = load_pod(api, target).await?;
-    let request = log_request(&pod, q)?;
-    kubelet::forward(
+    let (follow, log) = resolve_log(api, target, q).await?;
+    let response = kubelet::forward(
         api,
-        &request.node,
+        &log.node,
         "GET",
         "containerLogs",
-        &request.query,
+        &log.query,
         LOG_BYTES,
     )
-    .await
+    .await?;
+    if follow || websocket_upgrade(&request) {
+        return stream_or_upgrade(api.clone(), target.clone(), log, follow, response, request)
+            .await;
+    }
+    Ok(response)
+}
+
+/// # Errors
+/// Returns an error when the operation or validation fails.
+async fn stream_or_upgrade(
+    api: Api,
+    target: Target,
+    log: LogRequest,
+    follow: bool,
+    response: Response,
+    request: Request<Body>,
+) -> Result<Response> {
+    let initial = to_bytes(response.into_body(), LOG_BYTES)
+        .await
+        .map_err(|_| Failure::new(502, "BadGateway", "kubelet log response failed"))?;
+    if websocket_upgrade(&request) {
+        return websocket_logs(api, target, log, follow, initial.to_vec(), request).await;
+    }
+    let stream = log_stream(api, target, log, follow, initial.to_vec());
+    Ok((
+        [(
+            axum::http::header::CONTENT_TYPE,
+            "text/plain; charset=utf-8",
+        )],
+        Body::from_stream(stream),
+    )
+        .into_response())
+}
+
+/// # Errors
+/// Returns an error when the operation or validation fails.
+async fn websocket_logs(
+    api: Api,
+    target: Target,
+    log: LogRequest,
+    follow: bool,
+    initial: Vec<u8>,
+    request: Request<Body>,
+) -> Result<Response> {
+    let ws = WebSocketUpgrade::from_request(request, &())
+        .await
+        .map_err(|_| bad("websocket upgrade failed"))?;
+    Ok(ws
+        .protocols(["v5.channel.k8s.io", "v4.channel.k8s.io", "channel.k8s.io"])
+        .on_upgrade(move |mut socket| async move {
+            let mut stream = Box::pin(log_stream(api, target, log, follow, initial));
+            loop {
+                tokio::select! {
+                    chunk = stream.next() => match chunk {
+                        Some(Ok(bytes)) => {
+                            if socket.send(channel(1, &bytes)).await.is_err() {
+                                break;
+                            }
+                        }
+                        _ => break,
+                    },
+                    incoming = socket.next() => match incoming {
+                        None | Some(Ok(Message::Close(_))) | Some(Err(_)) => break,
+                        _ => {}
+                    },
+                }
+            }
+            drop(socket.send(exec_websocket_close()).await);
+            drop(socket.close().await);
+        }))
+}
+
+fn log_stream(
+    api: Api,
+    target: Target,
+    log: LogRequest,
+    follow: bool,
+    initial: Vec<u8>,
+) -> impl futures_util::Stream<Item = std::result::Result<Bytes, std::io::Error>> + Send {
+    async_stream::stream! {
+        let mut sent = initial.len();
+        if !initial.is_empty() {
+            yield Ok::<Bytes, std::io::Error>(Bytes::from(initial));
+        }
+        if follow {
+            while sent.lt(&LOG_BYTES) {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                let Ok(response) = kubelet::forward(
+                    &api, &log.node, "GET", "containerLogs", &log.query, LOG_BYTES,
+                ).await else {
+                    break;
+                };
+                let Ok(snapshot) = to_bytes(response.into_body(), LOG_BYTES).await else {
+                    break;
+                };
+                if snapshot.len().gt(&sent) {
+                    let end = snapshot.len().min(LOG_BYTES);
+                    if let Some(chunk) = snapshot.get(sent..end) {
+                        sent = end;
+                        yield Ok::<Bytes, std::io::Error>(Bytes::from(chunk.to_vec()));
+                    }
+                }
+                let Ok(pod) = load_pod(&api, &target).await else { break; };
+                let phase = crate::json_at(&pod, &["status", "phase"]).as_str();
+                if matches!(phase, Some("Succeeded" | "Failed")) { break; }
+            }
+        }
+    }
 }
 
 /// # Errors
@@ -740,5 +913,109 @@ mod tests {
                 .unwrap_or_default();
             assert!(text.contains(expected), "{text}");
         }
+    }
+
+    /// # Panics
+    /// Panics when log option validation or filter assembly drifts.
+    #[test]
+    fn log_options_validate_and_append_window_filters() {
+        let good = query(&[
+            ("timestamps", "true"),
+            ("pretty", "1"),
+            ("insecureSkipTLSVerifyBackend", "false"),
+            ("timeout", "5s"),
+            ("sinceSeconds", "10"),
+            ("limitBytes", "20"),
+        ]);
+        assert!(validate_log_query(&good).is_ok(), "allowed keys");
+        assert!(validate_log_options(&good).is_ok(), "valid options");
+        for (name, value) in [
+            ("timestamps", "maybe"),
+            ("pretty", "x"),
+            ("insecureSkipTLSVerifyBackend", "x"),
+            ("sinceSeconds", "x"),
+            ("limitBytes", "-1"),
+            ("timeout", "nope"),
+            ("timeout", ""),
+        ] {
+            assert!(
+                validate_log_options(&query(&[(name, value)])).is_err(),
+                "reject {name}={value}"
+            );
+        }
+        let mut assembled = Vec::new();
+        append_log_filters(&mut assembled, &good);
+        assert_eq!(
+            assembled,
+            vec![
+                ("sinceSeconds".to_owned(), "10".to_owned()),
+                ("limitBytes".to_owned(), "20".to_owned())
+            ],
+            "filters"
+        );
+        let pod = json!({"metadata":{"uid":"uid-1"},"spec":{"nodeName":"node-a","containers":[{"name":"web"}]},"status":{"containerStatuses":[{"name":"web","restartCount":1,"containerID":"containerd://abc"}]}});
+        let request = log_request(&pod, &good).unwrap_or_else(|_| unreachable!("log request"));
+        assert_eq!(request.query.len(), 6, "query includes since/limit");
+    }
+
+    /// # Panics
+    /// Panics when a non-upgrade request is accepted for websocket logs.
+    #[tokio::test]
+    async fn websocket_logs_rejects_non_upgrade_request() {
+        let store: std::sync::Arc<dyn h3s_storage::Storage> =
+            std::sync::Arc::new(h3s_storage::SqliteStore::open(":memory:").await.unwrap());
+        let api = crate::Api::new(store).await.unwrap();
+        let request = Request::builder().body(Body::empty()).unwrap();
+        let target =
+            crate::resources::Target::parse("/api/v1/namespaces/default/pods/web/log").unwrap();
+        let log = LogRequest {
+            node: "node".into(),
+            query: Vec::new(),
+        };
+        let error = websocket_logs(api, target, log, false, Vec::new(), request)
+            .await
+            .err()
+            .map(|failure| failure.code);
+        assert_eq!(error, Some(400), "upgrade required");
+    }
+
+    /// # Panics
+    /// Panics when the log stream emits wrong initial data or ignores follow termination.
+    #[tokio::test]
+    async fn log_stream_yields_initial_and_stops_when_kubelet_is_unavailable() {
+        let store: std::sync::Arc<dyn h3s_storage::Storage> =
+            std::sync::Arc::new(h3s_storage::SqliteStore::open(":memory:").await.unwrap());
+        let api = crate::Api::new(store).await.unwrap();
+        let target =
+            crate::resources::Target::parse("/api/v1/namespaces/default/pods/web/log").unwrap();
+        let stream = log_stream(
+            api.clone(),
+            target.clone(),
+            LogRequest {
+                node: "missing".into(),
+                query: Vec::new(),
+            },
+            false,
+            b"hi".to_vec(),
+        );
+        let chunks: Vec<_> = futures_util::StreamExt::collect::<Vec<_>>(stream).await;
+        assert_eq!(chunks.len(), 1, "single initial chunk");
+        assert!(
+            chunks
+                .first()
+                .and_then(|item| item.as_ref().ok())
+                .is_some_and(|bytes| bytes.as_ref() == b"hi"),
+            "initial bytes"
+        );
+        let unavailable = LogRequest {
+            node: "missing".into(),
+            query: Vec::new(),
+        };
+        let stream = log_stream(api, target, unavailable, true, b"hi".to_vec());
+        let collect = futures_util::StreamExt::collect::<Vec<_>>(stream);
+        let chunks: Vec<_> = tokio::time::timeout(Duration::from_secs(5), collect)
+            .await
+            .unwrap_or_default();
+        assert_eq!(chunks.len(), 1, "ends when kubelet/node unavailable");
     }
 }

@@ -79,7 +79,7 @@ async fn dispatch_operation(
     request: Request<Body>,
 ) -> Result<Response> {
     match (ctx.target.subresource, ctx.verb) {
-        (Some("log"), _) => pod_io::logs(api, ctx.target, &ctx.query.params).await,
+        (Some("log"), _) => pod_io::logs(api, ctx.target, &ctx.query.params, request).await,
         (Some("exec"), _) => {
             pod_io::exec(
                 api,
