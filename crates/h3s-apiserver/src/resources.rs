@@ -368,6 +368,7 @@ impl Target {
         }
         Self::parse_resource(path, None)
             .or_else(|| Self::parse_resource(path.strip_suffix("/status")?, Some("status")))
+            .or_else(|| Self::parse_resource(path.strip_suffix("/approval")?, Some("approval")))
             .or_else(|| Self::parse_resource(path.strip_suffix("/binding")?, Some("binding")))
             .or_else(|| Self::parse_resource(path.strip_suffix("/log")?, Some("log")))
             .or_else(|| Self::parse_resource(path.strip_suffix("/exec")?, Some("exec")))
@@ -466,6 +467,7 @@ fn subresource_matches_kind(resource: &Resource, sub: &str) -> bool {
         return resource.kind == "Pod";
     }
     lifecycle_subresource_allowed(resource, sub)
+        .or((sub == "approval").then_some(resource.kind == "CertificateSigningRequest"))
         .unwrap_or(sub == "token" && resource.kind == "ServiceAccount")
 }
 
