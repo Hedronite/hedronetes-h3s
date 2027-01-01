@@ -289,6 +289,7 @@ const SHORT_NAMES: &[(&str, &[&str])] = &[
     ("Ingress", &["ing"]),
     ("NetworkPolicy", &["netpol"]),
     ("Event", &["ev"]),
+    ("CertificateSigningRequest", &["csr"]),
 ];
 
 fn short_names(kind: &str) -> &'static [&'static str] {

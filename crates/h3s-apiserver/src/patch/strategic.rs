@@ -770,6 +770,7 @@ mod tests {
                     | "Event"
                     | "IngressClass"
                     | "PodTemplate"
+                    | "CertificateSigningRequest"
             ) {
                 assert!(schemas()["roots"][resource.kind].is_null());
             } else {

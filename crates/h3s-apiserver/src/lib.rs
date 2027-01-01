@@ -14,6 +14,7 @@ mod authn;
 mod authz;
 mod bootstrap;
 mod cache;
+mod certificates;
 mod http;
 mod kubelet;
 mod netpol;
