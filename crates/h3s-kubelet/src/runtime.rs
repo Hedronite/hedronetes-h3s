@@ -1718,6 +1718,20 @@ mod tests {
             b"keep\n"
         );
     }
+    /// # Panics
+    /// Panics when log cutoff boundary classification drifts.
+    #[test]
+    fn log_before_cutoff_excludes_only_earlier_timestamps() {
+        let cutoff = time::OffsetDateTime::parse(
+            "2026-01-01T00:00:00Z",
+            &time::format_description::well_known::Rfc3339,
+        )
+        .unwrap_or(time::OffsetDateTime::UNIX_EPOCH);
+        let exact = "2026-01-01T00:00:00Z stdout F same\n";
+        let earlier = "2025-12-31T23:59:59Z stdout F older\n";
+        assert!(!log_before_cutoff(exact, cutoff), "equal stamp preserved");
+        assert!(log_before_cutoff(earlier, cutoff), "earlier stamp excluded");
+    }
     #[test]
     fn restart_policy_adopts_created_running_and_terminal_containers() {
         for state in [
@@ -3495,14 +3509,9 @@ mod tests {
         };
         assert!(!hash_matches(&[&good], &diff));
         assert!(ensure_owned_containers(&[good], "worker", Some(&"u1".into())).is_ok());
+        let raw = b"2026-01-01T00:00:00Z stdout P hi\nraw\n";
         assert_eq!(
-            format_container_log(
-                b"2026-01-01T00:00:00Z stdout P hi\nraw\n",
-                false,
-                None,
-                None,
-                None
-            ),
+            format_container_log(raw, false, None, None, None),
             b"hi\nraw\n"
         );
     }
