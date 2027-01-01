@@ -450,6 +450,15 @@ fn supported_field_selector(kind: &str, key: &str) -> bool {
         ("Event", "reason"),
         ("Event", "reportingComponent"),
         ("Event", "type"),
+        ("Event", "regarding.kind"),
+        ("Event", "regarding.namespace"),
+        ("Event", "regarding.name"),
+        ("Event", "regarding.uid"),
+        ("Event", "regarding.apiVersion"),
+        ("Event", "regarding.resourceVersion"),
+        ("Event", "regarding.fieldPath"),
+        ("Event", "reportingController"),
+        ("Event", "note"),
         ("CertificateSigningRequest", "spec.signerName"),
     ];
     COMMON.contains(&key) || PAIRS.contains(&(kind, key))
@@ -638,6 +647,45 @@ mod tests {
         assert!(
             Selection::parse("", "spec.signerName=other", "Pod").is_err(),
             "kind-scoped selector"
+        );
+    }
+
+    /// # Panics
+    /// Panics when events.k8s.io Event regarding or note selectors do not match.
+    #[test]
+    fn events_v1_event_field_selectors_match_regarding_and_note() {
+        let event = json!({
+            "metadata": {"name": "ev-1", "namespace": "team-a"},
+            "regarding": {
+                "kind": "Pod",
+                "namespace": "team-a",
+                "name": "web",
+                "uid": "uid-1",
+                "apiVersion": "v1",
+                "resourceVersion": "7",
+                "fieldPath": "metadata.name"
+            },
+            "reportingController": "scheduler",
+            "note": "observed"
+        });
+        for selector in [
+            "regarding.kind=Pod",
+            "regarding.namespace=team-a",
+            "regarding.name=web",
+            "regarding.uid=uid-1",
+            "regarding.apiVersion=v1",
+            "regarding.resourceVersion=7",
+            "regarding.fieldPath=metadata.name",
+            "reportingController=scheduler",
+            "note=observed",
+        ] {
+            let selected = Selection::parse("", selector, "Event").unwrap();
+            assert!(selected.matches(&event), "{selector}");
+        }
+        let miss = Selection::parse("", "regarding.name=other", "Event").unwrap();
+        assert!(
+            !miss.matches(&event),
+            "non-matching regarding name rejected"
         );
     }
 }

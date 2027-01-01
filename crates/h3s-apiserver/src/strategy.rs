@@ -222,13 +222,27 @@ fn prepare_event(value: &Value) -> Result<()> {
     let namespace = crate::json_at(value, &["metadata", "namespace"])
         .as_str()
         .unwrap_or("");
-    let involved = crate::json_at(value, &["involvedObject", "namespace"])
-        .as_str()
-        .unwrap_or("");
-    if !involved.is_empty() && involved != namespace {
-        return Err(invalid(
-            "Event involvedObject.namespace must match metadata.namespace",
-        ));
+    let targets = [
+        (
+            "involvedObject",
+            crate::json_at(value, &["involvedObject", "namespace"])
+                .as_str()
+                .unwrap_or(""),
+        ),
+        (
+            "regarding",
+            crate::json_at(value, &["regarding", "namespace"])
+                .as_str()
+                .unwrap_or(""),
+        ),
+    ];
+    let mismatch = targets
+        .iter()
+        .filter(|(_, target)| target.bytes().next().is_some())
+        .find(|(_, target)| *target != namespace);
+    if let Some((field, _)) = mismatch {
+        let message = format!("Event {field}.namespace must match metadata.namespace");
+        return Err(invalid(&message));
     }
     Ok(())
 }
@@ -2209,5 +2223,30 @@ mod tests {
             &json!({"a":"1"}),
             "unlisted kind frozen"
         );
+    }
+
+    /// # Panics
+    /// Panics when events.k8s.io Event regarding namespace validation drifts.
+    #[test]
+    fn event_preparation_rejects_mismatched_regarding_namespace() {
+        let matching = json!({
+            "metadata": {"namespace": "team-a"},
+            "regarding": {"namespace": "team-a"}
+        });
+        assert!(
+            prepare_event(&matching).is_ok(),
+            "matching regarding namespace accepted"
+        );
+        let empty = json!({"metadata": {"namespace": "team-a"}, "regarding": {}});
+        assert!(
+            prepare_event(&empty).is_ok(),
+            "empty regarding namespace accepted"
+        );
+        let mismatched = json!({
+            "metadata": {"namespace": "team-a"},
+            "regarding": {"namespace": "team-b"}
+        });
+        let err = prepare_event(&mismatched).expect_err("mismatched regarding namespace rejected");
+        assert_eq!(err.code, 422, "regarding mismatch status");
     }
 }

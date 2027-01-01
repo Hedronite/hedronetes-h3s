@@ -174,6 +174,14 @@ pub(crate) const RESOURCES: &[Resource] = &[
         convert: convert::<Event>,
     },
     Resource {
+        group: "events.k8s.io",
+        version: "v1",
+        plural: "events",
+        kind: "Event",
+        namespaced: true,
+        convert: convert::<k8s_openapi::api::events::v1::Event>,
+    },
+    Resource {
         group: "rbac.authorization.k8s.io",
         version: "v1",
         plural: "roles",
@@ -402,9 +410,14 @@ impl Target {
         })
     }
     pub fn prefix(&self) -> String {
+        let group = if self.resource.group.starts_with("events.k8s.io") {
+            "events.k8s.io/"
+        } else {
+            ""
+        };
         match &self.namespace {
-            Some(ns) => format!("/registry/{}/{ns}/", self.resource.plural),
-            None => format!("/registry/{}/", self.resource.plural),
+            Some(ns) => format!("/registry/{group}{}/{ns}/", self.resource.plural),
+            None => format!("/registry/{group}{}/", self.resource.plural),
         }
     }
 }
@@ -645,5 +658,48 @@ mod tests {
         assert!(subresource_matches_kind(sa, "token"));
         assert!(!subresource_matches_kind(sa, "other"));
         assert!(!subresource_matches_kind(pod, "token"));
+    }
+
+    /// # Panics
+    /// Panics when Event storage prefixes collide or drift by group.
+    #[test]
+    fn event_group_storage_prefixes_are_isolated() {
+        let core = RESOURCES
+            .iter()
+            .find(|r| r.group.is_empty() && r.kind == "Event")
+            .expect("core Event resource");
+        let events = RESOURCES
+            .iter()
+            .find(|r| r.group == "events.k8s.io" && r.kind == "Event")
+            .expect("events.k8s.io Event resource");
+        let target = |resource: &Resource| Target {
+            resource: *resource,
+            namespace: Some("team-a".into()),
+            name: None,
+            subresource: None,
+        };
+        assert_eq!(
+            target(core).prefix(),
+            "/registry/events/team-a/",
+            "core/v1 namespaced prefix"
+        );
+        assert_eq!(
+            target(events).prefix(),
+            "/registry/events.k8s.io/events/team-a/",
+            "events.k8s.io namespaced prefix"
+        );
+        for (resource, expected) in [
+            (core, "/registry/events/"),
+            (events, "/registry/events.k8s.io/events/"),
+        ] {
+            let mut cluster = target(resource);
+            cluster.namespace = None;
+            assert_eq!(
+                cluster.prefix(),
+                expected,
+                "cluster prefix {}",
+                resource.group
+            );
+        }
     }
 }

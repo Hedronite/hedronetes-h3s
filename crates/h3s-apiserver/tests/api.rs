@@ -4784,3 +4784,457 @@ async fn pod_zero_grace_delete_removes_immediately() {
     assert_eq!(code, 200, "{response}");
     assert_eq!(s.json(s.admin(), "GET", &path, json!({})).await.0, 404);
 }
+const EVENTS_V1: &str = "/apis/events.k8s.io/v1/namespaces/team-a/events";
+
+fn events_v1_event(name: &str) -> Value {
+    json!({
+        "apiVersion": "events.k8s.io/v1",
+        "kind": "Event",
+        "metadata": {"name": name},
+        "eventTime": "2026-01-01T00:00:00.000000Z",
+        "regarding": {
+            "kind": "Pod",
+            "namespace": "team-a",
+            "name": "web",
+            "uid": "uid-1",
+            "apiVersion": "v1",
+            "resourceVersion": "7",
+            "fieldPath": "metadata.name"
+        },
+        "reason": "Scheduled",
+        "type": "Normal",
+        "note": "observed regarding",
+        "reportingController": "scheduler",
+        "reportingInstance": "scheduler-1",
+        "action": "Binding"
+    })
+}
+
+async fn events_v1_server() -> Option<(tempfile::TempDir, Server)> {
+    let dir = tempfile::tempdir().ok()?;
+    let s = Server::start(dir.path()).await;
+    s.namespace("team-a").await;
+    Some((dir, s))
+}
+
+fn events_v1_protobuf(name: &str) -> Option<Vec<u8>> {
+    let pool =
+        DescriptorPool::decode(include_bytes!("../proto/kubernetes-v1.34.bin").as_ref()).ok()?;
+    let mut metadata = DynamicMessage::new(
+        pool.get_message_by_name("k8s.io.apimachinery.pkg.apis.meta.v1.ObjectMeta")?,
+    );
+    metadata.set_field_by_name("name", Pb::String(name.into()));
+    let mut object = DynamicMessage::new(pool.get_message_by_name("k8s.io.api.events.v1.Event")?);
+    object.set_field_by_name("metadata", Pb::Message(metadata));
+    object.set_field_by_name("note", Pb::String("protobuf note".into()));
+    let mut type_meta =
+        DynamicMessage::new(pool.get_message_by_name("k8s.io.apimachinery.pkg.runtime.TypeMeta")?);
+    type_meta.set_field_by_name("apiVersion", Pb::String("events.k8s.io/v1".into()));
+    type_meta.set_field_by_name("kind", Pb::String("Event".into()));
+    let mut envelope =
+        DynamicMessage::new(pool.get_message_by_name("k8s.io.apimachinery.pkg.runtime.Unknown")?);
+    envelope.set_field_by_name("typeMeta", Pb::Message(type_meta));
+    envelope.set_field_by_name("raw", Pb::Bytes(object.encode_to_vec().into()));
+    let mut wire = b"k8s\0".to_vec();
+    wire.extend(envelope.encode_to_vec());
+    Some(wire)
+}
+
+/// # Panics
+/// Panics when events.k8s.io/v1 discovery omits group, verbs, or shortName.
+#[tokio::test]
+async fn events_v1_discovery_advertises_group_resource_and_short_name() {
+    let Some((_dir, s)) = events_v1_server().await else {
+        return;
+    };
+    let (code, groups) = s.json(s.admin(), "GET", "/apis", json!({})).await;
+    assert_eq!(code, 200, "groups: {groups}");
+    assert!(
+        has_group(&groups, "events.k8s.io"),
+        "events.k8s.io group listed: {groups}"
+    );
+    let (code, list) = s
+        .json(s.admin(), "GET", "/apis/events.k8s.io/v1", json!({}))
+        .await;
+    assert_eq!(code, 200, "events discovery: {list}");
+    assert_eq!(
+        list.pointer("/groupVersion"),
+        Some(&json!("events.k8s.io/v1")),
+        "groupVersion"
+    );
+    let entry = resource_entry(&list, "events").expect("events resource entry");
+    assert_eq!(entry.pointer("/kind"), Some(&json!("Event")), "event kind");
+    assert_eq!(
+        entry.pointer("/namespaced"),
+        Some(&json!(true)),
+        "namespaced"
+    );
+    assert_eq!(
+        entry.pointer("/shortNames"),
+        Some(&json!(["ev"])),
+        "shortNames"
+    );
+    assert!(
+        entry
+            .pointer("/verbs")
+            .and_then(Value::as_array)
+            .is_some_and(|verbs| verbs.contains(&json!("deletecollection"))),
+        "deletecollection verb"
+    );
+}
+
+/// # Panics
+/// Panics when events.k8s.io/v1 CRUD semantics regress.
+#[tokio::test]
+async fn events_v1_crud_list_and_delete_round_trip() {
+    let Some((_dir, s)) = events_v1_server().await else {
+        return;
+    };
+    let created = create_ok(&s, EVENTS_V1, events_v1_event("ev-a")).await;
+    assert_eq!(
+        created.pointer("/apiVersion"),
+        Some(&json!("events.k8s.io/v1")),
+        "apiVersion"
+    );
+    assert_eq!(created.pointer("/kind"), Some(&json!("Event")), "kind");
+    assert_eq!(
+        created.pointer("/note"),
+        Some(&json!("observed regarding")),
+        "note"
+    );
+    let item = format!("{EVENTS_V1}/ev-a");
+    let (code, read) = s.json(s.admin(), "GET", &item, json!({})).await;
+    assert_eq!(code, 200, "read: {read}");
+    assert_eq!(
+        read.pointer("/regarding/name"),
+        Some(&json!("web")),
+        "regarding name"
+    );
+    let mut updated = read;
+    if let Some(note) = updated.pointer_mut("/note") {
+        *note = json!("updated note");
+    }
+    let (code, saved) = s.json(s.admin(), "PUT", &item, updated).await;
+    assert_eq!(code, 200, "update: {saved}");
+    assert_eq!(
+        saved.pointer("/note"),
+        Some(&json!("updated note")),
+        "updated note"
+    );
+    let (code, deleted) = s.json(s.admin(), "DELETE", &item, json!({})).await;
+    assert_eq!(code, 200, "delete: {deleted}");
+    let (code, missing) = s.json(s.admin(), "GET", &item, json!({})).await;
+    assert_eq!(code, 404, "deleted event missing: {missing}");
+}
+
+/// # Panics
+/// Panics when events.k8s.io/v1 list omits the created event.
+#[tokio::test]
+async fn events_v1_list_returns_created_event() {
+    let Some((_dir, s)) = events_v1_server().await else {
+        return;
+    };
+    let _created = create_ok(&s, EVENTS_V1, events_v1_event("ev-list")).await;
+    let (code, list) = s.json(s.admin(), "GET", EVENTS_V1, json!({})).await;
+    assert_eq!(code, 200, "list: {list}");
+    let names: Vec<_> = list
+        .pointer("/items")
+        .and_then(Value::as_array)
+        .map_or(&[][..], Vec::as_slice)
+        .iter()
+        .filter_map(|item| item.pointer("/metadata/name").and_then(Value::as_str))
+        .collect();
+    assert_eq!(names, vec!["ev-list"], "listed event names");
+}
+
+/// # Panics
+/// Panics when events.k8s.io/v1 merge or strategic patches regress.
+#[tokio::test]
+async fn events_v1_patch_strategic_and_merge() {
+    let Some((_dir, s)) = events_v1_server().await else {
+        return;
+    };
+    let _created = create_ok(&s, EVENTS_V1, events_v1_event("ev-a")).await;
+    let item = format!("{EVENTS_V1}/ev-a");
+    let (code, patched) = s
+        .patch(
+            s.admin(),
+            &item,
+            "application/strategic-merge-patch+json",
+            json!({"note": "patched note", "regarding": {"name": "web-2"}}),
+        )
+        .await;
+    assert_eq!(code, 200, "strategic patch: {patched}");
+    assert_eq!(
+        patched.pointer("/note"),
+        Some(&json!("patched note")),
+        "patched note"
+    );
+    assert_eq!(
+        patched.pointer("/regarding/name"),
+        Some(&json!("web-2")),
+        "patched regarding name"
+    );
+    let (code, merged) = s
+        .patch(
+            s.admin(),
+            &item,
+            "application/merge-patch+json",
+            json!({"reason": "Merged"}),
+        )
+        .await;
+    assert_eq!(code, 200, "merge patch: {merged}");
+    assert_eq!(
+        merged.pointer("/reason"),
+        Some(&json!("Merged")),
+        "merged reason"
+    );
+}
+
+/// # Panics
+/// Panics when events.k8s.io/v1 deletecollection ignores field selection.
+#[tokio::test]
+async fn events_v1_deletecollection_removes_selected_event() {
+    let Some((_dir, s)) = events_v1_server().await else {
+        return;
+    };
+    let _first = create_ok(&s, EVENTS_V1, events_v1_event("ev-a")).await;
+    let _second = create_ok(&s, EVENTS_V1, events_v1_event("ev-b")).await;
+    let query = format!("{EVENTS_V1}?fieldSelector=metadata.name%3Dev-a");
+    let (code, body) = s.json(s.admin(), "DELETE", &query, json!({})).await;
+    assert_eq!(code, 200, "deletecollection: {body}");
+    let collected = format!("{EVENTS_V1}/ev-a");
+    let kept = format!("{EVENTS_V1}/ev-b");
+    assert_eq!(
+        s.json(s.admin(), "GET", &collected, json!({})).await.0,
+        404,
+        "ev-a collected"
+    );
+    assert_eq!(
+        s.json(s.admin(), "GET", &kept, json!({})).await.0,
+        200,
+        "ev-b kept"
+    );
+}
+
+/// # Panics
+/// Panics when events.k8s.io/v1 shares storage with core/v1 events.
+#[tokio::test]
+async fn events_v1_storage_is_isolated_from_core_v1_events() {
+    let Some((_dir, s)) = events_v1_server().await else {
+        return;
+    };
+    let core = "/api/v1/namespaces/team-a/events";
+    let core_body = event("shared", "Pod", "web", "uid-1", "CoreReason", "Normal");
+    let (code, core_created) = s.json(s.admin(), "POST", core, core_body).await;
+    assert_eq!(code, 201, "core create: {core_created}");
+    let (code, events_created) = s
+        .json(s.admin(), "POST", EVENTS_V1, events_v1_event("shared"))
+        .await;
+    assert_eq!(code, 201, "events create: {events_created}");
+    let core_item = format!("{core}/shared");
+    let events_item = format!("{EVENTS_V1}/shared");
+    let (code, core_read) = s.json(s.admin(), "GET", &core_item, json!({})).await;
+    assert_eq!(code, 200, "core read: {core_read}");
+    assert_eq!(
+        core_read.pointer("/message"),
+        Some(&json!("observed")),
+        "core message isolated"
+    );
+    let (code, events_read) = s.json(s.admin(), "GET", &events_item, json!({})).await;
+    assert_eq!(code, 200, "events read: {events_read}");
+    assert_eq!(
+        events_read.pointer("/note"),
+        Some(&json!("observed regarding")),
+        "events note isolated"
+    );
+    let (code, deleted) = s.json(s.admin(), "DELETE", &events_item, json!({})).await;
+    assert_eq!(code, 200, "events delete: {deleted}");
+    assert_eq!(
+        s.json(s.admin(), "GET", &events_item, json!({})).await.0,
+        404,
+        "events deleted"
+    );
+    assert_eq!(
+        s.json(s.admin(), "GET", &core_item, json!({})).await.0,
+        200,
+        "core survives"
+    );
+}
+
+/// # Panics
+/// Panics when events.k8s.io/v1 regarding namespace validation drifts.
+#[tokio::test]
+async fn events_v1_regarding_namespace_mismatch_is_rejected() {
+    let Some((_dir, s)) = events_v1_server().await else {
+        return;
+    };
+    let mut bad = events_v1_event("bad-ns");
+    if let Some(regarding) = bad.pointer_mut("/regarding").and_then(Value::as_object_mut) {
+        regarding.insert("namespace".to_owned(), json!("team-b"));
+    }
+    let (code, body) = s.json(s.admin(), "POST", EVENTS_V1, bad).await;
+    assert_eq!(code, 422, "mismatched regarding namespace: {body}");
+    let mut empty = events_v1_event("empty-ns");
+    if let Some(regarding) = empty
+        .pointer_mut("/regarding")
+        .and_then(Value::as_object_mut)
+    {
+        regarding.remove("namespace");
+    }
+    let (code, created) = s.json(s.admin(), "POST", EVENTS_V1, empty).await;
+    assert_eq!(code, 201, "empty regarding namespace accepted: {created}");
+}
+
+/// # Panics
+/// Panics when events.k8s.io/v1 field selectors do not filter new Event fields.
+#[tokio::test]
+async fn events_v1_field_selectors_filter_regarding_controller_and_note() {
+    let Some((_dir, s)) = events_v1_server().await else {
+        return;
+    };
+    let _created = create_ok(&s, EVENTS_V1, events_v1_event("ev-select")).await;
+    for selector in [
+        "regarding.kind%3DPod",
+        "regarding.namespace%3Dteam-a",
+        "regarding.name%3Dweb",
+        "regarding.uid%3Duid-1",
+        "regarding.apiVersion%3Dv1",
+        "regarding.resourceVersion%3D7",
+        "regarding.fieldPath%3Dmetadata.name",
+        "reportingController%3Dscheduler",
+        "note%3Dobserved%20regarding",
+    ] {
+        let path = format!("{EVENTS_V1}?fieldSelector={selector}");
+        let (code, list) = s.json(s.admin(), "GET", &path, json!({})).await;
+        assert_eq!(code, 200, "{selector}: {list}");
+        let names: Vec<_> = list
+            .get("items")
+            .and_then(Value::as_array)
+            .map_or(&[][..], Vec::as_slice)
+            .iter()
+            .filter_map(|item| item.pointer("/metadata/name").and_then(Value::as_str))
+            .collect();
+        assert_eq!(names, vec!["ev-select"], "{selector} matches event");
+    }
+}
+
+/// # Panics
+/// Panics when events.k8s.io/v1 Table output omits regarding or note cells.
+#[tokio::test]
+async fn events_v1_table_renders_regarding_and_note() {
+    let Some((_dir, s)) = events_v1_server().await else {
+        return;
+    };
+    let _created = create_ok(&s, EVENTS_V1, events_v1_event("ev-table")).await;
+    let accept = "application/json;as=Table;v=v1;g=meta.k8s.io";
+    let (code, table) = get_accept(&s, EVENTS_V1, accept).await;
+    assert_eq!(code, 200, "table: {table}");
+    assert_eq!(table.pointer("/kind"), Some(&json!("Table")), "table kind");
+    let cells = table
+        .pointer("/rows/0/cells")
+        .and_then(Value::as_array)
+        .expect("table row cells");
+    assert_eq!(cells.get(1), Some(&json!("Normal")), "type cell");
+    assert_eq!(cells.get(2), Some(&json!("Scheduled")), "reason cell");
+    assert_eq!(
+        cells.get(3),
+        Some(&json!("Pod/web")),
+        "regarding object cell"
+    );
+    assert_eq!(
+        cells.get(4),
+        Some(&json!("observed regarding")),
+        "note cell"
+    );
+}
+
+/// # Panics
+/// Panics when events.k8s.io/v1 watch does not emit added and deleted events.
+#[tokio::test]
+async fn events_v1_watch_replays_added_and_deleted() {
+    let Some((_dir, s)) = events_v1_server().await else {
+        return;
+    };
+    let (code, list) = s.json(s.admin(), "GET", EVENTS_V1, json!({})).await;
+    assert_eq!(code, 200, "list before watch: {list}");
+    let rv = list
+        .pointer("/metadata/resourceVersion")
+        .and_then(Value::as_str)
+        .expect("resourceVersion");
+    let path = format!("{EVENTS_V1}?watch=true&resourceVersion={rv}&timeoutSeconds=1");
+    let watch = s.raw(s.admin(), "GET", &path, json!({}), &[]).await;
+    assert_eq!(watch.status(), 200, "watch status");
+    let created = create_ok(&s, EVENTS_V1, events_v1_event("ev-watch")).await;
+    assert_eq!(
+        created.pointer("/metadata/name"),
+        Some(&json!("ev-watch")),
+        "created watched event"
+    );
+    let item = format!("{EVENTS_V1}/ev-watch");
+    let (code, deleted) = s.json(s.admin(), "DELETE", &item, json!({})).await;
+    assert_eq!(code, 200, "delete watched event: {deleted}");
+    let bytes = watch.into_body().collect().await.unwrap().to_bytes();
+    let events: Vec<Value> = std::str::from_utf8(&bytes)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let types: Vec<&str> = events
+        .iter()
+        .filter_map(|event| event.pointer("/type").and_then(Value::as_str))
+        .collect();
+    assert_eq!(types, vec!["ADDED", "DELETED"], "watch event types");
+    assert!(
+        events
+            .iter()
+            .all(|event| { event.pointer("/object/metadata/name") == Some(&json!("ev-watch")) }),
+        "watched object names"
+    );
+}
+
+/// # Panics
+/// Panics when an events.k8s.io/v1 protobuf request does not decode and persist.
+#[tokio::test]
+async fn events_v1_protobuf_request_round_trip() {
+    let Some((_dir, s)) = events_v1_server().await else {
+        return;
+    };
+    let wire = events_v1_protobuf("proto-event").expect("protobuf event wire");
+    let response = s
+        .raw_bytes(
+            s.admin(),
+            "POST",
+            EVENTS_V1,
+            wire,
+            &[("Content-Type", "application/vnd.kubernetes.protobuf")],
+        )
+        .await;
+    let code = response.status().as_u16();
+    let bytes = response.into_body().collect().await.unwrap().to_bytes();
+    let created: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(code, 201, "protobuf create: {created}");
+    assert_eq!(
+        created.pointer("/apiVersion"),
+        Some(&json!("events.k8s.io/v1")),
+        "protobuf apiVersion"
+    );
+    assert_eq!(
+        created.pointer("/kind"),
+        Some(&json!("Event")),
+        "protobuf kind"
+    );
+    assert_eq!(
+        created.pointer("/note"),
+        Some(&json!("protobuf note")),
+        "protobuf note"
+    );
+    let read_path = format!("{EVENTS_V1}/proto-event");
+    let (code, read) = s.json(s.admin(), "GET", &read_path, json!({})).await;
+    assert_eq!(code, 200, "read protobuf event: {read}");
+    assert_eq!(
+        read.pointer("/note"),
+        Some(&json!("protobuf note")),
+        "stored protobuf note"
+    );
+}

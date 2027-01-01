@@ -51,7 +51,7 @@ fn group_for_version(version: &str) -> Option<&'static str> {
         "v1" => Some("core"),
         "rbac.authorization.k8s.io/v1" => Some("rbac"),
         "apps/v1" => Some("apps"),
-        "discovery.k8s.io/v1" => Some("discovery"),
+        "events.k8s.io/v1" => Some("events"),
         _ => group_for_version_extended(version),
     }
 }
@@ -62,6 +62,7 @@ const EXTENDED_PROTOBUF_GROUPS: &[(&str, &str)] = &[
     ("authentication.k8s.io/v1", "authentication"),
     ("authorization.k8s.io/v1", "authorization"),
     ("node.k8s.io/v1", "node"),
+    ("discovery.k8s.io/v1", "discovery"),
     ("batch/v1", "batch"),
     ("storage.k8s.io/v1", "storage"),
     ("networking.k8s.io/v1", "networking"),
@@ -1283,6 +1284,39 @@ mod tests {
         assert_eq!(
             value.pointer("/kind"),
             Some(&json!("LocalSubjectAccessReview"))
+        );
+    }
+
+    #[test]
+    /// # Panics
+    /// Panics when events.k8s.io/v1 Event protobuf support or mapping regresses.
+    fn protobuf_events_v1_event_maps_and_round_trips() {
+        assert_eq!(
+            group_for_version("events.k8s.io/v1"),
+            Some("events"),
+            "events.k8s.io protobuf group"
+        );
+        assert!(
+            supported_message("Event", "events.k8s.io/v1"),
+            "events.k8s.io/v1 Event supported"
+        );
+        let mut event = dynamic("k8s.io.api.events.v1.Event").expect("events Event descriptor");
+        event.set_field_by_name("note", Pb::String("observed".into()));
+        let value = decode_grouped("events.k8s.io/v1", "Event", &event);
+        assert_eq!(
+            value.pointer("/apiVersion"),
+            Some(&json!("events.k8s.io/v1")),
+            "decoded apiVersion"
+        );
+        assert_eq!(
+            value.pointer("/kind"),
+            Some(&json!("Event")),
+            "decoded kind"
+        );
+        assert_eq!(
+            value.pointer("/note"),
+            Some(&json!("observed")),
+            "decoded note"
         );
     }
 }

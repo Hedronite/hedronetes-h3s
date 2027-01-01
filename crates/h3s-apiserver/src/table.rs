@@ -718,12 +718,34 @@ fn event_object_text(item: &Value) -> String {
     }
 }
 fn event_cells(item: &Value) -> Vec<Value> {
+    let message = ["message", "note"]
+        .iter()
+        .find_map(|field| item.get(field).and_then(Value::as_str))
+        .unwrap_or("");
+    let object = if item.get("involvedObject").is_some() {
+        event_object_text(item)
+    } else {
+        let regarding = item.get("regarding");
+        let kind = regarding
+            .and_then(|value| value.get("kind"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let name = regarding
+            .and_then(|value| value.get("name"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        if kind.is_empty() {
+            name.to_owned()
+        } else {
+            format!("{kind}/{name}")
+        }
+    };
     vec![
         event_last_seen(item),
         str_or(item, &["type"], "Normal"),
         str_or(item, &["reason"], ""),
-        json!(event_object_text(item)),
-        str_or(item, &["message"], ""),
+        json!(object),
+        json!(message),
     ]
 }
 fn csr_cells(item: &Value) -> Vec<Value> {
@@ -2113,5 +2135,48 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!((table.code, table.reason), (406, "NotAcceptable"));
+    }
+
+    /// # Panics
+    /// Panics when events.k8s.io Event Table cells miss regarding or note.
+    #[test]
+    fn event_cells_fall_back_to_regarding_and_note() {
+        let event = json!({
+            "metadata": {"name": "ev-1", "creationTimestamp": "2023-11-14T22:13:20Z"},
+            "regarding": {"kind": "Pod", "name": "web"},
+            "type": "Normal",
+            "reason": "Scheduled",
+            "note": "regarding fallback",
+            "eventTime": "2023-11-14T22:13:20Z"
+        });
+        let cells = event_cells(&event);
+        assert!(
+            cells.first().and_then(Value::as_str).is_some(),
+            "last seen cell"
+        );
+        assert_eq!(cells.get(1), Some(&json!("Normal")), "event type cell");
+        assert_eq!(cells.get(2), Some(&json!("Scheduled")), "reason cell");
+        assert_eq!(
+            cells.get(3),
+            Some(&json!("Pod/web")),
+            "regarding object cell"
+        );
+        assert_eq!(
+            cells.get(4),
+            Some(&json!("regarding fallback")),
+            "note cell"
+        );
+        let named = json!({"regarding": {"name": "web"}});
+        assert_eq!(
+            event_cells(&named).get(3),
+            Some(&json!("web")),
+            "name-only regarding cell"
+        );
+        let empty = json!({});
+        assert_eq!(
+            event_cells(&empty).get(3),
+            Some(&json!("")),
+            "empty object cell"
+        );
     }
 }

@@ -6,6 +6,10 @@
       "url": "https://raw.githubusercontent.com/kubernetes/api/v0.34.11/core/v1/generated.proto",
       "sha256": "751d13440b321e3e423cc41379fd9e8d45e1612bd8df06d13e61394cfb527469"
     },
+    "k8s.io/api/events/v1/generated.proto": {
+      "url": "https://raw.githubusercontent.com/kubernetes/api/v0.34.11/events/v1/generated.proto",
+      "sha256": "5e4e60993ed7b6e522976af29abd0994de8d68ad233763f6063a3b62ddf05982"
+    },
     "k8s.io/api/rbac/v1/generated.proto": {
       "url": "https://raw.githubusercontent.com/kubernetes/api/v0.34.11/rbac/v1/generated.proto",
       "sha256": "b189242e71eb199832c8d5de0e565f25b6f1f05586ba4d3aef14c3ea3790d65b"

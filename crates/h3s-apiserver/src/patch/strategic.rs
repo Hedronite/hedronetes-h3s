@@ -81,9 +81,15 @@ pub(super) fn apply(resource: Resource, original: Value, patch: Value) -> Result
     // The pinned upstream schema covers the kinds the strategic path was
     // generated for. A claim kind reaches this path only if a client asks for
     // strategic merge explicitly; answer that instead of merging blindly.
-    let root = schemas()["roots"][resource.kind].as_str().ok_or_else(|| {
-        invalid("strategic merge is not implemented for this resource; use a JSON merge or a full update")
-    })?;
+    let roots = &schemas()["roots"];
+    let key = format!("{}/{}", resource.group, resource.kind);
+    let root = roots
+        .get(key.as_str())
+        .or_else(|| roots.get(resource.kind))
+        .and_then(Value::as_str)
+        .ok_or_else(|| {
+            invalid("strategic merge is not implemented for this resource; use a JSON merge or a full update")
+        })?;
     merge(
         original,
         &patch,
@@ -923,6 +929,34 @@ mod tests {
             )
             .is_err(),
             "patch+1 budget"
+        );
+    }
+
+    /// # Panics
+    /// Panics when events.k8s.io Event does not use its group-qualified schema.
+    #[test]
+    fn events_v1_event_uses_group_qualified_strategic_root() {
+        let root = schemas()
+            .get("roots")
+            .and_then(|roots| roots.get("events.k8s.io/Event"))
+            .and_then(Value::as_str);
+        assert_eq!(
+            root,
+            Some("io.k8s.api.events.v1.Event"),
+            "events.k8s.io/Event root"
+        );
+        let resource = *RESOURCES
+            .iter()
+            .find(|r| r.group == "events.k8s.io" && r.kind == "Event")
+            .expect("events.k8s.io Event resource");
+        let original =
+            json!({"metadata":{"name":"ev"},"regarding":{"kind":"Pod","name":"web"},"note":"old"});
+        let merged = apply(resource, original, json!({"note":"new"})).expect("strategic merge");
+        assert_eq!(merged.pointer("/note"), Some(&json!("new")), "note updated");
+        assert_eq!(
+            merged.pointer("/regarding/name"),
+            Some(&json!("web")),
+            "regarding preserved"
         );
     }
 }
