@@ -64,11 +64,20 @@ fn validate_signer_and_usages(value: &Value) -> Result<()> {
 /// valid X.509 `CERTIFICATE REQUEST` block.
 fn validate_request(value: &Value) -> Result<()> {
     let encoded = json_at(value, &["spec", "request"]).as_str().unwrap_or("");
-    let raw = STANDARD
-        .decode(encoded)
-        .map_err(|_| Failure::new(422, "Invalid", "spec.request must be base64-encoded PEM"))?;
-    let pem = std::str::from_utf8(&raw)
-        .map_err(|_| Failure::new(422, "Invalid", "spec.request must be PEM text"))?;
+    let raw = STANDARD.decode(encoded).map_err(|error| {
+        Failure::new(
+            422,
+            "Invalid",
+            format!("spec.request must be base64-encoded PEM: {error}"),
+        )
+    })?;
+    let pem = std::str::from_utf8(&raw).map_err(|error| {
+        Failure::new(
+            422,
+            "Invalid",
+            format!("spec.request must be PEM text: {error}"),
+        )
+    })?;
     let pem = pem.trim();
     if !pem.starts_with("-----BEGIN CERTIFICATE REQUEST-----")
         || rcgen::CertificateSigningRequestParams::from_pem(pem).is_err()
