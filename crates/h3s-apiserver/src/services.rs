@@ -706,6 +706,31 @@ async fn try_assign_once(
 }
 
 /// # Errors
+/// Returns validation or storage errors for a non-persisting Service dry run.
+pub(crate) async fn validate_dry_run(
+    store: &Arc<dyn Storage>,
+    value: &mut Value,
+    old: Option<&Value>,
+) -> Result<()> {
+    let uid = service_uid(value);
+    let mut snap = load_service_snapshot(store, &uid).await?;
+    let kubernetes_service = default_kubernetes_service(value);
+    let mut candidate = value.clone();
+    let spec = candidate
+        .get_mut("spec")
+        .ok_or_else(|| invalid("Service spec must be an object"))?;
+    let _reservation = plan(
+        spec,
+        old,
+        &snap.used_ips,
+        &mut snap.used_ports,
+        kubernetes_service,
+    )?;
+    *value = candidate;
+    Ok(())
+}
+
+/// # Errors
 /// Returns validation, exhausted-retry or storage failures.
 pub(crate) async fn assign(
     store: &Arc<dyn Storage>,
