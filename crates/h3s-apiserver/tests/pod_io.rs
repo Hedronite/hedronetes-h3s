@@ -586,24 +586,34 @@ async fn log_follow_websocket_client_disconnect_closes() {
 }
 
 /// # Panics
-/// Panics when WebSocket logs do not negotiate v5/v4/legacy protocols.
+/// Panics when WebSocket logs do not negotiate v5/v4/legacy/binary protocols.
 #[tokio::test]
 async fn log_websocket_negotiates_protocols_without_follow() {
     let Some(env) = log_env("alpha\n").await else {
         return;
     };
-    for protocol in ["v5.channel.k8s.io", "v4.channel.k8s.io", "channel.k8s.io"] {
+    for protocol in [
+        "v5.channel.k8s.io",
+        "v4.channel.k8s.io",
+        "channel.k8s.io",
+        "binary.k8s.io",
+    ] {
         let Some((mut ws, selected)) =
             ws_connect(&env.s, "/api/v1/namespaces/default/pods/web/log", protocol).await
         else {
             return;
         };
         assert!(selected, "{protocol} selected");
-        let mut frame = vec![1u8];
-        frame.extend_from_slice(b"alpha\n");
+        let expected = if protocol == "binary.k8s.io" {
+            b"alpha\n".to_vec()
+        } else {
+            let mut frame = vec![1u8];
+            frame.extend_from_slice(b"alpha\n");
+            frame
+        };
         assert_eq!(
             next_ws_binary(&mut ws).await,
-            Some(frame),
+            Some(expected),
             "{protocol} initial"
         );
         assert_eq!(
@@ -820,7 +830,7 @@ async fn exec_websocket_post_flags_and_protocol_negotiation() {
 }
 
 /// # Panics
-/// Panics when legacy v3 or channel.k8s.io exec protocol negotiation drifts.
+/// Panics when legacy v3 or channel.k8s.io exec success framing drifts.
 #[tokio::test]
 async fn exec_websocket_negotiates_legacy_protocols() {
     let Some(env) = exec_env(json!({"stdout":"","stderr":"","exitCode":0})).await else {
@@ -832,18 +842,40 @@ async fn exec_websocket_negotiates_legacy_protocols() {
             return;
         };
         assert!(selected, "{protocol} negotiated");
-        let status = next_ws_bytes(&mut ws).await;
-        assert_eq!(
-            status.as_deref().and_then(|b| b.first()),
-            Some(&3),
-            "{protocol} status"
-        );
         assert_eq!(
             next_ws_close(&mut ws).await,
             Some(CloseCode::Normal),
-            "{protocol} close 1000"
+            "{protocol} omits zero-exit status and closes 1000"
         );
     }
+}
+
+/// # Panics
+/// Panics when legacy exec errors drop the channel 3 NonZeroExitCode status frame.
+#[tokio::test]
+async fn exec_websocket_legacy_nonzero_exit_preserves_status_frame() {
+    let Some(env) = exec_env(json!({"stdout":"out","exitCode":7})).await else {
+        return;
+    };
+    let path = "/api/v1/namespaces/default/pods/web/exec?command=echo";
+    let Some((mut ws, selected)) = ws_connect(&env.s, path, "channel.k8s.io").await else {
+        return;
+    };
+    assert!(selected, "legacy protocol negotiated");
+    let mut out = vec![1u8];
+    out.extend_from_slice(b"out");
+    assert_eq!(next_ws_bytes(&mut ws).await, Some(out), "stdout frame");
+    let status = next_ws_bytes(&mut ws).await;
+    assert_eq!(
+        status.as_deref().and_then(|bytes| bytes.first()),
+        Some(&3),
+        "legacy error status frame"
+    );
+    assert_eq!(
+        next_ws_close(&mut ws).await,
+        Some(CloseCode::Normal),
+        "close 1000"
+    );
 }
 /// # Panics
 /// Panics when POST exec websocket does not suppress stderr for stderr=false.
@@ -861,16 +893,10 @@ async fn exec_websocket_post_suppresses_stderr_flag() {
     let mut out = vec![1u8];
     out.extend_from_slice(b"out");
     assert_eq!(next_ws_bytes(&mut ws).await, Some(out), "stdout only");
-    let status = next_ws_bytes(&mut ws).await;
-    assert_eq!(
-        status.as_deref().and_then(|b| b.first()),
-        Some(&3),
-        "status"
-    );
     assert_eq!(
         next_ws_close(&mut ws).await,
         Some(CloseCode::Normal),
-        "close 1000"
+        "legacy zero-exit close 1000 without status"
     );
 }
 

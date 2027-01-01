@@ -398,6 +398,206 @@ async fn collect_table_items(
 
 /// # Errors
 /// Returns an error when the operation or validation fails.
+async fn remaining_item_count(
+    api: &Api,
+    selection: &crate::selectors::Selection,
+    read_guard: Option<&nodes::ReadGuard>,
+    mut select: ListSelect,
+    cursor: &StoreKey,
+) -> std::io::Result<u64> {
+    select.start_after = Some(cursor.clone());
+    let mut remaining = 0u64;
+    loop {
+        let page = api
+            .store
+            .list(select.clone())
+            .await
+            .map_err(std::io::Error::other)?;
+        let next_after = page.next_after.clone();
+        for stored in page.items {
+            remaining = remaining.saturating_add(u64::from(
+                selected_object(api, stored, selection, read_guard)
+                    .await?
+                    .is_some(),
+            ));
+        }
+        let Some(next) = next_after else {
+            break;
+        };
+        select.start_after = Some(next);
+    }
+    Ok(remaining)
+}
+
+/// # Errors
+/// Returns an error when the operation or validation fails.
+async fn apply_remaining_count(
+    api: &Api,
+    selection: &crate::selectors::Selection,
+    read_guard: Option<&nodes::ReadGuard>,
+    select: ListSelect,
+    next: Option<&StoreKey>,
+    body: &mut serde_json::Value,
+) -> Result<()> {
+    let Some(cursor) = next else {
+        return Ok(());
+    };
+    let remaining = remaining_item_count(api, selection, read_guard, select, cursor)
+        .await
+        .map_err(|error| bad(error.to_string()))?;
+    if body.get("metadata").is_some() {
+        crate::json_set(body, &["metadata", "remainingItemCount"], json!(remaining));
+    } else {
+        crate::json_set(body, &["remainingItemCount"], json!(remaining));
+    }
+    Ok(())
+}
+
+struct ListCall<'a> {
+    api: &'a Api,
+    target: &'a Target,
+    query: ListQuery,
+    selection: crate::selectors::Selection,
+    read_guard: Option<nodes::ReadGuard>,
+    page: ObjectList,
+    revision: ResourceVersion,
+}
+
+/// # Errors
+/// Returns an error when the operation or validation fails.
+async fn list_table(mut call: ListCall<'_>, req: table::TableRequest) -> Result<Response> {
+    let (items, next) = collect_table_items(
+        call.api,
+        call.page,
+        &mut call.query,
+        &call.selection,
+        call.read_guard.as_ref(),
+    )
+    .await?;
+    let token = continue_token(
+        call.revision,
+        next.as_ref(),
+        &call.target.prefix(),
+        &call.query.labels,
+        &call.query.fields,
+    );
+    let mut body = table::render_list(
+        req,
+        call.target.resource.kind,
+        &call.revision.to_string(),
+        &token,
+        items,
+    );
+    apply_remaining_count(
+        call.api,
+        &call.selection,
+        call.read_guard.as_ref(),
+        call.query.select.clone(),
+        next.as_ref(),
+        &mut body,
+    )
+    .await?;
+    Ok(Json(body).into_response())
+}
+
+struct ListBody {
+    lines: Vec<u8>,
+    select: ListSelect,
+    next: Option<StoreKey>,
+}
+
+/// # Errors
+/// Returns an error when the operation or validation fails.
+async fn collect_list_body(
+    api: &Api,
+    selection: &crate::selectors::Selection,
+    read_guard: Option<&nodes::ReadGuard>,
+    mut select: ListSelect,
+    mut page: ObjectList,
+    limit: usize,
+) -> Result<ListBody> {
+    let store = Arc::clone(&api.store);
+    let context = ListContext {
+        api,
+        selection,
+        read_guard,
+        limit,
+    };
+    let mut body = Vec::new();
+    let mut scanned = 0;
+    let mut returned = 0;
+    let mut next = None;
+    loop {
+        let mut step = list_step(&context, page, scanned, returned)
+            .await
+            .map_err(|error| bad(error.to_string()))?;
+        body.extend(
+            std::mem::take(&mut step.lines)
+                .iter()
+                .flat_map(|line| line.iter().copied()),
+        );
+        scanned = step.scanned;
+        returned = step.returned;
+        if step.done {
+            next = step.next;
+            break;
+        }
+        let Some(cursor) = step.page_next else {
+            break;
+        };
+        select.start_after = Some(cursor);
+        page = store.list(select.clone()).await?;
+    }
+    Ok(ListBody {
+        lines: body,
+        select,
+        next,
+    })
+}
+
+/// # Errors
+/// Returns an error when the operation or validation fails.
+async fn list_json(call: ListCall<'_>) -> Result<Response> {
+    let limit = call.query.limit;
+    let start = list_start(call.target);
+    let body = collect_list_body(
+        call.api,
+        &call.selection,
+        call.read_guard.as_ref(),
+        call.query.select,
+        call.page,
+        limit,
+    )
+    .await?;
+    let token = continue_token(
+        call.revision,
+        body.next.as_ref(),
+        &call.target.prefix(),
+        &call.query.labels,
+        &call.query.fields,
+    );
+    let mut metadata = json!({"resourceVersion":call.revision.to_string(),"continue":token});
+    apply_remaining_count(
+        call.api,
+        &call.selection,
+        call.read_guard.as_ref(),
+        body.select,
+        body.next.as_ref(),
+        &mut metadata,
+    )
+    .await?;
+    let mut bytes = start.into_bytes();
+    bytes.extend_from_slice(&body.lines);
+    bytes.extend_from_slice(format!("],\"metadata\":{}}}", metadata).as_bytes());
+    Ok((
+        [("content-type", "application/json")],
+        Body::from(Bytes::from(bytes)),
+    )
+        .into_response())
+}
+
+/// # Errors
+/// Returns an error when the operation or validation fails.
 pub(crate) async fn list(
     api: &Api,
     target: &Target,
@@ -410,65 +610,19 @@ pub(crate) async fn list(
     let page = api.store.list(query.select.clone()).await?;
     let revision = page.revision;
     query.select.at_revision = Some(revision);
-    if let Some(req) = table_req {
-        let (items, next) =
-            collect_table_items(api, page, &mut query, &selection, read_guard.as_ref()).await?;
-        let token = continue_token(
-            revision,
-            next.as_ref(),
-            &target.prefix(),
-            &query.labels,
-            &query.fields,
-        );
-        let body = table::render_list(
-            req,
-            target.resource.kind,
-            &revision.to_string(),
-            &token,
-            items,
-        );
-        return Ok(Json(body).into_response());
-    }
-    let store = Arc::clone(&api.store);
-    let prefix = target.prefix();
-    let start = list_start(target);
-    let api = api.clone();
-    let limit = query.limit;
-    let mut select = query.select;
-    let labels = query.labels;
-    let fields = query.fields;
-    let stream = async_stream::try_stream! {
-        yield Bytes::from(start);
-        let mut page = page;
-        let mut scanned = 0;
-        let mut returned = 0;
-        let mut next = None;
-        let context = ListContext {
-            api: &api,
-            selection: &selection,
-            read_guard: read_guard.as_ref(),
-            limit,
-        };
-        loop {
-            let step = list_step(&context, page, scanned, returned).await?;
-            for line in step.lines { yield line; }
-            scanned = step.scanned;
-            returned = step.returned;
-            if step.done { next = step.next; break; }
-            let Some(cursor) = step.page_next else { break; };
-            select.start_after = Some(cursor);
-            page = store.list(select.clone()).await.map_err(|error| std::io::Error::other(format!("registry snapshot unavailable during list: {error}")))?;
-        }
-        let token = continue_token(revision, next.as_ref(), &prefix, &labels, &fields);
-        yield Bytes::from(format!("],\"metadata\":{}}}", json!({"resourceVersion":revision.to_string(),"continue":token})));
+    let call = ListCall {
+        api,
+        target,
+        query,
+        selection,
+        read_guard,
+        page,
+        revision,
     };
-    let stream: std::pin::Pin<Box<dyn futures_util::Stream<Item = std::io::Result<Bytes>> + Send>> =
-        Box::pin(stream);
-    Ok((
-        [("content-type", "application/json")],
-        axum::body::Body::from_stream(stream),
-    )
-        .into_response())
+    if let Some(req) = table_req {
+        return list_table(call, req).await;
+    }
+    list_json(call).await
 }
 
 const BOOKMARK_INTERVAL: Duration = Duration::from_secs(10);
@@ -1554,6 +1708,40 @@ mod tests {
         body.deadline = tokio::time::Instant::now();
         assert!(body.wait_step().await.done);
     }
+    /// # Panics
+    /// Panics when remaining item counting ignores filters or multi-page storage scans.
+    #[tokio::test]
+    async fn remaining_item_count_counts_filtered_and_multipage_remainders() {
+        let store: Arc<dyn Storage> = Arc::new(SqliteStore::open(":memory:").await.unwrap());
+        let api = Api::new(store).await.unwrap();
+        for (name, label) in [("item-0", "web"), ("item-1", "other"), ("item-2", "web")] {
+            api.store
+                .create(StoredObject {
+                    key: StoreKey::new(format!("/registry/configmaps/team-a/{name}")).unwrap(),
+                    value: serde_json::to_vec(&json!({"metadata":{"name":name,"namespace":"team-a","labels":{"app":label}}})).unwrap(),
+                    revision: 0,
+                })
+                .await
+                .unwrap();
+        }
+        let selection = crate::selectors::Selection::parse("app=web", "", "ConfigMap").unwrap();
+        let mut select = ListSelect::new(target().prefix());
+        select.limit = 1;
+        let cursor = StoreKey::new("/registry/configmaps/team-a/item-0").unwrap();
+        let remaining = remaining_item_count(&api, &selection, None, select.clone(), &cursor)
+            .await
+            .unwrap();
+        assert_eq!(
+            remaining, 1,
+            "only matching items after cursor across pages"
+        );
+        let last = StoreKey::new("/registry/configmaps/team-a/item-2").unwrap();
+        let none = remaining_item_count(&api, &selection, None, select, &last)
+            .await
+            .unwrap();
+        assert_eq!(none, 0, "no matching items after last cursor");
+    }
+
     /// # Panics
     /// Panics when paged list steps miscount scanned objects.
     #[tokio::test]

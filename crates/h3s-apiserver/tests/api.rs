@@ -1588,6 +1588,78 @@ async fn podtemplate_list_chunking_returns_all_items() {
 }
 
 /// # Panics
+/// Panics when paginated remainingItemCount omits, miscounts, or survives the last page.
+async fn check_remaining_pages(s: &Server, path: &str, selector: &str, total: usize) {
+    let (mut token, mut got) = (String::new(), 0);
+    loop {
+        let suffix = if token.is_empty() {
+            String::new()
+        } else {
+            format!("&continue={token}")
+        };
+        let query = format!("{path}?limit=1{selector}{suffix}");
+        let (code, page) = s.json(s.admin(), "GET", &query, json!({})).await;
+        assert_eq!(code, 200, "{query}: {page}");
+        got += page
+            .get("items")
+            .and_then(Value::as_array)
+            .map_or(0, Vec::len);
+        token = page
+            .pointer("/metadata/continue")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned();
+        let remaining = page.pointer("/metadata/remainingItemCount");
+        if token.is_empty() {
+            assert!(
+                remaining.is_none(),
+                "omit remainingItemCount when continue empty"
+            );
+            break;
+        }
+        assert_eq!(
+            remaining,
+            Some(&json!(total - got)),
+            "remaining for {query}"
+        );
+    }
+    assert_eq!(got, total, "all items for selector {selector:?}");
+}
+
+/// # Panics
+/// Panics when list remainingItemCount omits, miscounts, or survives the last page.
+#[tokio::test]
+async fn list_remaining_item_count_tracks_continue_and_selectors() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = Server::start(dir.path()).await;
+    s.namespace("team-a").await;
+    let path = "/api/v1/namespaces/team-a/configmaps";
+    for i in 0..5 {
+        let app = if i % 2 == 0 { "web" } else { "other" };
+        let body = json!({"apiVersion":"v1","kind":"ConfigMap","metadata":{"name":format!("item-{i}"),"labels":{"app":app}}});
+        assert_eq!(
+            s.json(s.admin(), "POST", path, body).await.0,
+            201,
+            "create {i}"
+        );
+    }
+    check_remaining_pages(&s, path, "", 5).await;
+    check_remaining_pages(&s, path, "&labelSelector=app%3Dweb", 3).await;
+    let (code, table) = get_accept(
+        &s,
+        &format!("{path}?limit=1"),
+        "application/json;as=Table;v=v1;g=meta.k8s.io",
+    )
+    .await;
+    assert_eq!(code, 200, "{table}");
+    assert_eq!(
+        table.pointer("/metadata/remainingItemCount"),
+        Some(&json!(4)),
+        "table remaining items"
+    );
+}
+
+/// # Panics
 /// Panics when an 80-character dotless Pod name is rejected.
 #[tokio::test]
 async fn dotless_long_pod_name_is_accepted() {
@@ -4172,4 +4244,55 @@ async fn csr_table_condition_reflects_approval() {
         Some(&json!("Approved")),
         "table condition"
     );
+}
+
+fn delete_options_protobuf(pool: &DescriptorPool, version: &str) -> Option<Vec<u8>> {
+    let mut type_meta =
+        DynamicMessage::new(pool.get_message_by_name("k8s.io.apimachinery.pkg.runtime.TypeMeta")?);
+    type_meta.set_field_by_name("apiVersion", Pb::String(version.into()));
+    type_meta.set_field_by_name("kind", Pb::String("DeleteOptions".into()));
+    let mut envelope =
+        DynamicMessage::new(pool.get_message_by_name("k8s.io.apimachinery.pkg.runtime.Unknown")?);
+    envelope.set_field_by_name("typeMeta", Pb::Message(type_meta));
+    envelope.set_field_by_name("raw", Pb::Bytes(Vec::new().into()));
+    let mut wire = b"k8s\0".to_vec();
+    wire.extend(envelope.encode_to_vec());
+    Some(wire)
+}
+
+/// # Panics
+/// Panics when protobuf DeleteOptions with empty or supported API versions is rejected.
+#[tokio::test]
+async fn delete_options_protobuf_decodes_for_empty_and_supported_versions() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = Server::start(dir.path()).await;
+    s.namespace("team-a").await;
+    let pool =
+        DescriptorPool::decode(include_bytes!("../proto/kubernetes-v1.34.bin").as_ref()).unwrap();
+    for (index, version) in ["", "batch/v1", "networking.k8s.io/v1"]
+        .into_iter()
+        .enumerate()
+    {
+        let name = format!("protobuf-delete-{index}");
+        s.configmap(&name, "x").await;
+        let Some(wire) = delete_options_protobuf(&pool, version) else {
+            return;
+        };
+        let path = format!("/api/v1/namespaces/team-a/configmaps/{name}");
+        let response = s
+            .raw_bytes(
+                s.admin(),
+                "DELETE",
+                &path,
+                wire,
+                &[("Content-Type", "application/vnd.kubernetes.protobuf")],
+            )
+            .await;
+        let code = response.status().as_u16();
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        let body: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(code, 200, "delete {version:?}: {body}");
+        let (missing, _) = s.json(s.admin(), "GET", &path, json!({})).await;
+        assert_eq!(missing, 404, "{version:?} removed");
+    }
 }
