@@ -142,7 +142,7 @@ async fn execute_resource(
     let table_req = table::negotiate(
         request.headers().get(axum::http::header::ACCEPT),
         &query.params,
-    );
+    )?;
     let selection = parse_selection(target, query)?;
     let grant = authz::resource(api, user, target, verb, selection).await?;
     validate_request_scope(target, verb, query)?;

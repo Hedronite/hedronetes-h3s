@@ -248,6 +248,7 @@ pub(crate) async fn non_resource(
     query: &Query,
     accept: Option<&HeaderValue>,
 ) -> Result<Option<Response>> {
+    let path = path.trim_end_matches('/');
     let Some(route) = classify_non_resource(path) else {
         return Ok(None);
     };
