@@ -4810,6 +4810,31 @@ fn events_v1_event(name: &str) -> Value {
     })
 }
 
+/// # Panics
+/// Panics when the Event projection fixtures cannot be created.
+async fn seed_projection_fixtures(s: &Server) {
+    let core = "/api/v1/namespaces/team-a/events";
+    let core_doc = json!({"apiVersion":"v1","kind":"Event","metadata":{"name":"shared"},"involvedObject":{"kind":"Pod","name":"web","uid":"uid-1"},"reason":"CoreReason","type":"Normal","message":"core msg","source":{"component":"test-controller"}});
+    let _core = create_ok(s, core, core_doc).await;
+    let mut v1_body = events_v1_event("shared-v1");
+    if let Some(object) = v1_body.as_object_mut() {
+        object.insert("reportingController".into(), json!("test-controller"));
+    }
+    let _v1 = create_ok(s, EVENTS_V1, v1_body).await;
+}
+
+fn core_event_projection_view(item: &Value) -> Value {
+    json!({
+        "apiVersion": item.pointer("/apiVersion").cloned().unwrap_or_default(),
+        "kind": item.pointer("/kind").cloned().unwrap_or_default(),
+        "involvedObject": item.pointer("/involvedObject/name").cloned().unwrap_or_default(),
+        "message": item.pointer("/message").cloned().unwrap_or_default(),
+        "reportingComponent": item.pointer("/reportingComponent").cloned().unwrap_or_default(),
+        "sourceComponent": item.pointer("/source/component").cloned().unwrap_or_default(),
+        "sourceHost": item.pointer("/source/host").cloned().unwrap_or_default(),
+    })
+}
+
 async fn events_v1_server() -> Option<(tempfile::TempDir, Server)> {
     let dir = tempfile::tempdir().ok()?;
     let s = Server::start(dir.path()).await;
@@ -5018,47 +5043,70 @@ async fn events_v1_deletecollection_removes_selected_event() {
 }
 
 /// # Panics
-/// Panics when events.k8s.io/v1 shares storage with core/v1 events.
+/// Panics when events.k8s.io/v1 isolation or core/v1 Event projection drifts.
 #[tokio::test]
 async fn events_v1_storage_is_isolated_from_core_v1_events() {
     let Some((_dir, s)) = events_v1_server().await else {
         return;
     };
+    seed_projection_fixtures(&s).await;
     let core = "/api/v1/namespaces/team-a/events";
-    let core_body = event("shared", "Pod", "web", "uid-1", "CoreReason", "Normal");
-    let (code, core_created) = s.json(s.admin(), "POST", core, core_body).await;
-    assert_eq!(code, 201, "core create: {core_created}");
-    let (code, events_created) = s
-        .json(s.admin(), "POST", EVENTS_V1, events_v1_event("shared"))
-        .await;
-    assert_eq!(code, 201, "events create: {events_created}");
-    let core_item = format!("{core}/shared");
-    let events_item = format!("{EVENTS_V1}/shared");
-    let (code, core_read) = s.json(s.admin(), "GET", &core_item, json!({})).await;
-    assert_eq!(code, 200, "core read: {core_read}");
+    let (code, v1_list) = s.json(s.admin(), "GET", EVENTS_V1, json!({})).await;
+    assert_eq!(code, 200, "v1 list");
     assert_eq!(
-        core_read.pointer("/message"),
-        Some(&json!("observed")),
-        "core message isolated"
+        item_names(&v1_list),
+        ["shared-v1"],
+        "v1 list isolated from core"
     );
-    let (code, events_read) = s.json(s.admin(), "GET", &events_item, json!({})).await;
-    assert_eq!(code, 200, "events read: {events_read}");
     assert_eq!(
-        events_read.pointer("/note"),
+        v1_list.pointer("/items/0/note"),
         Some(&json!("observed regarding")),
-        "events note isolated"
+        "v1 note"
     );
-    let (code, deleted) = s.json(s.admin(), "DELETE", &events_item, json!({})).await;
-    assert_eq!(code, 200, "events delete: {deleted}");
+    let (code, list) = s.json(s.admin(), "GET", core, json!({})).await;
+    assert_eq!(code, 200, "core list");
     assert_eq!(
-        s.json(s.admin(), "GET", &events_item, json!({})).await.0,
-        404,
-        "events deleted"
+        item_names(&list),
+        ["shared", "shared-v1"],
+        "core projects v1"
     );
+    let expected = json!({"apiVersion":"v1","kind":"Event","involvedObject":"web","message":"observed regarding","reportingComponent":"test-controller","sourceComponent":"test-controller","sourceHost":"scheduler-1"});
     assert_eq!(
-        s.json(s.admin(), "GET", &core_item, json!({})).await.0,
-        200,
-        "core survives"
+        core_event_projection_view(list.pointer("/items/1").expect("projected")),
+        expected,
+        "projection"
+    );
+    let filtered = format!("{core}?fieldSelector=source%3Dtest-controller");
+    let (code, list) = s.json(s.admin(), "GET", &filtered, json!({})).await;
+    assert_eq!(code, 200, "filtered list");
+    assert_eq!(
+        item_names(&list),
+        ["shared", "shared-v1"],
+        "source selector matches core and projected"
+    );
+}
+
+/// # Panics
+/// Panics when cluster-wide core/v1 Event lists omit projected events.k8s.io events.
+#[tokio::test]
+async fn core_v1_event_cluster_list_projects_events_v1() {
+    let Some((_dir, s)) = events_v1_server().await else {
+        return;
+    };
+    let core = "/api/v1/namespaces/team-a/events";
+    let _core = create_ok(
+        &s,
+        core,
+        event("cluster-core", "Pod", "web", "uid-1", "Core", "Normal"),
+    )
+    .await;
+    let _v1 = create_ok(&s, EVENTS_V1, events_v1_event("cluster-v1")).await;
+    let (code, list) = s.json(s.admin(), "GET", "/api/v1/events", json!({})).await;
+    assert_eq!(code, 200, "cluster core events: {list}");
+    assert_eq!(
+        item_names(&list),
+        vec!["cluster-core", "cluster-v1"],
+        "cluster core list projects v1"
     );
 }
 
