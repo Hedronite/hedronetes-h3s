@@ -14,14 +14,22 @@ source = pathlib.Path(sys.argv[1]).read_bytes()
 assert hashlib.sha256(source).hexdigest() == "d3b0cdc2fda15c753206d25ab459dc7c12df64e2fd652b6809687471ea751c37", "unexpected Kubernetes schema"
 definitions = json.loads(source)["definitions"]
 roots = {
-    **{kind: "io.k8s.api.core.v1." + kind for kind in
-       ["Namespace", "ConfigMap", "Secret", "Pod", "Node", "Service", "ServiceAccount", "Endpoints"]},
-    **{kind: "io.k8s.api.apps.v1." + kind for kind in ["Deployment", "ReplicaSet"]},
+    **{kind: "io.k8s.api.core.v1." + kind for kind in [
+        "Namespace", "ConfigMap", "Secret", "Pod", "Node", "Service", "ServiceAccount",
+        "Endpoints", "Event", "PodTemplate", "PersistentVolume", "PersistentVolumeClaim",
+    ]},
+    **{kind: "io.k8s.api.apps.v1." + kind for kind in
+       ["Deployment", "ReplicaSet", "DaemonSet", "StatefulSet"]},
+    **{kind: "io.k8s.api.batch.v1." + kind for kind in ["Job", "CronJob"]},
+    "StorageClass": "io.k8s.api.storage.v1.StorageClass",
+    **{kind: "io.k8s.api.networking.v1." + kind for kind in
+       ["Ingress", "IngressClass", "NetworkPolicy"]},
     "EndpointSlice": "io.k8s.api.discovery.v1.EndpointSlice",
     "Lease": "io.k8s.api.coordination.v1.Lease",
     **{kind: "io.k8s.api.rbac.v1." + kind for kind in
        ["Role", "RoleBinding", "ClusterRole", "ClusterRoleBinding"]},
     "RuntimeClass": "io.k8s.api.node.v1.RuntimeClass",
+    "CertificateSigningRequest": "io.k8s.api.certificates.v1.CertificateSigningRequest",
 }
 kept = {}
 

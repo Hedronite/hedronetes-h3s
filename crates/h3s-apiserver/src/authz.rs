@@ -781,6 +781,16 @@ async fn evaluate_spec(
 }
 
 /// # Errors
+/// Returns authorization failures for SubjectAccessReview callers.
+async fn review_kind(api: &Api, user: &User, path: &str) -> Result<&'static str> {
+    if path.eq(SSAR_PATH) {
+        return Ok("SelfSubjectAccessReview");
+    }
+    authorize_subject_review(api, user).await?;
+    Ok("SubjectAccessReview")
+}
+
+/// # Errors
 /// Returns method, authorization, decoding, or evaluation failures.
 pub(crate) async fn review(
     api: &Api,
@@ -788,20 +798,9 @@ pub(crate) async fn review(
     path: &str,
     request: Request<Body>,
 ) -> Result<Response> {
-    if request.method().as_str().ne("POST") {
-        return Err(Failure::new(
-            405,
-            "MethodNotAllowed",
-            "authorization reviews support only POST",
-        ));
-    }
+    crate::table::ensure_post_json(&request, "authorization reviews support only POST")?;
     let self_review = path.eq(SSAR_PATH);
-    let kind = if self_review {
-        "SelfSubjectAccessReview"
-    } else {
-        authorize_subject_review(api, user).await?;
-        "SubjectAccessReview"
-    };
+    let kind = review_kind(api, user, path).await?;
     let value = decode_review(request).await?;
     let status = evaluate_spec(api, user, self_review, &value).await?;
     Ok((
