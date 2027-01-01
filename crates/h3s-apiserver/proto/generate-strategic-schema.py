@@ -24,7 +24,7 @@ roots = {
     **{kind: "io.k8s.api.batch.v1." + kind for kind in ["Job", "CronJob"]},
     "StorageClass": "io.k8s.api.storage.v1.StorageClass",
     **{kind: "io.k8s.api.networking.v1." + kind for kind in
-       ["Ingress", "IngressClass", "NetworkPolicy"]},
+       ["Ingress", "IngressClass", "NetworkPolicy", "ServiceCIDR", "IPAddress"]},
     "EndpointSlice": "io.k8s.api.discovery.v1.EndpointSlice",
     "Lease": "io.k8s.api.coordination.v1.Lease",
     **{kind: "io.k8s.api.rbac.v1." + kind for kind in

@@ -467,9 +467,14 @@ fn normalized_name(verb: &str, value: &mut Value) -> Result<String> {
 /// # Errors
 /// Returns an error when the operation or validation fails.
 fn validate_name(target: &Target, name: &str) -> Result<()> {
-    if !target.resource.valid_name(name)
-        || target.name.as_ref().is_some_and(|wanted| wanted != name)
-    {
+    if !target.resource.valid_name(name) {
+        return Err(if target.resource.kind == "IPAddress" {
+            Failure::new(422, "Invalid", "invalid or mismatched metadata.name")
+        } else {
+            bad("invalid or mismatched metadata.name")
+        });
+    }
+    if target.name.as_ref().is_some_and(|wanted| wanted != name) {
         return Err(bad("invalid or mismatched metadata.name"));
     }
     Ok(())

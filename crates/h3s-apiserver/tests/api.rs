@@ -5238,3 +5238,486 @@ async fn events_v1_protobuf_request_round_trip() {
         "stored protobuf note"
     );
 }
+
+async fn networking_server() -> Option<(tempfile::TempDir, Server)> {
+    let dir = tempfile::tempdir().ok()?;
+    let s = Server::start(dir.path()).await;
+    Some((dir, s))
+}
+
+fn networking_v1_ipaddress(name: &str) -> Value {
+    json!({
+        "apiVersion": "networking.k8s.io/v1",
+        "kind": "IPAddress",
+        "metadata": {"name": name},
+        "spec": {
+            "parentRef": {
+                "group": "",
+                "resource": "services",
+                "namespace": "team-a",
+                "name": "web"
+            }
+        }
+    })
+}
+
+fn item_names(value: &Value) -> Vec<&str> {
+    value
+        .pointer("/items")
+        .and_then(Value::as_array)
+        .map_or(&[][..], Vec::as_slice)
+        .iter()
+        .filter_map(|item| item.pointer("/metadata/name").and_then(Value::as_str))
+        .collect()
+}
+
+async fn watch_events(response: hyper::Response<hyper::body::Incoming>) -> Option<Vec<Value>> {
+    let bytes = response.into_body().collect().await.ok()?.to_bytes();
+    let text = std::str::from_utf8(&bytes).ok()?;
+    text.lines()
+        .map(|line| serde_json::from_str(line).ok())
+        .collect()
+}
+
+async fn response_json(response: hyper::Response<hyper::body::Incoming>) -> Option<(u16, Value)> {
+    let code = response.status().as_u16();
+    let bytes = response.into_body().collect().await.ok()?.to_bytes();
+    Some((code, serde_json::from_slice(&bytes).ok()?))
+}
+
+fn networking_v1_ipaddress_protobuf(name: &str) -> Option<Vec<u8>> {
+    let pool =
+        DescriptorPool::decode(include_bytes!("../proto/kubernetes-v1.34.bin").as_ref()).ok()?;
+    let mut metadata = DynamicMessage::new(
+        pool.get_message_by_name("k8s.io.apimachinery.pkg.apis.meta.v1.ObjectMeta")?,
+    );
+    metadata.set_field_by_name("name", Pb::String(name.into()));
+    let mut parent =
+        DynamicMessage::new(pool.get_message_by_name("k8s.io.api.networking.v1.ParentReference")?);
+    parent.set_field_by_name("resource", Pb::String("services".into()));
+    parent.set_field_by_name("namespace", Pb::String("team-a".into()));
+    parent.set_field_by_name("name", Pb::String("web".into()));
+    let mut spec =
+        DynamicMessage::new(pool.get_message_by_name("k8s.io.api.networking.v1.IPAddressSpec")?);
+    spec.set_field_by_name("parentRef", Pb::Message(parent));
+    let mut object =
+        DynamicMessage::new(pool.get_message_by_name("k8s.io.api.networking.v1.IPAddress")?);
+    object.set_field_by_name("metadata", Pb::Message(metadata));
+    object.set_field_by_name("spec", Pb::Message(spec));
+    let mut type_meta =
+        DynamicMessage::new(pool.get_message_by_name("k8s.io.apimachinery.pkg.runtime.TypeMeta")?);
+    type_meta.set_field_by_name("apiVersion", Pb::String("networking.k8s.io/v1".into()));
+    type_meta.set_field_by_name("kind", Pb::String("IPAddress".into()));
+    let mut envelope =
+        DynamicMessage::new(pool.get_message_by_name("k8s.io.apimachinery.pkg.runtime.Unknown")?);
+    envelope.set_field_by_name("typeMeta", Pb::Message(type_meta));
+    envelope.set_field_by_name("raw", Pb::Bytes(object.encode_to_vec().into()));
+    let mut wire = b"k8s\0".to_vec();
+    wire.extend(envelope.encode_to_vec());
+    Some(wire)
+}
+
+/// # Panics
+/// Panics when networking.k8s.io/v1 discovery omits ServiceCIDR/IPAddress entries.
+#[tokio::test]
+async fn networking_v1_discovery_lists_servicecidrs_status_and_ipaddresses() {
+    let Some((_dir, s)) = networking_server().await else {
+        return;
+    };
+    let (code, list) = s
+        .json(s.admin(), "GET", "/apis/networking.k8s.io/v1", json!({}))
+        .await;
+    assert_eq!(code, 200, "networking discovery: {list}");
+    for (name, kind) in [
+        ("servicecidrs", "ServiceCIDR"),
+        ("ipaddresses", "IPAddress"),
+    ] {
+        let entry = resource_entry(&list, name).expect("networking resource entry");
+        assert_eq!(entry.pointer("/kind"), Some(&json!(kind)), "{name} kind");
+        assert_eq!(
+            entry.pointer("/namespaced"),
+            Some(&json!(false)),
+            "{name} cluster-scoped"
+        );
+        let verbs = entry.pointer("/verbs").and_then(Value::as_array);
+        assert!(
+            verbs.is_some_and(|verbs| verbs.contains(&json!("deletecollection"))),
+            "{name} deletecollection"
+        );
+    }
+    let status = resource_entry(&list, "servicecidrs/status").expect("status subresource");
+    assert_eq!(
+        status.pointer("/verbs"),
+        Some(&json!(["get", "update", "patch"])),
+        "servicecidrs/status verbs"
+    );
+    assert!(
+        resource_entry(&list, "ipaddresses/status").is_none(),
+        "ipaddresses has no status subresource"
+    );
+}
+
+/// # Panics
+/// Panics when the default kubernetes ServiceCIDR contract drifts.
+#[tokio::test]
+async fn seeded_servicecidr_get_and_status_contract() {
+    let Some((_dir, s)) = networking_server().await else {
+        return;
+    };
+    let base = "/apis/networking.k8s.io/v1/servicecidrs";
+    let (code, cidr) = s
+        .json(s.admin(), "GET", &format!("{base}/kubernetes"), json!({}))
+        .await;
+    assert_eq!(code, 200, "get ServiceCIDR: {cidr}");
+    assert_eq!(
+        cidr.pointer("/apiVersion"),
+        Some(&json!("networking.k8s.io/v1")),
+        "apiVersion"
+    );
+    assert_eq!(cidr.pointer("/kind"), Some(&json!("ServiceCIDR")), "kind");
+    assert_eq!(
+        cidr.get("spec"),
+        Some(&json!({"cidrs": ["10.43.0.0/16"]})),
+        "spec"
+    );
+    let condition = json!({
+        "type": "Ready",
+        "status": "True",
+        "reason": "Ready",
+        "message": "ServiceCIDR is ready",
+        "lastTransitionTime": "1970-01-01T00:00:00Z"
+    });
+    assert_eq!(
+        cidr.pointer("/status/conditions/0"),
+        Some(&condition),
+        "status"
+    );
+    let status_path = format!("{base}/kubernetes/status");
+    let (code, subresource) = s.json(s.admin(), "GET", &status_path, json!({})).await;
+    assert_eq!(code, 200, "get ServiceCIDR status: {subresource}");
+    assert_eq!(
+        subresource.pointer("/status/conditions/0"),
+        Some(&condition),
+        "status subresource"
+    );
+}
+
+/// # Panics
+/// Panics when the default ServiceCIDR list omits kubernetes.
+#[tokio::test]
+async fn seeded_servicecidr_list_contract() {
+    let Some((_dir, s)) = networking_server().await else {
+        return;
+    };
+    let base = "/apis/networking.k8s.io/v1/servicecidrs";
+    let (code, list) = s.json(s.admin(), "GET", base, json!({})).await;
+    assert_eq!(code, 200, "list ServiceCIDRs: {list}");
+    assert_eq!(
+        list.pointer("/kind"),
+        Some(&json!("ServiceCIDRList")),
+        "list kind"
+    );
+    assert_eq!(item_names(&list), vec!["kubernetes"], "listed names");
+}
+
+/// # Panics
+/// Panics when watching the seeded ServiceCIDR misses updates.
+#[tokio::test]
+async fn seeded_servicecidr_watch_emits_update() {
+    let Some((_dir, s)) = networking_server().await else {
+        return;
+    };
+    let base = "/apis/networking.k8s.io/v1/servicecidrs";
+    let (code, list) = s.json(s.admin(), "GET", base, json!({})).await;
+    assert_eq!(code, 200, "list before watch: {list}");
+    let rv = list
+        .pointer("/metadata/resourceVersion")
+        .and_then(Value::as_str)
+        .expect("resourceVersion");
+    let path = format!("{base}?watch=true&resourceVersion={rv}&timeoutSeconds=1");
+    let watch = s.raw(s.admin(), "GET", &path, json!({}), &[]).await;
+    assert_eq!(watch.status(), 200, "watch status");
+    let item = format!("{base}/kubernetes");
+    let (code, patched) = s
+        .patch(
+            s.admin(),
+            &item,
+            "application/merge-patch+json",
+            json!({"metadata":{"labels":{"watch":"yes"}}}),
+        )
+        .await;
+    assert_eq!(code, 200, "patch watched ServiceCIDR: {patched}");
+    assert_eq!(
+        patched.pointer("/metadata/labels/watch"),
+        Some(&json!("yes")),
+        "patched label"
+    );
+    let events = watch_events(watch).await.expect("watch events");
+    assert!(
+        events.iter().any(|event| {
+            event.pointer("/type") == Some(&json!("MODIFIED"))
+                && event.pointer("/object/metadata/name") == Some(&json!("kubernetes"))
+        }),
+        "watch MODIFIED event: {events:?}"
+    );
+}
+
+/// # Panics
+/// Panics when IPAddress create accepts invalid names or rejects canonical IPs.
+#[tokio::test]
+async fn ipaddress_create_accepts_canonical_addresses_and_rejects_invalid_names() {
+    let Some((_dir, s)) = networking_server().await else {
+        return;
+    };
+    let base = "/apis/networking.k8s.io/v1/ipaddresses";
+    for name in ["255.255.255.255", "fe80::42:1dff:fe84:f9e2"] {
+        let (code, created) = s
+            .json(s.admin(), "POST", base, networking_v1_ipaddress(name))
+            .await;
+        assert_eq!(code, 201, "create {name}: {created}");
+        assert_eq!(
+            created.pointer("/apiVersion"),
+            Some(&json!("networking.k8s.io/v1")),
+            "{name} apiVersion"
+        );
+        assert_eq!(
+            created.pointer("/kind"),
+            Some(&json!("IPAddress")),
+            "{name} kind"
+        );
+        assert_eq!(
+            created.pointer("/metadata/name"),
+            Some(&json!(name)),
+            "{name} name"
+        );
+        assert_eq!(
+            created.pointer("/spec/parentRef/name"),
+            Some(&json!("web")),
+            "{name} parent"
+        );
+    }
+    for name in ["not-an-ip", "999.1.1.1", "fe80::zzzz"] {
+        let (code, rejected) = s
+            .json(s.admin(), "POST", base, networking_v1_ipaddress(name))
+            .await;
+        assert_eq!(code, 422, "reject {name}: {rejected}");
+    }
+}
+
+/// # Panics
+/// Panics when IPAddress strategic patch semantics drift.
+#[tokio::test]
+async fn ipaddress_strategic_patch_contract() {
+    let Some((_dir, s)) = networking_server().await else {
+        return;
+    };
+    let base = "/apis/networking.k8s.io/v1/ipaddresses";
+    let name = "fe80::42:1dff:fe84:f9e2";
+    let _created = create_ok(&s, base, networking_v1_ipaddress(name)).await;
+    let item = format!("{base}/{name}");
+    let patch =
+        json!({"metadata":{"labels":{"patched":"yes"}},"spec":{"parentRef":{"name":"web-2"}}});
+    let (code, patched) = s
+        .patch(
+            s.admin(),
+            &item,
+            "application/strategic-merge-patch+json",
+            patch,
+        )
+        .await;
+    assert_eq!(code, 200, "strategic patch: {patched}");
+    assert_eq!(
+        patched.pointer("/metadata/labels/patched"),
+        Some(&json!("yes")),
+        "patched label"
+    );
+    assert_eq!(
+        patched.pointer("/spec/parentRef/name"),
+        Some(&json!("web-2")),
+        "patched parent"
+    );
+    assert_eq!(
+        patched.pointer("/spec/parentRef/resource"),
+        Some(&json!("services")),
+        "patch preserves resource"
+    );
+}
+
+/// # Panics
+/// Panics when IPAddress update semantics drift.
+#[tokio::test]
+async fn ipaddress_update_contract() {
+    let Some((_dir, s)) = networking_server().await else {
+        return;
+    };
+    let base = "/apis/networking.k8s.io/v1/ipaddresses";
+    let name = "fe80::42:1dff:fe84:f9e2";
+    let created = create_ok(&s, base, networking_v1_ipaddress(name)).await;
+    let item = format!("{base}/{name}");
+    let uid = created.pointer("/metadata/uid").cloned();
+    let mut updated = created;
+    *updated
+        .pointer_mut("/spec/parentRef/name")
+        .expect("parent name field") = json!("web-3");
+    let (code, saved) = s.json(s.admin(), "PUT", &item, updated).await;
+    assert_eq!(code, 200, "update: {saved}");
+    assert_eq!(
+        saved.pointer("/spec/parentRef/name"),
+        Some(&json!("web-3")),
+        "updated parent"
+    );
+    assert_eq!(saved.pointer("/metadata/uid").cloned(), uid, "uid stable");
+}
+
+/// # Panics
+/// Panics when IPAddress get or list semantics drift.
+#[tokio::test]
+async fn ipaddress_get_and_list_contract() {
+    let Some((_dir, s)) = networking_server().await else {
+        return;
+    };
+    let base = "/apis/networking.k8s.io/v1/ipaddresses";
+    let name = "fe80::42:1dff:fe84:f9e2";
+    let _created = create_ok(&s, base, networking_v1_ipaddress(name)).await;
+    let item = format!("{base}/{name}");
+    let (code, read) = s.json(s.admin(), "GET", &item, json!({})).await;
+    assert_eq!(code, 200, "get IPAddress: {read}");
+    assert_eq!(
+        read.pointer("/metadata/name"),
+        Some(&json!(name)),
+        "read name"
+    );
+    assert_eq!(
+        read.pointer("/spec/parentRef/name"),
+        Some(&json!("web")),
+        "read parent"
+    );
+    let (code, list) = s.json(s.admin(), "GET", base, json!({})).await;
+    assert_eq!(code, 200, "list IPAddresses: {list}");
+    assert_eq!(
+        list.pointer("/kind"),
+        Some(&json!("IPAddressList")),
+        "list kind"
+    );
+    assert_eq!(item_names(&list), vec![name], "listed IPAddress names");
+}
+
+/// # Panics
+/// Panics when IPAddress watch misses added or deleted events.
+#[tokio::test]
+async fn ipaddress_watch_replays_added_and_deleted() {
+    let Some((_dir, s)) = networking_server().await else {
+        return;
+    };
+    let base = "/apis/networking.k8s.io/v1/ipaddresses";
+    let name = "192.0.2.10";
+    let (code, list) = s.json(s.admin(), "GET", base, json!({})).await;
+    assert_eq!(code, 200, "list before watch: {list}");
+    let rv = list
+        .pointer("/metadata/resourceVersion")
+        .and_then(Value::as_str)
+        .expect("resourceVersion");
+    let path = format!("{base}?watch=true&resourceVersion={rv}&timeoutSeconds=1");
+    let watch = s.raw(s.admin(), "GET", &path, json!({}), &[]).await;
+    assert_eq!(watch.status(), 200, "watch status");
+    let created = create_ok(&s, base, networking_v1_ipaddress(name)).await;
+    assert_eq!(
+        created.pointer("/metadata/name"),
+        Some(&json!(name)),
+        "created watched IPAddress"
+    );
+    let item = format!("{base}/{name}");
+    let (code, deleted) = s.json(s.admin(), "DELETE", &item, json!({})).await;
+    assert_eq!(code, 200, "delete watched IPAddress: {deleted}");
+    let events = watch_events(watch).await.expect("watch events");
+    let types: Vec<&str> = events
+        .iter()
+        .filter_map(|event| event.pointer("/type").and_then(Value::as_str))
+        .collect();
+    assert_eq!(types, vec!["ADDED", "DELETED"], "watch event types");
+    assert!(
+        events
+            .iter()
+            .all(|event| event.pointer("/object/metadata/name") == Some(&json!(name))),
+        "watched object names"
+    );
+}
+
+/// # Panics
+/// Panics when IPAddress delete or deletecollection removes the wrong objects.
+#[tokio::test]
+async fn ipaddress_delete_and_deletecollection_remove_only_selected() {
+    let Some((_dir, s)) = networking_server().await else {
+        return;
+    };
+    let base = "/apis/networking.k8s.io/v1/ipaddresses";
+    for name in ["192.0.2.1", "192.0.2.2", "192.0.2.3"] {
+        let _created = create_ok(&s, base, networking_v1_ipaddress(name)).await;
+    }
+    let single = format!("{base}/192.0.2.3");
+    let (code, deleted) = s.json(s.admin(), "DELETE", &single, json!({})).await;
+    assert_eq!(code, 200, "delete IPAddress: {deleted}");
+    assert_eq!(
+        s.json(s.admin(), "GET", &single, json!({})).await.0,
+        404,
+        "deleted IPAddress missing"
+    );
+    let query = format!("{base}?fieldSelector=metadata.name%3D192.0.2.1");
+    let (code, body) = s.json(s.admin(), "DELETE", &query, json!({})).await;
+    assert_eq!(code, 200, "deletecollection: {body}");
+    assert_eq!(
+        body.pointer("/kind"),
+        Some(&json!("IPAddressList")),
+        "deletecollection kind"
+    );
+    assert_eq!(
+        item_names(&body),
+        vec!["192.0.2.1"],
+        "collected IPAddress names"
+    );
+    for (name, expected) in [("192.0.2.1", 404), ("192.0.2.2", 200)] {
+        let path = format!("{base}/{name}");
+        let code = s.json(s.admin(), "GET", &path, json!({})).await.0;
+        assert_eq!(code, expected, "post-collection {name}");
+    }
+}
+
+/// # Panics
+/// Panics when an IPAddress protobuf request does not decode and persist.
+#[tokio::test]
+async fn ipaddress_protobuf_request_round_trip() {
+    let Some((_dir, s)) = networking_server().await else {
+        return;
+    };
+    let base = "/apis/networking.k8s.io/v1/ipaddresses";
+    let wire = networking_v1_ipaddress_protobuf("192.0.2.50").expect("IPAddress protobuf wire");
+    let headers = [("Content-Type", "application/vnd.kubernetes.protobuf")];
+    let response = s.raw_bytes(s.admin(), "POST", base, wire, &headers).await;
+    let (code, created) = response_json(response).await.expect("protobuf response");
+    assert_eq!(code, 201, "protobuf create: {created}");
+    assert_eq!(
+        created.pointer("/apiVersion"),
+        Some(&json!("networking.k8s.io/v1")),
+        "apiVersion"
+    );
+    assert_eq!(created.pointer("/kind"), Some(&json!("IPAddress")), "kind");
+    assert_eq!(
+        created.pointer("/metadata/name"),
+        Some(&json!("192.0.2.50")),
+        "name"
+    );
+    assert_eq!(
+        created.pointer("/spec/parentRef"),
+        Some(&json!({"resource":"services","namespace":"team-a","name":"web"})),
+        "parentRef"
+    );
+    let (code, read) = s
+        .json(s.admin(), "GET", &format!("{base}/192.0.2.50"), json!({}))
+        .await;
+    assert_eq!(code, 200, "read protobuf IPAddress: {read}");
+    assert_eq!(
+        read.pointer("/spec/parentRef/name"),
+        Some(&json!("web")),
+        "stored parent"
+    );
+}

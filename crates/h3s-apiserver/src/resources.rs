@@ -10,7 +10,7 @@ use k8s_openapi::api::{
         PodTemplate, Secret, Service, ServiceAccount,
     },
     discovery::v1::EndpointSlice,
-    networking::v1::{Ingress, IngressClass, NetworkPolicy},
+    networking::v1::{IPAddress, Ingress, IngressClass, NetworkPolicy, ServiceCIDR},
     node::v1::RuntimeClass,
     rbac::v1::{ClusterRole, ClusterRoleBinding, Role, RoleBinding},
     storage::v1::StorageClass,
@@ -309,19 +309,35 @@ pub(crate) const RESOURCES: &[Resource] = &[
         namespaced: false,
         convert: convert::<CertificateSigningRequest>,
     },
+    Resource {
+        group: "networking.k8s.io",
+        version: "v1",
+        plural: "servicecidrs",
+        kind: "ServiceCIDR",
+        namespaced: false,
+        convert: convert::<ServiceCIDR>,
+    },
+    Resource {
+        group: "networking.k8s.io",
+        version: "v1",
+        plural: "ipaddresses",
+        kind: "IPAddress",
+        namespaced: false,
+        convert: convert::<IPAddress>,
+    },
 ];
 impl Resource {
     pub fn valid_name(&self, name: &str) -> bool {
         if self.group == "rbac.authorization.k8s.io" {
-            !name.is_empty()
-                && name.len() <= 253
-                && name != "."
-                && name != ".."
+            (1..=253).contains(&name.len())
+                && !matches!(name, "." | "..")
                 && name
                     .bytes()
                     .all(|c| c.is_ascii_alphanumeric() || b"-._:".contains(&c))
         } else if matches!(self.kind, "Service" | "Namespace") {
             valid_label_name(name)
+        } else if self.kind == "IPAddress" {
+            name.parse::<std::net::IpAddr>().is_ok()
         } else {
             valid_name(name)
         }
@@ -342,6 +358,7 @@ impl Resource {
                 | "PersistentVolumeClaim"
                 | "Ingress"
                 | "CertificateSigningRequest"
+                | "ServiceCIDR"
         )
     }
     pub fn has_generation(&self) -> bool {
@@ -577,6 +594,60 @@ mod tests {
                 normalized.get("handler").and_then(Value::as_str),
                 Some("kata-clh")
             );
+        }
+    }
+
+    /// # Panics
+    /// Panics when IPAddress name validation or status capability drifts.
+    #[test]
+    fn ipaddress_valid_name_and_status_capability() {
+        let ip = RESOURCES
+            .iter()
+            .find(|r| r.kind == "IPAddress")
+            .expect("IPAddress resource");
+        for name in ["255.255.255.255", "fe80::42:1dff:fe84:f9e2", "10.43.0.1"] {
+            assert!(ip.valid_name(name), "accepts IP address {name}");
+        }
+        for name in ["not-an-ip", "999.1.1.1", "fe80::zzzz", ""] {
+            assert!(!ip.valid_name(name), "rejects invalid IP address {name}");
+        }
+        let pod = RESOURCES
+            .iter()
+            .find(|r| r.kind == "Pod")
+            .expect("Pod resource");
+        assert!(
+            !pod.valid_name("fe80::42:1dff:fe84:f9e2"),
+            "Pod rejects colons"
+        );
+        let service_cidr = RESOURCES
+            .iter()
+            .find(|r| r.kind == "ServiceCIDR")
+            .expect("ServiceCIDR resource");
+        assert!(
+            service_cidr.valid_name("kubernetes"),
+            "ServiceCIDR DNS name"
+        );
+        assert!(service_cidr.has_status(), "ServiceCIDR has status");
+        assert!(!ip.has_status(), "IPAddress has no status");
+    }
+
+    /// # Panics
+    /// Panics when RBAC name validation drifts from its length or charset contract.
+    #[test]
+    fn rbac_valid_name_contract() {
+        let role = RESOURCES
+            .iter()
+            .find(|r| r.kind == "Role")
+            .expect("Role resource");
+        assert!(
+            role.valid_name("system:Admin"),
+            "allows uppercase and colon"
+        );
+        let max = "a".repeat(253);
+        assert!(role.valid_name(&max), "allows 253 characters");
+        let too_long = "a".repeat(254);
+        for name in ["", ".", "..", "bad/name", too_long.as_str()] {
+            assert!(!role.valid_name(name), "rejects {name:?}");
         }
     }
 

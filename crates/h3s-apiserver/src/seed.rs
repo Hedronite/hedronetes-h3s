@@ -181,6 +181,36 @@ async fn default_storage_class(api: &Api) -> Result {
     .await
 }
 
+fn default_service_cidr_doc() -> Value {
+    json!({
+        "apiVersion": "networking.k8s.io/v1",
+        "kind": "ServiceCIDR",
+        "metadata": {"name": "kubernetes"},
+        "spec": {"cidrs": ["10.43.0.0/16"]},
+        "status": {
+            "conditions": [{
+                "type": "Ready",
+                "status": "True",
+                "reason": "Ready",
+                "message": "ServiceCIDR is ready",
+                "lastTransitionTime": "1970-01-01T00:00:00Z"
+            }]
+        }
+    })
+}
+
+/// Seed the default cluster-scoped `kubernetes` ServiceCIDR idempotently.
+///
+/// # Errors
+/// Returns the storage error when the bootstrap write fails.
+async fn default_service_cidr(api: &Api) -> Result {
+    api.bootstrap(
+        "/registry/servicecidrs/kubernetes".into(),
+        default_service_cidr_doc(),
+    )
+    .await
+}
+
 /// Seed the API server's `default/kubernetes` Service, Endpoints and EndpointSlice.
 /// Existing objects are left untouched so restarts and HA servers are idempotent.
 ///
@@ -465,6 +495,7 @@ async fn rbac(api: &Api) -> Result {
 pub(crate) async fn cluster(api: &Api) -> Result {
     namespaces(api).await?;
     default_storage_class(api).await?;
+    default_service_cidr(api).await?;
     rbac(api).await
 }
 
@@ -626,6 +657,51 @@ mod tests {
         };
         store.create(object).await.ok()?;
         Some(store)
+    }
+
+    /// # Panics
+    /// Panics when the seeded ServiceCIDR contract or idempotence drifts.
+    #[tokio::test]
+    async fn default_service_cidr_is_seeded_and_idempotent() {
+        let Some((store, api)) = seeded_store().await else {
+            return;
+        };
+        let cidr = seed_json(&store, "/registry/servicecidrs/kubernetes")
+            .await
+            .expect("seeded ServiceCIDR present");
+        assert_eq!(
+            cidr.pointer("/apiVersion"),
+            Some(&json!("networking.k8s.io/v1")),
+            "apiVersion"
+        );
+        assert_eq!(cidr.pointer("/kind"), Some(&json!("ServiceCIDR")), "kind");
+        assert_eq!(
+            cidr.pointer("/spec/cidrs"),
+            Some(&json!(["10.43.0.0/16"])),
+            "cidrs"
+        );
+        assert_eq!(
+            cidr.pointer("/status/conditions/0/type"),
+            Some(&json!("Ready")),
+            "condition type"
+        );
+        assert_eq!(
+            cidr.pointer("/status/conditions/0/status"),
+            Some(&json!("True")),
+            "condition status"
+        );
+        let uid = cidr.pointer("/metadata/uid").cloned();
+        default_service_cidr(&api)
+            .await
+            .expect("idempotent ServiceCIDR reseed");
+        let again = seed_json(&store, "/registry/servicecidrs/kubernetes")
+            .await
+            .expect("ServiceCIDR again");
+        assert_eq!(
+            again.pointer("/metadata/uid").cloned(),
+            uid,
+            "uid preserved"
+        );
     }
 
     /// # Panics

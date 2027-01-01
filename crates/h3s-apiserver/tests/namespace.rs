@@ -149,7 +149,7 @@ async fn get_with_accept(s: &Server, path: &str, accept: &str) -> (u16, Value) {
     )
 }
 
-fn expected_short_names() -> [(&'static str, &'static [&'static str]); 29] {
+fn expected_short_names() -> [(&'static str, &'static [&'static str]); 31] {
     [
         ("Namespace", &["ns"]),
         ("ConfigMap", &["cm"]),
@@ -180,6 +180,8 @@ fn expected_short_names() -> [(&'static str, &'static [&'static str]); 29] {
         ("Event", &["ev"]),
         ("IngressClass", &[]),
         ("PodTemplate", &[]),
+        ("ServiceCIDR", &[]),
+        ("IPAddress", &[]),
     ]
 }
 
