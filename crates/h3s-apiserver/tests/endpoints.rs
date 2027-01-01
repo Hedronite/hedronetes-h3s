@@ -807,32 +807,65 @@ fn manual_endpoints(name: &str, ip: &str, port: u16) -> Value {
 }
 
 /// # Panics
-/// Panics when mirrored slice labels, ownership, ports, or addresses drift.
-fn assert_mirror_slice(slice: &Value, ep: &Value, port: u16, ip: &str) {
+/// Panics when mirrored slice labels, ownership, or ports drift.
+fn assert_mirror_metadata(slice: &Value, ep: &Value, port: u16) {
     assert_eq!(
         slice.pointer("/metadata/labels/endpointslice.kubernetes.io~1managed-by"),
-        Some(&json!("endpointslice-mirroring-controller.k8s.io"))
+        Some(&json!("endpointslice-mirroring-controller.k8s.io")),
+        "managed-by label"
     );
     assert_eq!(
         slice.pointer("/metadata/ownerReferences/0/uid"),
-        ep.pointer("/metadata/uid")
+        ep.pointer("/metadata/uid"),
+        "owner UID"
     );
     assert_eq!(
         slice.pointer("/metadata/ownerReferences/0/kind"),
-        Some(&json!("Endpoints"))
+        Some(&json!("Endpoints")),
+        "owner kind"
     );
-    assert_eq!(slice.pointer("/addressType"), Some(&json!("IPv4")));
-    assert_eq!(slice.pointer("/ports/0/port"), Some(&json!(port)));
-    assert_eq!(slice.pointer("/ports/0/protocol"), Some(&json!("TCP")));
-    assert_eq!(slice.pointer("/endpoints/0/addresses/0"), Some(&json!(ip)));
+    assert_eq!(
+        slice.pointer("/addressType"),
+        Some(&json!("IPv4")),
+        "address type"
+    );
+    assert_eq!(
+        slice.pointer("/ports/0/port"),
+        Some(&json!(port)),
+        "mirrored port"
+    );
+    assert_eq!(
+        slice.pointer("/ports/0/protocol"),
+        Some(&json!("TCP")),
+        "default protocol"
+    );
+}
+
+/// # Panics
+/// Panics when mirrored slice addresses or readiness drift.
+fn assert_mirror_addresses(slice: &Value, ip: &str) {
+    assert_eq!(
+        slice.pointer("/endpoints/0/addresses/0"),
+        Some(&json!(ip)),
+        "mirrored address"
+    );
     assert_eq!(
         slice.pointer("/endpoints/0/conditions/ready"),
-        Some(&json!(true))
+        Some(&json!(true)),
+        "ready condition"
     );
     assert_eq!(
         slice.pointer("/endpoints/1/conditions/ready"),
-        Some(&json!(false))
+        Some(&json!(false)),
+        "not-ready condition"
     );
+}
+
+/// # Panics
+/// Panics when mirrored slice labels, ownership, ports, or addresses drift.
+fn assert_mirror_slice(slice: &Value, ep: &Value, port: u16, ip: &str) {
+    assert_mirror_metadata(slice, ep, port);
+    assert_mirror_addresses(slice, ip);
 }
 
 /// # Panics

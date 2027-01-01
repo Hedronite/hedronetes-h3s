@@ -4453,7 +4453,7 @@ fn lsar_path(namespace: &str) -> String {
     format!("/apis/authorization.k8s.io/v1/namespaces/{namespace}/localsubjectaccessreviews")
 }
 
-fn lsar_spec(user: &str, attrs: Value) -> Value {
+fn lsar_spec(user: &str, attrs: &Value) -> Value {
     json!({"user": user, "groups": [], "resourceAttributes": attrs})
 }
 
@@ -4473,7 +4473,7 @@ async fn local_subject_review_evaluates_subject_and_defaults_namespace() {
     for namespace in ["", "team-a"] {
         let spec = lsar_spec(
             "alice",
-            resource_attrs("", "configmaps", namespace, "get", "settings"),
+            &resource_attrs("", "configmaps", namespace, "get", "settings"),
         );
         let (code, result) =
             post_review_path(&s, s.admin(), &path, "LocalSubjectAccessReview", spec).await;
@@ -4486,7 +4486,7 @@ async fn local_subject_review_evaluates_subject_and_defaults_namespace() {
     }
     let denied = lsar_spec(
         "alice",
-        resource_attrs("", "configmaps", "", "delete", "settings"),
+        &resource_attrs("", "configmaps", "", "delete", "settings"),
     );
     let (code, result) =
         post_review_path(&s, s.admin(), &path, "LocalSubjectAccessReview", denied).await;
@@ -4509,7 +4509,7 @@ async fn local_subject_review_rejects_wrong_namespace_and_non_resource_attribute
     let path = lsar_path("team-a");
     let wrong = lsar_spec(
         "alice",
-        resource_attrs("", "configmaps", "team-b", "get", "settings"),
+        &resource_attrs("", "configmaps", "team-b", "get", "settings"),
     );
     let (code, body) =
         post_review_path(&s, s.admin(), &path, "LocalSubjectAccessReview", wrong).await;
@@ -4593,7 +4593,7 @@ async fn local_subject_review_rejects_methods_and_table_accept() {
         "LocalSubjectAccessReview",
         &lsar_spec(
             "alice",
-            resource_attrs("", "configmaps", "team-a", "get", "x"),
+            &resource_attrs("", "configmaps", "team-a", "get", "x"),
         ),
     );
     let response = s
@@ -4624,7 +4624,7 @@ async fn local_subject_review_unprivileged_caller_is_forbidden() {
     let client = s.pki.client_config(Some(&reviewer)).unwrap();
     let spec = lsar_spec(
         "alice",
-        resource_attrs("", "configmaps", "team-a", "get", "x"),
+        &resource_attrs("", "configmaps", "team-a", "get", "x"),
     );
     let (code, response) = post_review_path(
         &s,
@@ -4654,7 +4654,7 @@ async fn local_subject_review_requires_namespaced_rbac_create() {
     let client = s.pki.client_config(Some(&caller)).unwrap();
     let spec = lsar_spec(
         "alice",
-        resource_attrs("", "configmaps", "team-a", "get", "x"),
+        &resource_attrs("", "configmaps", "team-a", "get", "x"),
     );
     let (code, result) = post_review_path(
         &s,
