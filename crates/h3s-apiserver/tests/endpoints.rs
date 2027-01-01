@@ -357,12 +357,10 @@ async fn endpoints(s: &Server, name: &str) -> (u16, Value) {
 /// # Panics
 /// Panics when endpoint reconciliation or garbage collection fails.
 async fn tick_named(client: &Client, name: &str) {
-    if let Err(error) = endpoints_once(client.clone(), "default", name).await {
-        panic!("endpoint reconciliation failed: {error}");
-    }
-    if let Err(error) = endpoint_gc_once(client.clone()).await {
-        panic!("endpoint GC failed: {error}");
-    }
+    let r1 = endpoints_once(client.clone(), "default", name).await;
+    assert!(r1.is_ok(), "endpoint reconciliation failed: {r1:?}");
+    let r2 = endpoint_gc_once(client.clone()).await;
+    assert!(r2.is_ok(), "endpoint GC failed: {r2:?}");
 }
 
 fn subset_for(endpoints: &Value, port: i64) -> Option<&Value> {
@@ -376,14 +374,12 @@ fn subset_for(endpoints: &Value, port: i64) -> Option<&Value> {
         })
 }
 
-/// # Panics
-/// Panics when the temporary test directory cannot be created.
-async fn server() -> (tempfile::TempDir, Server) {
-    let Ok(dir) = tempfile::tempdir() else {
-        panic!("test tempdir must be created");
-    };
+/// # Errors
+/// Returns IO errors when the temporary test directory cannot be created.
+async fn server() -> std::io::Result<(tempfile::TempDir, Server)> {
+    let dir = tempfile::tempdir()?;
     let s = Server::start(dir.path()).await;
-    (dir, s)
+    Ok((dir, s))
 }
 
 async fn patch(s: &Server, path: &str, kind: &str, body: Value) -> (u16, Value) {
@@ -398,17 +394,26 @@ fn subset_pointer<'a>(endpoints: &'a Value, port: i64, path: &str) -> Option<&'a
     subset_for(endpoints, port).and_then(|subset| subset.pointer(path))
 }
 
+/// # Errors
+/// Returns IO errors when the temporary test state cannot be created.
 /// # Panics
 /// Panics when selector Services do not sync matching Endpoints subsets.
 #[tokio::test]
-async fn endpoint_controller_syncs_legacy_endpoints_for_selector_services() {
-    let (_dir, s) = server().await;
-    let _svc = service(&s).await;
-    let one = pod(&s, "one", "10.42.2.11", 8080, true).await;
-    let _two = pod(&s, "two", "10.42.2.12", 9090, false).await;
-    let c = client(&s).await;
+async fn endpoint_controller_syncs_legacy_endpoints_for_selector_services() -> std::io::Result<()> {
+    let (_dir, s) = server().await?;
+    endpoint_controller_syncs_legacy_endpoints_for_selector_services_body(&s).await;
+    Ok(())
+}
+
+/// # Panics
+/// Panics when assertions in this test fail.
+async fn endpoint_controller_syncs_legacy_endpoints_for_selector_services_body(s: &Server) {
+    let _svc = service(s).await;
+    let one = pod(s, "one", "10.42.2.11", 8080, true).await;
+    let _two = pod(s, "two", "10.42.2.12", 9090, false).await;
+    let c = client(s).await;
     tick(&c).await;
-    let (code, ep) = endpoints(&s, "web").await;
+    let (code, ep) = endpoints(s, "web").await;
     assert_eq!(code, 200, "{ep}");
     assert_eq!(
         ep.pointer("/metadata/labels/endpointslice.kubernetes.io~1managed-by"),
@@ -442,16 +447,28 @@ async fn endpoint_controller_syncs_legacy_endpoints_for_selector_services() {
     );
 }
 
+/// # Errors
+/// Returns IO errors when the temporary test state cannot be created.
 /// # Panics
 /// Panics when stale addresses survive readiness or label changes.
 #[tokio::test]
-async fn endpoint_controller_clears_stale_endpoints_on_readiness_and_label_changes() {
-    let (_dir, s) = server().await;
-    let _svc = service(&s).await;
-    let pod_one = pod(&s, "one", "10.42.2.11", 8080, true).await;
-    let c = client(&s).await;
+async fn endpoint_controller_clears_stale_endpoints_on_readiness_and_label_changes(
+) -> std::io::Result<()> {
+    let (_dir, s) = server().await?;
+    endpoint_controller_clears_stale_endpoints_on_readiness_and_label_changes_body(&s).await;
+    Ok(())
+}
+
+/// # Panics
+/// Panics when assertions in this test fail.
+async fn endpoint_controller_clears_stale_endpoints_on_readiness_and_label_changes_body(
+    s: &Server,
+) {
+    let _svc = service(s).await;
+    let pod_one = pod(s, "one", "10.42.2.11", 8080, true).await;
+    let c = client(s).await;
     tick(&c).await;
-    let (_, initial) = endpoints(&s, "web").await;
+    let (_, initial) = endpoints(s, "web").await;
     assert_eq!(
         subset_pointer(&initial, 8080, "/addresses/0/ip"),
         Some(&json!("10.42.2.11")),
@@ -461,9 +478,9 @@ async fn endpoint_controller_clears_stale_endpoints_on_readiness_and_label_chang
     if let Some(condition) = not_ready.pointer_mut("/status/conditions/0/status") {
         *condition = json!("False");
     }
-    let _reported = request(&s, "PUT", &format!("{PODS}/one/status"), not_ready).await;
+    let _reported = request(s, "PUT", &format!("{PODS}/one/status"), not_ready).await;
     tick(&c).await;
-    let (_, stale) = endpoints(&s, "web").await;
+    let (_, stale) = endpoints(s, "web").await;
     assert_eq!(
         subset_pointer(&stale, 8080, "/addresses/0/ip"),
         None,
@@ -475,22 +492,32 @@ async fn endpoint_controller_clears_stale_endpoints_on_readiness_and_label_chang
         "{stale}"
     );
     let path = format!("{PODS}/one");
-    let (code, relabeled) = merge(&s, &path, json!({"metadata":{"labels":{"app":"other"}}})).await;
+    let (code, relabeled) = merge(s, &path, json!({"metadata":{"labels":{"app":"other"}}})).await;
     assert_eq!(code, 200, "{relabeled}");
     tick(&c).await;
-    let (_, cleared) = endpoints(&s, "web").await;
+    let (_, cleared) = endpoints(s, "web").await;
     assert_eq!(cleared.pointer("/subsets"), Some(&json!([])), "{cleared}");
 }
 
+/// # Errors
+/// Returns IO errors when the temporary test state cannot be created.
 /// # Panics
 /// Panics when terminating Pods remain ready in Endpoints or EndpointSlices.
 #[tokio::test]
-async fn endpoint_controller_moves_terminating_pods_to_not_ready_addresses() {
-    let (_dir, s) = server().await;
-    let _svc = service(&s).await;
-    let _pod = pod(&s, "one", "10.42.2.11", 8080, true).await;
+async fn endpoint_controller_moves_terminating_pods_to_not_ready_addresses() -> std::io::Result<()>
+{
+    let (_dir, s) = server().await?;
+    endpoint_controller_moves_terminating_pods_to_not_ready_addresses_body(&s).await;
+    Ok(())
+}
+
+/// # Panics
+/// Panics when assertions in this test fail.
+async fn endpoint_controller_moves_terminating_pods_to_not_ready_addresses_body(s: &Server) {
+    let _svc = service(s).await;
+    let _pod = pod(s, "one", "10.42.2.11", 8080, true).await;
     let path = format!("{PODS}/one");
-    let (code, held) = merge(&s, &path, json!({"metadata":{"finalizers":["test/hold"]}})).await;
+    let (code, held) = merge(s, &path, json!({"metadata":{"finalizers":["test/hold"]}})).await;
     assert_eq!(code, 200, "{held}");
     let (code, deleting) = s.json(s.admin(), "DELETE", &path, json!({})).await;
     assert_eq!(code, 200, "{deleting}");
@@ -498,9 +525,9 @@ async fn endpoint_controller_moves_terminating_pods_to_not_ready_addresses() {
         deleting.pointer("/metadata/deletionTimestamp").is_some(),
         "{deleting}"
     );
-    let c = client(&s).await;
+    let c = client(s).await;
     tick(&c).await;
-    let (_, ep) = endpoints(&s, "web").await;
+    let (_, ep) = endpoints(s, "web").await;
     assert_eq!(
         subset_pointer(&ep, 8080, "/addresses"),
         Some(&json!([])),
@@ -511,7 +538,7 @@ async fn endpoint_controller_moves_terminating_pods_to_not_ready_addresses() {
         Some(&json!("10.42.2.11")),
         "{ep}"
     );
-    let slices = managed(&s).await;
+    let slices = managed(s).await;
     assert_eq!(
         slices
             .first()
@@ -521,53 +548,79 @@ async fn endpoint_controller_moves_terminating_pods_to_not_ready_addresses() {
     );
 }
 
+/// # Errors
+/// Returns IO errors when the temporary test state cannot be created.
 /// # Panics
 /// Panics when selector removal or ExternalName transition leaks managed objects.
 #[tokio::test]
-async fn endpoint_controller_removes_managed_objects_on_selector_removal_and_external_name() {
-    let (_dir, s) = server().await;
-    let _svc = service(&s).await;
-    let _pod = pod(&s, "one", "10.42.2.11", 8080, true).await;
-    let c = client(&s).await;
+async fn endpoint_controller_removes_managed_objects_on_selector_removal_and_external_name(
+) -> std::io::Result<()> {
+    let (_dir, s) = server().await?;
+    endpoint_controller_removes_managed_objects_on_selector_removal_and_external_name_body(&s)
+        .await;
+    Ok(())
+}
+
+/// # Panics
+/// Panics when assertions in this test fail.
+async fn endpoint_controller_removes_managed_objects_on_selector_removal_and_external_name_body(
+    s: &Server,
+) {
+    let _svc = service(s).await;
+    let _pod = pod(s, "one", "10.42.2.11", 8080, true).await;
+    let c = client(s).await;
     tick(&c).await;
-    assert_eq!(managed(&s).await.len(), 1, "managed slice created");
-    let (code, ep) = endpoints(&s, "web").await;
+    assert_eq!(managed(s).await.len(), 1, "managed slice created");
+    let (code, ep) = endpoints(s, "web").await;
     assert_eq!(code, 200, "{ep}");
     let path = format!("{SERVICES}/web");
-    let (code, updated) = merge(&s, &path, json!({"spec":{"selector":null}})).await;
+    let (code, updated) = merge(s, &path, json!({"spec":{"selector":null}})).await;
     assert_eq!(code, 200, "{updated}");
     tick(&c).await;
-    let (code, gone) = endpoints(&s, "web").await;
+    let (code, gone) = endpoints(s, "web").await;
     assert_eq!(code, 404, "{gone}");
     assert!(
-        managed(&s).await.is_empty(),
+        managed(s).await.is_empty(),
         "selector removal deletes slices"
     );
     let ext = json!({"apiVersion":"v1","kind":"Service","metadata":{"name":"ext"},"spec":{"selector":{"app":"web"},"ports":[{"name":"http","port":80,"targetPort":"http"}]}});
-    let _created = request(&s, "POST", SERVICES, ext).await;
+    let _created = request(s, "POST", SERVICES, ext).await;
     tick_named(&c, "ext").await;
-    let (code, ext_ep) = endpoints(&s, "ext").await;
+    let (code, ext_ep) = endpoints(s, "ext").await;
     assert_eq!(code, 200, "{ext_ep}");
     let ext_path = format!("{SERVICES}/ext");
     let (code, external) = merge(
-        &s,
+        s,
         &ext_path,
         json!({"spec":{"type":"ExternalName","externalName":"example.invalid"}}),
     )
     .await;
     assert_eq!(code, 200, "{external}");
     tick_named(&c, "ext").await;
-    let (code, gone) = endpoints(&s, "ext").await;
+    let (code, gone) = endpoints(s, "ext").await;
     assert_eq!(code, 404, "{gone}");
-    assert!(managed(&s).await.is_empty(), "ExternalName deletes slices");
+    assert!(managed(s).await.is_empty(), "ExternalName deletes slices");
 }
 
+/// # Errors
+/// Returns IO errors when the temporary test state cannot be created.
 /// # Panics
 /// Panics when selectorless or ExternalName Services lose manual Endpoints.
 #[tokio::test]
-async fn endpoint_controller_preserves_manual_endpoints_for_selectorless_and_external_name() {
-    let (_dir, s) = server().await;
-    let c = client(&s).await;
+async fn endpoint_controller_preserves_manual_endpoints_for_selectorless_and_external_name(
+) -> std::io::Result<()> {
+    let (_dir, s) = server().await?;
+    endpoint_controller_preserves_manual_endpoints_for_selectorless_and_external_name_body(&s)
+        .await;
+    Ok(())
+}
+
+/// # Panics
+/// Panics when assertions in this test fail.
+async fn endpoint_controller_preserves_manual_endpoints_for_selectorless_and_external_name_body(
+    s: &Server,
+) {
+    let c = client(s).await;
     for (name, spec) in [
         (
             "manual",
@@ -579,53 +632,77 @@ async fn endpoint_controller_preserves_manual_endpoints_for_selectorless_and_ext
         ),
     ] {
         let svc = json!({"apiVersion":"v1","kind":"Service","metadata":{"name":name},"spec":spec});
-        let _created = request(&s, "POST", SERVICES, svc).await;
+        let _created = request(s, "POST", SERVICES, svc).await;
         let manual = json!({"apiVersion":"v1","kind":"Endpoints","metadata":{"name":name},"subsets":[{"addresses":[{"ip":"10.9.9.9"}],"ports":[{"name":"http","port":80,"protocol":"TCP"}]}]});
-        let _stored_manual = request(&s, "POST", ENDPOINTS, manual).await;
-        endpoints_once(c.clone(), "default", name).await.unwrap();
-        let (code, stored) = endpoints(&s, name).await;
+        let _stored_manual = request(s, "POST", ENDPOINTS, manual).await;
+        let reconciled = endpoints_once(c.clone(), "default", name).await;
+        assert!(
+            reconciled.is_ok(),
+            "endpoint reconciliation failed: {reconciled:?}"
+        );
+        let (code, stored) = endpoints(s, name).await;
         assert_eq!(code, 200, "manual Endpoints preserved: {stored}");
         assert_eq!(
             stored.pointer("/subsets/0/addresses/0/ip"),
             Some(&json!("10.9.9.9")),
             "manual address for {name}: {stored}"
         );
-        assert!(managed(&s).await.is_empty(), "no managed slices for {name}");
+        assert!(managed(s).await.is_empty(), "no managed slices for {name}");
     }
 }
 
+/// # Errors
+/// Returns IO errors when the temporary test state cannot be created.
 /// # Panics
 /// Panics when garbage collection leaves managed Endpoints or slices behind.
 #[tokio::test]
-async fn endpoint_gc_removes_managed_endpoints_and_slices_after_service_deletion() {
-    let (_dir, s) = server().await;
-    let svc = service(&s).await;
-    let _pod = pod(&s, "one", "10.42.2.11", 8080, true).await;
-    let c = client(&s).await;
-    tick(&c).await;
-    let (code, ep) = endpoints(&s, "web").await;
-    assert_eq!(code, 200, "{ep}");
-    remove(&s, SERVICES, &svc).await;
-    assert_eq!(
-        endpoint_gc_once(c).await.unwrap(),
-        2,
-        "slice and Endpoints collected"
-    );
-    let (code, gone) = endpoints(&s, "web").await;
-    assert_eq!(code, 404, "{gone}");
-    assert!(managed(&s).await.is_empty(), "slices collected");
+async fn endpoint_gc_removes_managed_endpoints_and_slices_after_service_deletion(
+) -> std::io::Result<()> {
+    let (_dir, s) = server().await?;
+    endpoint_gc_removes_managed_endpoints_and_slices_after_service_deletion_body(&s).await;
+    Ok(())
 }
 
 /// # Panics
+/// Panics when assertions in this test fail.
+async fn endpoint_gc_removes_managed_endpoints_and_slices_after_service_deletion_body(s: &Server) {
+    let svc = service(s).await;
+    let _pod = pod(s, "one", "10.42.2.11", 8080, true).await;
+    let c = client(s).await;
+    tick(&c).await;
+    let (code, ep) = endpoints(s, "web").await;
+    assert_eq!(code, 200, "{ep}");
+    remove(s, SERVICES, &svc).await;
+    let removed = endpoint_gc_once(c).await;
+    assert_eq!(
+        removed.as_ref().ok(),
+        Some(&2),
+        "slice and Endpoints collected: {removed:?}"
+    );
+    let (code, gone) = endpoints(s, "web").await;
+    assert_eq!(code, 404, "{gone}");
+    assert!(managed(s).await.is_empty(), "slices collected");
+}
+
+/// # Errors
+/// Returns IO errors when the temporary test state cannot be created.
+/// # Panics
 /// Panics when Service status metadata or status preservation drifts.
 #[tokio::test]
-async fn service_status_patch_preserves_metadata_and_update_keeps_status() {
-    let (_dir, s) = server().await;
+async fn service_status_patch_preserves_metadata_and_update_keeps_status() -> std::io::Result<()> {
+    let (_dir, s) = server().await?;
+    service_status_patch_preserves_metadata_and_update_keeps_status_body(&s).await;
+    Ok(())
+}
+
+/// # Panics
+/// Panics when assertions in this test fail.
+async fn service_status_patch_preserves_metadata_and_update_keeps_status_body(s: &Server) {
     let body = json!({"apiVersion":"v1","kind":"Service","metadata":{"name":"status-svc"},"spec":{"type":"LoadBalancer","loadBalancerClass":"example.com/internal-vip","ports":[{"name":"http","port":80,"targetPort":80}]}});
-    let _created = request(&s, "POST", SERVICES, body).await;
+    let _created = request(s, "POST", SERVICES, body).await;
     let status_path = format!("{SERVICES}/status-svc/status");
     let patch_body = json!({"metadata":{"annotations":{"patchedstatus":"true"}},"status":{"loadBalancer":{"ingress":[{"ip":"203.0.113.1"}]}}});
-    let (code, patched) = patch(&s, &status_path, "application/merge-patch+json", patch_body).await;
+    let (code, patched) = patch(s, &status_path, "application/merge-patch+json", patch_body).await;
     assert_eq!(code, 200, "{patched}");
     assert_eq!(
         patched.pointer("/metadata/annotations/patchedstatus"),
@@ -660,20 +737,29 @@ async fn service_status_patch_preserves_metadata_and_update_keeps_status() {
     );
 }
 
+/// # Errors
+/// Returns IO errors when the temporary test state cannot be created.
 /// # Panics
 /// Panics when a normal Service patch drops status from the status subresource.
 #[tokio::test]
-async fn service_patch_preserves_status_from_status_subresource() {
-    let (_dir, s) = server().await;
+async fn service_patch_preserves_status_from_status_subresource() -> std::io::Result<()> {
+    let (_dir, s) = server().await?;
+    service_patch_preserves_status_from_status_subresource_body(&s).await;
+    Ok(())
+}
+
+/// # Panics
+/// Panics when assertions in this test fail.
+async fn service_patch_preserves_status_from_status_subresource_body(s: &Server) {
     let body = json!({"apiVersion":"v1","kind":"Service","metadata":{"name":"status-svc"},"spec":{"type":"LoadBalancer","loadBalancerClass":"example.com/internal-vip","ports":[{"name":"http","port":80,"targetPort":80}]}});
-    let _created = request(&s, "POST", SERVICES, body).await;
+    let _created = request(s, "POST", SERVICES, body).await;
     let path = format!("{SERVICES}/status-svc");
     let status_path = format!("{path}/status");
     let initial = json!({"status":{"loadBalancer":{"ingress":[{"ip":"203.0.113.1"}]},"conditions":[{"type":"StatusUpdate","status":"True","reason":"E2E","message":"Set from e2e test","lastTransitionTime":"2026-01-01T00:00:00Z"}]}});
-    let (code, reported) = patch(&s, &status_path, "application/merge-patch+json", initial).await;
+    let (code, reported) = patch(s, &status_path, "application/merge-patch+json", initial).await;
     assert_eq!(code, 200, "{reported}");
     let (code, patched) = patch(
-        &s,
+        s,
         &path,
         "application/strategic-merge-patch+json",
         json!({"metadata":{"labels":{"test-service":"patched"}}}),
