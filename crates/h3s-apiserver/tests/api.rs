@@ -7476,3 +7476,108 @@ async fn pdb_eviction_bypasses_deleting_pod() {
     );
     assert_eq!(pdb.pointer("/status/disruptedPods"), None, "no disruption");
 }
+
+/// # Panics
+/// Panics when the disruption controller reconcile fails.
+async fn run_disruption_once(s: &Server) {
+    let Ok(identity) = s
+        .pki
+        .issue_client(h3s_controllers::DISRUPTION_CONTROLLER_ID, None)
+    else {
+        return;
+    };
+    let Ok(kubeconfig) = s.pki.kubeconfig(&s.endpoint(), &identity) else {
+        return;
+    };
+    let Ok(client) = h3s_controllers::client_from_kubeconfig(&kubeconfig).await else {
+        return;
+    };
+    let result = h3s_controllers::disruption_once(&client, "pdb-ns", "guard").await;
+    assert!(result.is_ok(), "disruption_once: {result:?}");
+}
+
+/// # Panics
+/// Panics when controller status does not block eviction with 429.
+#[tokio::test]
+async fn disruption_controller_status_blocks_eviction_with_429() {
+    let Ok(dir) = tempfile::tempdir() else {
+        return;
+    };
+    let s = Server::start(dir.path()).await;
+    s.namespace("pdb-ns").await;
+    create_pdb(&s, pdb("guard", matching_pdb_spec())).await;
+    pdb_eviction_pod(&s, "web", json!({"app": "web"})).await;
+    set_pdb_pod_status(&s, "web", "Running", Some("True")).await;
+    run_disruption_once(&s).await;
+    let pdb = get_pdb(&s, "guard").await;
+    assert_eq!(pdb.pointer("/status/observedGeneration"), Some(&json!(1)));
+    assert_eq!(pdb.pointer("/status/expectedPods"), Some(&json!(1)));
+    assert_eq!(pdb.pointer("/status/currentHealthy"), Some(&json!(1)));
+    assert_eq!(pdb.pointer("/status/desiredHealthy"), Some(&json!(1)));
+    assert_eq!(pdb.pointer("/status/disruptionsAllowed"), Some(&json!(0)));
+    assert_eq!(
+        pdb.pointer("/status/conditions/0/status"),
+        Some(&json!("False"))
+    );
+    assert_eq!(
+        pdb.pointer("/status/conditions/0/reason"),
+        Some(&json!("InsufficientPods"))
+    );
+    let rv = pdb.pointer("/metadata/resourceVersion").cloned();
+    run_disruption_once(&s).await;
+    let again = get_pdb(&s, "guard").await;
+    assert_eq!(
+        again.pointer("/metadata/resourceVersion"),
+        rv.as_ref(),
+        "no idle write"
+    );
+    let (code, blocked) = evict_pdb_pod(&s, "web", "").await;
+    assert_eq!(code, 429, "{blocked}");
+    assert!(pod_exists(&s, "pdb-ns", "web").await, "blocked Pod remains");
+}
+
+/// # Panics
+/// Panics when controller status does not allow eviction with 200.
+#[tokio::test]
+async fn disruption_controller_status_allows_eviction_with_200() {
+    let Ok(dir) = tempfile::tempdir() else {
+        return;
+    };
+    let s = Server::start(dir.path()).await;
+    s.namespace("pdb-ns").await;
+    create_pdb(&s, pdb("guard", matching_pdb_spec())).await;
+    pdb_eviction_pod(&s, "web", json!({"app": "web"})).await;
+    set_pdb_pod_status(&s, "web", "Running", Some("True")).await;
+    pdb_eviction_pod(&s, "second", json!({"app": "web"})).await;
+    set_pdb_pod_status(&s, "second", "Running", Some("True")).await;
+    run_disruption_once(&s).await;
+    let pdb = get_pdb(&s, "guard").await;
+    assert_eq!(pdb.pointer("/status/expectedPods"), Some(&json!(2)));
+    assert_eq!(pdb.pointer("/status/currentHealthy"), Some(&json!(2)));
+    assert_eq!(pdb.pointer("/status/disruptionsAllowed"), Some(&json!(1)));
+    assert_eq!(
+        pdb.pointer("/status/conditions/0/status"),
+        Some(&json!("True"))
+    );
+    assert_eq!(
+        pdb.pointer("/status/conditions/0/reason"),
+        Some(&json!("SufficientPods"))
+    );
+    let (code, allowed) = evict_pdb_pod(&s, "web", "").await;
+    assert_eq!(code, 200, "{allowed}");
+    assert_eviction_success(&allowed, 200, "controller-allowed eviction");
+    assert!(
+        !pod_exists(&s, "pdb-ns", "web").await,
+        "evicted Pod deleted"
+    );
+    assert!(
+        pod_exists(&s, "pdb-ns", "second").await,
+        "other Pod remains"
+    );
+    let pdb = get_pdb(&s, "guard").await;
+    assert_eq!(pdb.pointer("/status/disruptionsAllowed"), Some(&json!(0)));
+    assert!(pdb
+        .pointer("/status/disruptedPods/web")
+        .and_then(Value::as_str)
+        .is_some());
+}

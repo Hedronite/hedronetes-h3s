@@ -78,6 +78,7 @@ struct Work {
     cronjobs: Client,
     statefulsets: Client,
     replicasets: Client,
+    disruption: Client,
     workload_gc: Client,
     scheduler: Client,
     servicelb: Option<Client>,
@@ -455,6 +456,7 @@ struct WorkClients {
     cronjobs: Client,
     statefulsets: Client,
     replicasets: Client,
+    disruption: Client,
     workload_gc: Client,
     scheduler: Client,
 }
@@ -555,6 +557,12 @@ async fn set_clients(config: &LeaderConfig) -> Result<(Client, Client), SetupErr
 async fn work_clients(config: &LeaderConfig) -> Result<WorkClients, SetupError> {
     let (deployments, daemonsets, jobs, cronjobs) = app_clients(config).await?;
     let (statefulsets, replicasets) = set_clients(config).await?;
+    let disruption = crate::kubeconfig::client_for(
+        &config.pki,
+        &config.endpoint,
+        h3s_controllers::DISRUPTION_CONTROLLER_ID,
+    )
+    .await?;
     let workload_gc = crate::kubeconfig::client_for(
         &config.pki,
         &config.endpoint,
@@ -571,6 +579,7 @@ async fn work_clients(config: &LeaderConfig) -> Result<WorkClients, SetupError> 
         cronjobs,
         statefulsets,
         replicasets,
+        disruption,
         workload_gc,
         scheduler,
     })
@@ -650,6 +659,7 @@ async fn prepare(config: &LeaderConfig) -> Result<Work, SetupError> {
         cronjobs: work.cronjobs,
         statefulsets: work.statefulsets,
         replicasets: work.replicasets,
+        disruption: work.disruption,
         workload_gc: work.workload_gc,
         scheduler: work.scheduler,
         servicelb: optional.servicelb,
@@ -765,6 +775,15 @@ fn spawn_app_children(children: &mut JoinSet<()>, work: &Work, cancel: &Cancella
     let token = cancel.clone();
     children.spawn(supervise("replicaset controller", token, move || {
         h3s_controllers::run_replicaset_controller(client.clone())
+    }));
+    spawn_disruption_child(children, work, cancel);
+}
+
+fn spawn_disruption_child(children: &mut JoinSet<()>, work: &Work, cancel: &CancellationToken) {
+    let client = work.disruption.clone();
+    let token = cancel.clone();
+    children.spawn(supervise("disruption controller", token, move || {
+        h3s_controllers::run_disruption_controller(client.clone())
     }));
 }
 
@@ -2082,7 +2101,7 @@ mod tests {
     }
 
     /// # Panics
-    /// Panics if `spawn_app_children` does not spawn all six app controllers.
+    /// Panics if `spawn_app_children` does not spawn all seven app controllers.
     async fn assert_coredns_and_cleanup(
         mut children: JoinSet<()>,
         mut work: Work,
@@ -2099,8 +2118,10 @@ mod tests {
         while children.join_next().await.is_some() {}
     }
 
+    /// # Panics
+    /// Panics if `spawn_app_children` does not spawn all seven app controllers.
     #[tokio::test]
-    async fn spawn_app_children_starts_all_six_workload_controllers() {
+    async fn spawn_app_children_starts_all_seven_workload_controllers() {
         let Ok(uri) = "http://127.0.0.1:1".parse() else {
             return;
         };
@@ -2121,6 +2142,7 @@ mod tests {
             cronjobs: client.clone(),
             statefulsets: client.clone(),
             replicasets: client.clone(),
+            disruption: client.clone(),
             workload_gc: client.clone(),
             scheduler: client,
             servicelb: None,
@@ -2136,8 +2158,8 @@ mod tests {
         spawn_app_children(&mut children, &work, &cancel);
         assert_eq!(
             children.len(),
-            6,
-            "deployments, daemonsets, jobs, cronjobs, statefulsets, replicasets"
+            7,
+            "deployments, daemonsets, jobs, cronjobs, statefulsets, replicasets, disruption"
         );
         assert_coredns_and_cleanup(children, work, cancel).await;
     }
