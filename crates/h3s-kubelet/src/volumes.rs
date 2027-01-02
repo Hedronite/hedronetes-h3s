@@ -475,6 +475,9 @@ fn write_all_projections(
 /// Returns an error if claim, emptyDir, tmpfs mounting, or projection staging fails.
 fn materialize_volumes(pod_root: &Path, data: &PreparedPod) -> Result<()> {
     emptydir::stage(pod_root, &data.empty_dirs)?;
+    if empty_dir_only(data) {
+        return Ok(());
+    }
     stage_claims(&data.claim_paths)?;
     stage_projections(pod_root, data)
 }
@@ -592,9 +595,6 @@ pub async fn prepare(agent: &Agent, p: &Value, pod_root: &Path) -> Result<()> {
         return Ok(());
     }
     let data = fetch_prepared(agent, p, pod_root, &spec).await?;
-    if empty_dir_only(&data) {
-        return emptydir::stage(pod_root, &data.empty_dirs);
-    }
     run_materialize(pod_root.to_owned(), data).await
 }
 

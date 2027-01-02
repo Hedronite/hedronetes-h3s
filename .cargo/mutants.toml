@@ -12,6 +12,8 @@ exclude_re = [
   # false result as the wildcard default; node_eviction_is_default_denied pins
   # the deny semantics.
   "crates/h3s-auth/src/node\\.rs:[0-9]+:[0-9]+: delete match arm \\(\"\", \"pods\", Some\\(\"eviction\"\\)\\) in node_pod_allows$",
+  # Equivalent mutant: MS_NOSUID and MS_NODEV are disjoint bits, so ^ matches |.
+  "crates/h3s-kubelet/src/emptydir\\.rs:[0-9]+:[0-9]+: replace \\| with \\^ in mount_flags$",
 ]
 examine_re = ["src/"]
 timeout_multiplier = 2.0

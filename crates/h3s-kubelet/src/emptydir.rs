@@ -215,7 +215,7 @@ fn require_real_directory(path: &Path, message: &'static str) -> Result<()> {
 /// Returns an error when the path is unsafe or cannot be created/updated.
 fn ensure_directory(path: &Path, permissions: u32) -> Result<()> {
     match fs::symlink_metadata(path) {
-        Ok(meta) => verify_existing_directory(&meta)?,
+        Ok(meta) => verify_existing_directory(&meta, "emptyDir path must be a real directory")?,
         Err(error) => directory_error(path, error)?,
     }
     set_mode(path, permissions)
@@ -233,9 +233,9 @@ fn directory_error(path: &Path, error: std::io::Error) -> Result<()> {
 
 /// # Errors
 /// Returns an error when the existing path is a symlink or not a directory.
-fn verify_existing_directory(meta: &fs::Metadata) -> Result<()> {
+fn verify_existing_directory(meta: &fs::Metadata, message: &'static str) -> Result<()> {
     if meta.file_type().is_symlink() || !meta.is_dir() {
-        return Err(invalid("emptyDir path must be a real directory"));
+        return Err(invalid(message));
     }
     Ok(())
 }
@@ -261,17 +261,21 @@ fn tmpfs_options(size: u64) -> String {
 }
 
 #[cfg(all(any(target_os = "linux", test), target_os = "linux"))]
-const MOUNT_NOSUID: libc::c_int = libc::MS_NOSUID;
+type MountFlags = libc::c_ulong;
+#[cfg(all(any(target_os = "linux", test), not(target_os = "linux")))]
+type MountFlags = libc::c_int;
 #[cfg(all(any(target_os = "linux", test), target_os = "linux"))]
-const MOUNT_NODEV: libc::c_int = libc::MS_NODEV;
+const MOUNT_NOSUID: MountFlags = libc::MS_NOSUID;
+#[cfg(all(any(target_os = "linux", test), target_os = "linux"))]
+const MOUNT_NODEV: MountFlags = libc::MS_NODEV;
 #[cfg(all(any(target_os = "linux", test), not(target_os = "linux")))]
-const MOUNT_NOSUID: libc::c_int = libc::MNT_NOSUID;
+const MOUNT_NOSUID: MountFlags = libc::MNT_NOSUID;
 #[cfg(all(any(target_os = "linux", test), not(target_os = "linux")))]
-const MOUNT_NODEV: libc::c_int = libc::MNT_NODEV;
+const MOUNT_NODEV: MountFlags = libc::MNT_NODEV;
 
 #[cfg(any(target_os = "linux", test))]
-fn mount_flags() -> libc::c_int {
-    MOUNT_NOSUID + MOUNT_NODEV
+fn mount_flags() -> MountFlags {
+    MOUNT_NOSUID | MOUNT_NODEV
 }
 
 /// # Errors
@@ -311,11 +315,11 @@ fn mount_tmpfs(path: &Path, size: u64) -> Result<()> {
         use std::{ffi::CString, os::unix::ffi::OsStrExt};
         let target = CString::new(path.as_os_str().as_bytes()).map_err(std::io::Error::other)?;
         let options = CString::new(tmpfs_options(size)).map_err(std::io::Error::other)?;
-        // SAFETY: NUL-terminated strings remain live for mount; path is an
-        // agent-owned real directory below the Pod root.
+        // SAFETY: all strings are NUL-terminated and remain live for mount;
+        // path is an agent-owned real directory below the Pod root.
         return check_syscall(unsafe {
             libc::mount(
-                MEMORY_SOURCE.as_ptr().cast(),
+                c"h3s-emptydir".as_ptr(),
                 target.as_ptr(),
                 c"tmpfs".as_ptr(),
                 mount_flags(),
@@ -430,7 +434,7 @@ fn existing_real_dir(path: &Path, message: &'static str) -> Result<bool> {
     let Some(meta) = existing_metadata(path)? else {
         return Ok(false);
     };
-    verify_existing_directory(&meta).map_err(|_| invalid(message))?;
+    verify_existing_directory(&meta, message)?;
     Ok(true)
 }
 
