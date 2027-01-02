@@ -248,8 +248,34 @@ async fn eviction_write(write: &Write<'_>, content_type: &str, bytes: &[u8]) -> 
         .namespace
         .as_deref()
         .expect("eviction namespace");
-    let eviction = h3s_api::pdb::parse_eviction(&value, name, namespace, write.dry_run)
-        .map_err(|error| bad(error.message()))?;
+    let eviction = parse_eviction_request(&value, name, namespace, write.dry_run)?;
+    let pod = fetch_eviction_pod(write).await?;
+    evict_with_pdb(write, &pod, eviction.dry_run()).await?;
+    finish_eviction(write, &eviction).await
+}
+
+/// # Errors
+/// Returns 400 when the Eviction payload is invalid.
+fn parse_eviction_request(
+    value: &Value,
+    name: &str,
+    namespace: &str,
+    query_dry_run: bool,
+) -> Result<h3s_api::pdb::Eviction> {
+    h3s_api::pdb::parse_eviction(value, name, namespace, query_dry_run)
+        .map_err(|error| bad(error.message()))
+}
+
+/// # Errors
+/// Returns 404 or storage/decoding errors when the target Pod cannot be loaded.
+async fn fetch_eviction_pod(write: &Write<'_>) -> Result<Value> {
+    let current = fetch(write.api, &named(write.target)?, "object not found").await?;
+    object(current)
+}
+
+/// # Errors
+/// Returns dry-run validation or Pod deletion errors.
+async fn finish_eviction(write: &Write<'_>, eviction: &h3s_api::pdb::Eviction) -> Result<Response> {
     let options = json!({
         "gracePeriodSeconds": eviction.grace_period_seconds(),
         "preconditions": {
@@ -263,6 +289,110 @@ async fn eviction_write(write: &Write<'_>, content_type: &str, bytes: &[u8]) -> 
         return Ok(success(201));
     }
     write.delete(options).await
+}
+
+/// # Errors
+/// Returns 409 when PDB status update conflicts exhaust retries, or denial errors.
+///
+/// # Panics
+/// Panics when the eviction target lacks a namespace.
+async fn evict_with_pdb(write: &Write<'_>, pod: &Value, dry_run: bool) -> Result<()> {
+    if !h3s_api::pdb::pod_needs_pdb_check(pod) {
+        return Ok(());
+    }
+    let namespace = write
+        .target
+        .namespace
+        .as_deref()
+        .expect("eviction namespace");
+    evict_pdb_attempts(write, pod, namespace, dry_run).await
+}
+
+/// # Errors
+/// Returns denial, non-conflict update errors, or 409 after conflict retries.
+async fn evict_pdb_attempts(
+    write: &Write<'_>,
+    pod: &Value,
+    namespace: &str,
+    dry_run: bool,
+) -> Result<()> {
+    for _ in 0..4 {
+        match attempt_eviction_pdb(write, pod, namespace, dry_run).await {
+            Ok(()) => return Ok(()),
+            Err(error) if error.code == 409 => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Err(Failure::new(
+        409,
+        "Conflict",
+        "PodDisruptionBudget update conflicts exhausted",
+    ))
+}
+
+/// # Errors
+/// Returns PDB denial, listing/update errors for one eviction attempt.
+async fn attempt_eviction_pdb(
+    write: &Write<'_>,
+    pod: &Value,
+    namespace: &str,
+    dry_run: bool,
+) -> Result<()> {
+    let pdbs = namespace_pdbs(write, namespace).await?;
+    let decision = h3s_api::pdb::check_eviction(&pdbs, pod, &now());
+    if let Some(denial) = decision.denial() {
+        return Err(eviction_failure(denial));
+    }
+    let Some(updated) = decision.updated_pdb() else {
+        return Ok(());
+    };
+    if dry_run {
+        return Ok(());
+    }
+    update_pdb_status(write, namespace, updated).await
+}
+
+/// # Errors
+/// Returns list or stored object decoding errors while loading namespace PDBs.
+async fn namespace_pdbs(write: &Write<'_>, namespace: &str) -> Result<Vec<Value>> {
+    let mut select = ListSelect::new(format!("/registry/poddisruptionbudgets/{namespace}/"));
+    select.limit = 4096;
+    let page = write.api.store.list(select).await?;
+    page.items.into_iter().map(object).collect()
+}
+
+fn eviction_failure(denial: &h3s_api::pdb::EvictionDenial) -> Failure {
+    let mut failure = Failure::new(denial.code(), denial.reason(), denial.message());
+    if let Some(cause) = denial.cause() {
+        failure.details = Some(json!({
+            "causes": [{"reason": "DisruptionBudget", "message": cause}]
+        }));
+    }
+    failure
+}
+
+/// # Errors
+/// Returns 409 or validation/storage errors from the PDB `/status` update.
+///
+/// # Panics
+/// Panics when the updated PDB lacks a name or does not parse as a status target.
+async fn update_pdb_status(write: &Write<'_>, namespace: &str, updated: &Value) -> Result<()> {
+    let name = crate::json_at(updated, &["metadata", "name"])
+        .as_str()
+        .expect("PDB name");
+    let path = format!("/apis/policy/v1/namespaces/{namespace}/poddisruptionbudgets/{name}/status");
+    let target = Target::parse(&path).expect("valid PDB status target");
+    let body = serde_json::to_vec(updated)?;
+    let pdb_write = Write {
+        api: write.api,
+        user: write.user,
+        target: &target,
+        verb: "update",
+        dry_run: false,
+    };
+    update_write(&pdb_write, &body, "application/json")
+        .await
+        .map(|_response| ())
 }
 
 /// # Errors
@@ -2123,6 +2253,10 @@ mod tests {
     struct ConflictOnDelete {
         inner: SqliteStore,
         conflicts: AtomicUsize,
+        update_conflicts: AtomicUsize,
+        update_attempts: AtomicUsize,
+        zero_on_conflict: bool,
+        update_error: bool,
     }
 
     impl ConflictOnDelete {
@@ -2130,7 +2264,22 @@ mod tests {
             Self {
                 inner,
                 conflicts: AtomicUsize::new(conflicts),
+                update_conflicts: AtomicUsize::new(0),
+                update_attempts: AtomicUsize::new(0),
+                zero_on_conflict: false,
+                update_error: false,
             }
+        }
+        fn with_updates(inner: SqliteStore, conflicts: usize, zero_on_conflict: bool) -> Self {
+            let mut store = Self::new(inner, 0);
+            store.update_conflicts = AtomicUsize::new(conflicts);
+            store.zero_on_conflict = zero_on_conflict;
+            store
+        }
+        fn with_update_error(inner: SqliteStore) -> Self {
+            let mut store = Self::new(inner, 0);
+            store.update_error = true;
+            store
         }
     }
 
@@ -2184,7 +2333,38 @@ mod tests {
             'life0: 'async_trait,
             Self: 'async_trait,
         {
-            Box::pin(async move { self.inner.update(obj, rv).await })
+            Box::pin(async move {
+                let attempt = self.update_attempts.fetch_add(1, Ordering::SeqCst) + 1;
+                if self.update_error {
+                    return Err(Error::Worker("update failed".into()));
+                }
+                let remaining = self.update_conflicts.load(Ordering::SeqCst);
+                if remaining > 0 {
+                    self.update_conflicts.store(remaining - 1, Ordering::SeqCst);
+                    if self.zero_on_conflict && attempt == 1 {
+                        if let Some(current) = self.inner.get(&obj.key).await? {
+                            let mut payload: Value =
+                                serde_json::from_slice(&current.value).unwrap();
+                            if let Some(status) =
+                                payload.get_mut("status").and_then(Value::as_object_mut)
+                            {
+                                status.insert("disruptionsAllowed".into(), json!(0));
+                            }
+                            let updated = StoredObject {
+                                key: current.key.clone(),
+                                value: serde_json::to_vec(&payload).unwrap(),
+                                revision: 0,
+                            };
+                            let _ = self.inner.update(updated, current.revision).await?;
+                        }
+                    }
+                    return Err(Error::Conflict {
+                        expected: rv,
+                        actual: rv.saturating_add(1),
+                    });
+                }
+                self.inner.update(obj, rv).await
+            })
         }
 
         fn delete<'life0, 'life1, 'async_trait>(
@@ -2360,6 +2540,285 @@ mod tests {
                 "object deletion outcome conflicts={conflicts}"
             );
         }
+    }
+
+    /// # Panics
+    /// Panics when seeding the namespace or PDB fixture fails.
+    async fn seed_pdb_eviction_objects(storage: &Arc<dyn Storage>, pdb_name: &str) {
+        let namespace = json!({
+            "apiVersion": "v1",
+            "kind": "Namespace",
+            "metadata": {"name": "team-a"}
+        });
+        let namespace_key = key("/registry/namespaces/team-a".into()).unwrap();
+        storage
+            .create(StoredObject {
+                key: namespace_key,
+                value: serde_json::to_vec(&namespace).unwrap(),
+                revision: 0,
+            })
+            .await
+            .unwrap();
+        let pdb = json!({
+            "apiVersion": "policy/v1",
+            "kind": "PodDisruptionBudget",
+            "metadata": {"name": pdb_name, "namespace": "team-a", "generation": 1},
+            "spec": {"minAvailable": 1, "selector": {"matchLabels": {"app": "web"}}},
+            "status": {
+                "observedGeneration": 1,
+                "desiredHealthy": 1,
+                "currentHealthy": 1,
+                "disruptionsAllowed": 1,
+                "expectedPods": 1
+            }
+        });
+        let pdb_key = key(format!("/registry/poddisruptionbudgets/team-a/{pdb_name}")).unwrap();
+        storage
+            .create(StoredObject {
+                key: pdb_key,
+                value: serde_json::to_vec(&pdb).unwrap(),
+                revision: 0,
+            })
+            .await
+            .unwrap();
+    }
+
+    fn eviction_pod_value() -> Value {
+        json!({
+            "apiVersion": "v1",
+            "kind": "Pod",
+            "metadata": {
+                "name": "web",
+                "namespace": "team-a",
+                "labels": {"app": "web"}
+            },
+            "status": {
+                "phase": "Running",
+                "conditions": [{
+                    "type": "Ready",
+                    "status": "True",
+                    "lastTransitionTime": "2026-01-01T00:00:00Z"
+                }]
+            }
+        })
+    }
+
+    /// # Panics
+    /// Panics when PDB eviction updates do not retry after a conflict.
+    #[tokio::test]
+    async fn evict_with_pdb_retries_conflicts() {
+        let user = test_user();
+        let pod = eviction_pod_value();
+        let inner = SqliteStore::open(":memory:").await.unwrap();
+        let store = Arc::new(ConflictOnDelete::with_updates(inner, 1, false));
+        let cloned: Arc<ConflictOnDelete> = Arc::clone(&store);
+        let storage: Arc<dyn Storage> = cloned;
+        let api = Api::new(Arc::clone(&storage)).await.unwrap();
+        seed_pdb_eviction_objects(&storage, "guard").await;
+        let target = write_target("Pod", Some("team-a"), Some("web"));
+        let write = Write {
+            api: &api,
+            user: &user,
+            target: &target,
+            verb: "create",
+            dry_run: false,
+        };
+        assert!(evict_with_pdb(&write, &pod, false).await.is_ok(), "retried");
+        assert_eq!(
+            store.update_attempts.load(Ordering::SeqCst),
+            2,
+            "two attempts"
+        );
+        let pdb_key = key("/registry/poddisruptionbudgets/team-a/guard".into()).unwrap();
+        let saved = object(storage.get(&pdb_key).await.unwrap().unwrap()).unwrap();
+        assert_eq!(
+            saved.pointer("/status/disruptionsAllowed"),
+            Some(&json!(0)),
+            "budget"
+        );
+        assert!(
+            saved.pointer("/status/disruptedPods/web").is_some(),
+            "recorded"
+        );
+    }
+
+    /// # Panics
+    /// Panics when a competing update is not rechecked before retrying.
+    #[tokio::test]
+    async fn evict_with_pdb_rechecks_budget_after_conflict() {
+        let user = test_user();
+        let pod = eviction_pod_value();
+        let inner = SqliteStore::open(":memory:").await.unwrap();
+        let race = Arc::new(ConflictOnDelete::with_updates(inner, 1, true));
+        let race_clone: Arc<ConflictOnDelete> = Arc::clone(&race);
+        let race_storage: Arc<dyn Storage> = race_clone;
+        let race_api = Api::new(Arc::clone(&race_storage)).await.unwrap();
+        seed_pdb_eviction_objects(&race_storage, "guard").await;
+        let target = write_target("Pod", Some("team-a"), Some("web"));
+        let race_write = Write {
+            api: &race_api,
+            user: &user,
+            target: &target,
+            verb: "create",
+            dry_run: false,
+        };
+        let error = evict_with_pdb(&race_write, &pod, false).await.unwrap_err();
+        assert_eq!(error.code, 429, "recheck after conflict denies");
+        assert_eq!(
+            race.update_attempts.load(Ordering::SeqCst),
+            1,
+            "denial stops"
+        );
+        let pdb_key = key("/registry/poddisruptionbudgets/team-a/guard".into()).unwrap();
+        let saved = object(race_storage.get(&pdb_key).await.unwrap().unwrap()).unwrap();
+        assert_eq!(
+            saved.pointer("/status/disruptionsAllowed"),
+            Some(&json!(0)),
+            "kept"
+        );
+        assert!(
+            saved.pointer("/status/disruptedPods").is_none(),
+            "no disruption"
+        );
+    }
+
+    /// # Panics
+    /// Panics when PDB eviction conflicts are not bounded to four attempts.
+    #[tokio::test]
+    async fn evict_with_pdb_bounds_conflicts() {
+        let user = test_user();
+        let pod = eviction_pod_value();
+        let target = write_target("Pod", Some("team-a"), Some("web"));
+        let inner = SqliteStore::open(":memory:").await.unwrap();
+        let store = Arc::new(ConflictOnDelete::with_updates(inner, 10, false));
+        let cloned: Arc<ConflictOnDelete> = Arc::clone(&store);
+        let storage: Arc<dyn Storage> = cloned;
+        let api = Api::new(Arc::clone(&storage)).await.unwrap();
+        seed_pdb_eviction_objects(&storage, "guard").await;
+        let write = Write {
+            api: &api,
+            user: &user,
+            target: &target,
+            verb: "create",
+            dry_run: false,
+        };
+        let error = evict_with_pdb(&write, &pod, false).await.unwrap_err();
+        assert_eq!(error.code, 409, "conflict retries exhausted");
+        assert_eq!(
+            store.update_attempts.load(Ordering::SeqCst),
+            4,
+            "four attempts"
+        );
+        let pdb_key = key("/registry/poddisruptionbudgets/team-a/guard".into()).unwrap();
+        let saved = object(storage.get(&pdb_key).await.unwrap().unwrap()).unwrap();
+        assert_eq!(
+            saved.pointer("/status/disruptionsAllowed"),
+            Some(&json!(1)),
+            "unchanged"
+        );
+    }
+
+    /// # Panics
+    /// Panics when non-conflict PDB update errors are retried or swallowed.
+    #[tokio::test]
+    async fn evict_with_pdb_propagates_storage_errors() {
+        let user = test_user();
+        let pod = eviction_pod_value();
+        let target = write_target("Pod", Some("team-a"), Some("web"));
+        let inner = SqliteStore::open(":memory:").await.unwrap();
+        let failing = Arc::new(ConflictOnDelete::with_update_error(inner));
+        let failing_clone: Arc<ConflictOnDelete> = Arc::clone(&failing);
+        let failing_storage: Arc<dyn Storage> = failing_clone;
+        let failing_api = Api::new(Arc::clone(&failing_storage)).await.unwrap();
+        seed_pdb_eviction_objects(&failing_storage, "guard").await;
+        let failing_write = Write {
+            api: &failing_api,
+            user: &user,
+            target: &target,
+            verb: "create",
+            dry_run: false,
+        };
+        let error = evict_with_pdb(&failing_write, &pod, false)
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, 500, "storage error propagated");
+        assert_eq!(
+            failing.update_attempts.load(Ordering::SeqCst),
+            1,
+            "one attempt"
+        );
+    }
+
+    /// # Panics
+    /// Panics when dry-run eviction touches PDB status.
+    #[tokio::test]
+    async fn evict_with_pdb_dry_run_skips_update() {
+        let user = test_user();
+        let target = write_target("Pod", Some("team-a"), Some("web"));
+        let inner = SqliteStore::open(":memory:").await.unwrap();
+        let store = Arc::new(ConflictOnDelete::with_updates(inner, 10, false));
+        let cloned: Arc<ConflictOnDelete> = Arc::clone(&store);
+        let storage: Arc<dyn Storage> = cloned;
+        let api = Api::new(Arc::clone(&storage)).await.unwrap();
+        seed_pdb_eviction_objects(&storage, "guard").await;
+        let write = Write {
+            api: &api,
+            user: &user,
+            target: &target,
+            verb: "create",
+            dry_run: false,
+        };
+        assert!(
+            evict_with_pdb(&write, &eviction_pod_value(), true)
+                .await
+                .is_ok(),
+            "dry-run"
+        );
+        assert_eq!(store.update_attempts.load(Ordering::SeqCst), 0, "no update");
+        let pdb_key = key("/registry/poddisruptionbudgets/team-a/guard".into()).unwrap();
+        let saved = object(storage.get(&pdb_key).await.unwrap().unwrap()).unwrap();
+        assert_eq!(
+            saved.pointer("/status/disruptionsAllowed"),
+            Some(&json!(1)),
+            "untouched"
+        );
+    }
+
+    /// # Panics
+    /// Panics when terminal Pod eviction touches PDB status.
+    #[tokio::test]
+    async fn evict_with_pdb_terminal_bypass_skips_update() {
+        let user = test_user();
+        let target = write_target("Pod", Some("team-a"), Some("web"));
+        let inner = SqliteStore::open(":memory:").await.unwrap();
+        let store = Arc::new(ConflictOnDelete::with_updates(inner, 10, false));
+        let cloned: Arc<ConflictOnDelete> = Arc::clone(&store);
+        let storage: Arc<dyn Storage> = cloned;
+        let api = Api::new(Arc::clone(&storage)).await.unwrap();
+        seed_pdb_eviction_objects(&storage, "guard").await;
+        let write = Write {
+            api: &api,
+            user: &user,
+            target: &target,
+            verb: "create",
+            dry_run: false,
+        };
+        let mut terminal = eviction_pod_value();
+        if let Some(status) = terminal.get_mut("status").and_then(Value::as_object_mut) {
+            status.insert("phase".into(), json!("Succeeded"));
+        }
+        assert!(
+            evict_with_pdb(&write, &terminal, false).await.is_ok(),
+            "terminal"
+        );
+        assert_eq!(store.update_attempts.load(Ordering::SeqCst), 0, "no update");
+        let pdb_key = key("/registry/poddisruptionbudgets/team-a/guard".into()).unwrap();
+        let saved = object(storage.get(&pdb_key).await.unwrap().unwrap()).unwrap();
+        assert_eq!(
+            saved.pointer("/status/disruptionsAllowed"),
+            Some(&json!(1)),
+            "untouched"
+        );
     }
 
     /// # Panics

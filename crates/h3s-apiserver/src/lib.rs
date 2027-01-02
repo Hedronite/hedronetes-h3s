@@ -89,6 +89,7 @@ struct Failure {
     code: u16,
     reason: &'static str,
     message: String,
+    details: Option<Value>,
 }
 type Result<T> = std::result::Result<T, Failure>;
 impl Failure {
@@ -97,10 +98,20 @@ impl Failure {
             code,
             reason,
             message: message.into(),
+            details: None,
         }
     }
     fn value(&self) -> Value {
-        json!({"apiVersion":"v1","kind":"Status","status":"Failure","reason":self.reason,"message":self.message,"code":self.code})
+        let mut status = json!({"apiVersion":"v1","kind":"Status","status":"Failure","reason":self.reason,"message":self.message,"code":self.code});
+        match &self.details {
+            None => status,
+            Some(details) => {
+                if let Some(object) = status.as_object_mut() {
+                    object.insert("details".to_owned(), details.clone());
+                }
+                status
+            }
+        }
     }
 }
 impl IntoResponse for Failure {
