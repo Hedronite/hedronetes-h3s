@@ -159,7 +159,7 @@ fn validate_pdb_status(value: &Value, kind: &str) -> Result<()> {
         return Ok(());
     }
     h3s_api::pdb::validate_status(crate::json_at(value, &["status"]))
-        .map_err(|error| invalid(error.0))
+        .map_err(|error| invalid(error.message()))
 }
 
 fn prepare_status_metadata(value: &mut Value, old: &Value, kind: &str) {
@@ -228,7 +228,7 @@ fn prepare_kind(resource: Resource, value: &mut Value, old: Option<&Value>) -> R
     }
     if resource.kind == "PodDisruptionBudget" {
         let spec = value.get("spec").unwrap_or(&Value::Null);
-        return h3s_api::pdb::validate_spec(spec).map_err(|error| invalid(error.0));
+        return h3s_api::pdb::validate_spec(spec).map_err(|error| invalid(error.message()));
     }
     prepare_storage(resource.kind, value, old)
 }

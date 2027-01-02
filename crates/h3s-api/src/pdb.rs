@@ -5,10 +5,16 @@ use std::collections::BTreeSet;
 
 /// A PodDisruptionBudget field that violates policy validation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Invalid(pub &'static str);
+pub struct Invalid(&'static str);
+impl Invalid {
+    /// Returns the validation failure message.
+    pub const fn message(self) -> &'static str {
+        self.0
+    }
+}
 impl std::fmt::Display for Invalid {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(self.0)
+        f.write_str(self.message())
     }
 }
 impl std::error::Error for Invalid {}
@@ -463,7 +469,7 @@ mod tests {
                     object.insert(field.into(), budget.clone());
                 }
                 assert_eq!(
-                    validate_spec(&case).err().map(|failure| failure.0),
+                    validate_spec(&case).err().map(Invalid::message),
                     Some(message),
                     "invalid {field} {budget}"
                 );
@@ -536,7 +542,7 @@ mod tests {
             {"key": "app", "operator": "Exists", "values": ["web"]}
         ]}});
         assert_eq!(
-            validate_spec(&non_empty).err().map(|failure| failure.0),
+            validate_spec(&non_empty).err().map(Invalid::message),
             Some("invalid PodDisruptionBudget spec.selector.matchExpressions"),
             "Exists values rejected with selector message"
         );
@@ -559,7 +565,7 @@ mod tests {
                 object.insert(field.into(), json!(-1));
             }
             assert_eq!(
-                validate_status(&negative).err().map(|failure| failure.0),
+                validate_status(&negative).err().map(Invalid::message),
                 Some(message),
                 "negative {field}"
             );
@@ -663,6 +669,7 @@ mod tests {
         assert!(valid_label_key("a"), "short key");
         assert!(valid_label_key("a.b/c_d"), "prefixed key");
         assert!(valid_label_key("a1-b/c"), "digit and hyphen prefix");
+        assert_eq!(Invalid("boom").message(), "boom", "error message accessor");
         assert_eq!(Invalid("boom").to_string(), "boom", "error display");
         assert!(std::error::Error::source(&Invalid("boom")).is_none());
         assert!(!valid_label_key(""), "empty key");
