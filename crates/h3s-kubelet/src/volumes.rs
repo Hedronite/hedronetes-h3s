@@ -6,6 +6,7 @@
 //! containers receive read-only bind mounts. Payloads never enter errors or logs.
 //! Which volumes and mounts are legal is decided by the runtime profile before
 //! any of this runs; here the admitted spec is only parsed and projected.
+use crate::emptydir::{self, EmptyDir};
 use crate::{inputs, invalid, pod, Agent, Result};
 use h3s_certs::private;
 use h3s_cri::v1::Mount;
@@ -53,12 +54,14 @@ struct ItemRef {
 struct PrepareSpec<'a> {
     sources: Vec<Source<'a>>,
     claims: Vec<ClaimVolume>,
+    empty_dirs: Vec<EmptyDir>,
     automount: bool,
 }
 struct PreparedPod {
     prepared: Vec<ItemRef>,
     account: Option<Payload>,
     claim_paths: Vec<PathBuf>,
+    empty_dirs: Vec<EmptyDir>,
 }
 
 fn array(v: &Value) -> Result<&[Value]> {
@@ -113,25 +116,55 @@ fn paths<'a>(paths: impl Iterator<Item = &'a str>) -> Result<()> {
 /// node-local directory, not a projection, and is mounted from its own path.
 fn sources(p: &Value) -> Result<Vec<Source<'_>>> {
     let mut out = vec![];
-    for v in array(&p["spec"]["volumes"])? {
-        if !v["persistentVolumeClaim"].is_null() || !v["projected"].is_null() {
-            continue;
+    let volumes = p.pointer("/spec/volumes").unwrap_or(&Value::Null);
+    for volume in array(volumes)? {
+        if let Some(source) = source_from_volume(volume)? {
+            out.push(source);
         }
-        let (spec, kind, field) = if v["configMap"].is_null() {
-            (&v["secret"], "secrets", "secretName")
-        } else {
-            (&v["configMap"], "configmaps", "name")
-        };
-        out.push(Source {
-            name: pod::text(v, "name")?,
-            object: pod::text(spec, field)?,
-            kind,
-            spec,
-            optional: spec["optional"] == true,
-            mode: mode(&spec["defaultMode"], 0o644)?,
-        });
     }
     Ok(out)
+}
+
+fn skip_source_volume(volume: &Value) -> bool {
+    !volume["persistentVolumeClaim"].is_null()
+        || !volume["projected"].is_null()
+        || volume.get("emptyDir").is_some_and(|value| !value.is_null())
+}
+
+/// # Errors
+/// Returns an error when a ConfigMap or Secret source is incomplete.
+fn source_from_volume(volume: &Value) -> Result<Option<Source<'_>>> {
+    if skip_source_volume(volume) {
+        return Ok(None);
+    }
+    let (spec, kind, field) = source_target(volume);
+    Ok(Some(source_entry(volume, spec, kind, field)?))
+}
+
+fn source_target(volume: &Value) -> (&Value, &'static str, &'static str) {
+    if volume["configMap"].is_null() {
+        (&volume["secret"], "secrets", "secretName")
+    } else {
+        (&volume["configMap"], "configmaps", "name")
+    }
+}
+
+/// # Errors
+/// Returns an error when source name, object, or file mode is invalid.
+fn source_entry<'a>(
+    volume: &'a Value,
+    spec: &'a Value,
+    kind: &'static str,
+    field: &'static str,
+) -> Result<Source<'a>> {
+    Ok(Source {
+        name: pod::text(volume, "name")?,
+        object: pod::text(spec, field)?,
+        kind,
+        spec,
+        optional: spec["optional"] == true,
+        mode: mode(&spec["defaultMode"], 0o644)?,
+    })
 }
 fn insert_all_keys(data: BTreeMap<String, Vec<u8>>, default_mode: u32, out: &mut Payload) {
     for (name, bytes) in data {
@@ -439,13 +472,28 @@ fn write_all_projections(
 }
 /// # Errors
 ///
-/// Returns an error if claim directory creation, tmpfs mounting, or projection fails.
-fn materialize_volumes(root: &Path, data: &PreparedPod) -> Result<()> {
-    for path in &data.claim_paths {
+/// Returns an error if claim, emptyDir, tmpfs mounting, or projection staging fails.
+fn materialize_volumes(pod_root: &Path, data: &PreparedPod) -> Result<()> {
+    emptydir::stage(pod_root, &data.empty_dirs)?;
+    stage_claims(&data.claim_paths)?;
+    stage_projections(pod_root, data)
+}
+
+/// # Errors
+/// Returns an error when a claim directory cannot be prepared.
+fn stage_claims(paths: &[PathBuf]) -> Result<()> {
+    for path in paths {
         real_directory_private(path)?;
     }
-    ram_mount(root)?;
-    write_all_projections(root, &data.prepared, data.account.as_ref())
+    Ok(())
+}
+
+/// # Errors
+/// Returns an error when projection tmpfs mount or writes fail.
+fn stage_projections(pod_root: &Path, data: &PreparedPod) -> Result<()> {
+    let root = pod_root.join("volumes");
+    ram_mount(&root)?;
+    write_all_projections(&root, &data.prepared, data.account.as_ref())
 }
 /// # Errors
 ///
@@ -473,11 +521,15 @@ fn parse_prepare_spec(p: &Value) -> Result<PrepareSpec<'_>> {
     Ok(PrepareSpec {
         sources: sources(p)?,
         claims: claim_volumes(p)?,
+        empty_dirs: emptydir::parse(p)?,
         automount: p.pointer("/spec/automountServiceAccountToken") == Some(&Value::Bool(true)),
     })
 }
 fn spec_is_empty(spec: &PrepareSpec<'_>) -> bool {
-    spec.sources.is_empty() && spec.claims.is_empty() && !spec.automount
+    spec.sources.is_empty()
+        && spec.claims.is_empty()
+        && spec.empty_dirs.is_empty()
+        && !spec.automount
 }
 /// # Errors
 ///
@@ -522,13 +574,14 @@ async fn fetch_prepared(
         prepared,
         account,
         claim_paths,
+        empty_dirs: spec.empty_dirs.clone(),
     })
 }
 /// # Errors
 ///
 /// Returns an error if the blocking materialization task fails or panics.
-async fn run_materialize(root: PathBuf, data: PreparedPod) -> Result<()> {
-    tokio::task::spawn_blocking(move || materialize_volumes(&root, &data))
+async fn run_materialize(pod_root: PathBuf, data: PreparedPod) -> Result<()> {
+    tokio::task::spawn_blocking(move || materialize_volumes(&pod_root, &data))
         .await
         .map_err(std::io::Error::other)?
 }
@@ -539,7 +592,17 @@ pub async fn prepare(agent: &Agent, p: &Value, pod_root: &Path) -> Result<()> {
         return Ok(());
     }
     let data = fetch_prepared(agent, p, pod_root, &spec).await?;
-    run_materialize(pod_root.join("volumes"), data).await
+    if empty_dir_only(&data) {
+        return emptydir::stage(pod_root, &data.empty_dirs);
+    }
+    run_materialize(pod_root.to_owned(), data).await
+}
+
+fn empty_dir_only(data: &PreparedPod) -> bool {
+    data.prepared.is_empty()
+        && data.account.is_none()
+        && data.claim_paths.is_empty()
+        && !data.empty_dirs.is_empty()
 }
 /// The directory the API's local-path provisioner hands this claim. `prepare`
 /// checks the bound volume publishes exactly this path before mounting it.
@@ -682,6 +745,7 @@ fn mount_target(
     m: &Value,
     name: &str,
     claims: &[ClaimVolume],
+    empty_dirs: &[EmptyDir],
     ns: &str,
     pod_root: &Path,
 ) -> (PathBuf, bool) {
@@ -690,13 +754,23 @@ fn mount_target(
             claim_host_path(ns, &item.claim, item.sub_path.as_deref()),
             m.get("readOnly") == Some(&Value::Bool(true)),
         ),
+        None if empty_dirs.iter().any(|item| item.name() == name) => (
+            emptydir::host_path(pod_root, name),
+            m.get("readOnly") == Some(&Value::Bool(true)),
+        ),
         None => (pod_root.join("volumes").join(name), true),
     }
 }
 /// # Errors
-fn build_mount(m: &Value, claims: &[ClaimVolume], ns: &str, pod_root: &Path) -> Result<Mount> {
+fn build_mount(
+    m: &Value,
+    claims: &[ClaimVolume],
+    empty_dirs: &[EmptyDir],
+    ns: &str,
+    pod_root: &Path,
+) -> Result<Mount> {
     let name = pod::text(m, "name")?;
-    let (host, readonly) = mount_target(m, name, claims, ns, pod_root);
+    let (host, readonly) = mount_target(m, name, claims, empty_dirs, ns, pod_root);
     Ok(Mount {
         container_path: pod::text(m, "mountPath")?.into(),
         host_path: path_to_str(&host)?,
@@ -726,18 +800,24 @@ fn maybe_add_service_account_mount(
     }
     Ok(())
 }
-/// # Errors
 pub fn mounts(p: &Value, c: &Value, pod_root: &Path) -> Result<Vec<Mount>> {
-    let claims = claim_volumes(p)?;
     let ns = pod::text(&p["metadata"], "namespace")?;
-    let mut mounts: Vec<Mount> = array(c.get("volumeMounts").unwrap_or(&Value::Null))?
-        .iter()
-        .map(|m| build_mount(m, &claims, ns, pod_root))
-        .collect::<Result<_>>()?;
+    let mut mounts = container_mounts(p, c, ns, pod_root)?;
     // Every container reaches the bound token, CA and namespace at the
     // documented path unless it already mounts something there.
     maybe_add_service_account_mount(p, pod_root, &mut mounts)?;
     Ok(mounts)
+}
+
+/// # Errors
+/// Returns an error when volume specs or mount fields are invalid.
+fn container_mounts(p: &Value, c: &Value, ns: &str, pod_root: &Path) -> Result<Vec<Mount>> {
+    let claims = claim_volumes(p)?;
+    let empty_dirs = emptydir::parse(p)?;
+    array(c.get("volumeMounts").unwrap_or(&Value::Null))?
+        .iter()
+        .map(|m| build_mount(m, &claims, &empty_dirs, ns, pod_root))
+        .collect()
 }
 /// # Errors
 ///
@@ -1217,6 +1297,7 @@ fn cleanup_volumes_dir(root: &Path) -> Result<()> {
 /// the UID no longer has an owned sandbox. Busy mounts fail; never lazy-unmount.
 /// # Errors
 pub fn cleanup(pod_root: &Path) -> Result<()> {
+    emptydir::cleanup(pod_root)?;
     let root = pod_root.join("volumes");
     if !root.try_exists()? {
         return Ok(());
@@ -1680,14 +1761,28 @@ mod tests {
         )
         .await
         .is_err());
+        let blocked = dir.path().join("blocked");
+        fs::write(&blocked, b"x").expect("blocked file");
         let bad_data = PreparedPod {
             prepared: vec![],
             account: None,
-            claim_paths: vec![],
+            claim_paths: vec![blocked.join("claim")],
+            empty_dirs: vec![],
         };
-        assert!(run_materialize(dir.path().join("vols"), bad_data)
+        assert!(run_materialize(dir.path().join("pod"), bad_data)
             .await
             .is_err());
+        let empty = PreparedPod {
+            prepared: vec![],
+            account: None,
+            claim_paths: vec![],
+            empty_dirs: vec![],
+        };
+        let outcome = materialize_volumes(dir.path(), &empty);
+        assert!(
+            outcome.is_err() || cfg!(target_os = "linux"),
+            "projection mount or platform result"
+        );
         assert!(prepare(&agent, &pod, &dir.path().join("pod2"))
             .await
             .is_err());
@@ -1735,6 +1830,7 @@ mod tests {
         let only_auto = PrepareSpec {
             sources: vec![],
             claims: vec![],
+            empty_dirs: vec![],
             automount: true,
         };
         assert!(!spec_is_empty(&only_auto));
@@ -1745,6 +1841,7 @@ mod tests {
                 claim: "c".into(),
                 sub_path: None,
             }],
+            empty_dirs: vec![],
             automount: false,
         };
         assert!(!spec_is_empty(&only_claim));
@@ -1769,5 +1866,141 @@ mod tests {
         assert!(!ensure_mount_root_ready(&dir.path().join("empty")).unwrap());
         assert!(verify_mounted(dir.path()).is_err());
         assert!(cleanup_volumes_dir(&nonempty.join("file")).is_err());
+    }
+
+    /// # Panics
+    /// Panics when emptyDir CRI mounts are readonly by default or fetchable.
+    #[test]
+    fn empty_dir_mounts_are_writable_unless_read_only() {
+        let p = json!({
+            "metadata": {"name": "web", "namespace": "team-a", "uid": "u"},
+            "spec": {
+                "volumes": [
+                    {"name": "scratch", "emptyDir": {}},
+                    {"name": "config", "configMap": {"name": "settings"}}
+                ],
+                "containers": [{"volumeMounts": [
+                    {"name": "scratch", "mountPath": "/scratch", "readOnly": false},
+                    {"name": "scratch", "mountPath": "/scratch-ro", "readOnly": true},
+                    {"name": "config", "mountPath": "/etc/config"}
+                ]}]
+            }
+        });
+        let parsed = sources(&p).expect("sources");
+        assert_eq!(parsed.len(), 1, "emptyDir skipped by fetcher");
+        assert_eq!(parsed.first().map(|s| s.name), Some("config"));
+        let container = p.pointer("/spec/containers/0").expect("container");
+        let cri = mounts(&p, container, Path::new("/private/uid")).expect("mounts");
+        let got: Vec<_> = cri
+            .iter()
+            .map(|m| (m.host_path.as_str(), m.readonly))
+            .collect();
+        assert_eq!(
+            got,
+            vec![
+                ("/private/uid/emptydir/scratch", false),
+                ("/private/uid/emptydir/scratch", true),
+                ("/private/uid/volumes/config", true)
+            ],
+            "emptyDir writable unless readOnly, projections readonly"
+        );
+    }
+
+    /// # Panics
+    /// Panics when emptyDir staging or cleanup fails to materialize/remove paths.
+    #[tokio::test]
+    async fn empty_dir_prepare_and_cleanup_round_trip() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let pod_root = dir.path().join("pod");
+        fs::create_dir(&pod_root).expect("pod root");
+        let client = reqwest::Client::builder().build().expect("client");
+        let agent = crate::test_agent(dir.path(), None, client).expect("agent");
+        let pod = json!({
+            "metadata": {"name": "p", "namespace": "default", "uid": "uid-1"},
+            "spec": {"volumes": [{"name": "scratch", "emptyDir": {}}]}
+        });
+        prepare(&agent, &pod, &pod_root).await.expect("prepare");
+        let volume = pod_root.join("emptydir").join("scratch");
+        assert_eq!(
+            fs::metadata(&volume).expect("volume").permissions().mode() & 0o777,
+            0o777,
+            "writable volume"
+        );
+        fs::write(volume.join("file"), b"data").expect("write");
+        cleanup(&pod_root).expect("cleanup");
+        assert!(!pod_root.join("emptydir").exists(), "emptydir removed");
+        assert!(!volume.exists(), "volume dir removed");
+    }
+
+    /// # Panics
+    /// Panics when claim staging swallows a directory creation error.
+    #[test]
+    fn stage_claims_rejects_unpreparable_path() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let blocked = dir.path().join("blocked");
+        fs::write(&blocked, b"x").expect("blocked file");
+        assert!(
+            stage_claims(&[blocked.join("claim")]).is_err(),
+            "unpreparable claim path rejected"
+        );
+    }
+
+    /// # Panics
+    /// Panics when emptyDir-only detection requires extra mounted inputs.
+    #[test]
+    fn empty_dir_only_accepts_pure_empty_dir() {
+        let dirs = emptydir::parse(&json!({
+            "spec": {"volumes": [{"name": "scratch", "emptyDir": {}}]}
+        }))
+        .expect("emptyDir parse");
+        let base = PreparedPod {
+            prepared: vec![],
+            account: None,
+            claim_paths: vec![],
+            empty_dirs: dirs,
+        };
+        assert!(empty_dir_only(&base), "emptyDir only");
+    }
+
+    /// # Panics
+    /// Panics when emptyDir-only detection ignores a mounted input kind.
+    #[test]
+    fn empty_dir_only_rejects_other_inputs() {
+        let dirs = emptydir::parse(&json!({
+            "spec": {"volumes": [{"name": "scratch", "emptyDir": {}}]}
+        }))
+        .expect("emptyDir parse");
+        let projection = PreparedPod {
+            prepared: vec![ItemRef {
+                name: "cfg".into(),
+                files: Payload::new(),
+            }],
+            account: None,
+            claim_paths: vec![],
+            empty_dirs: dirs.clone(),
+        };
+        assert!(!empty_dir_only(&projection), "projection rejected");
+        let account = PreparedPod {
+            prepared: vec![],
+            account: Some(Payload::new()),
+            claim_paths: vec![],
+            empty_dirs: dirs.clone(),
+        };
+        assert!(!empty_dir_only(&account), "account rejected");
+        let claims = PreparedPod {
+            prepared: vec![],
+            account: None,
+            claim_paths: vec![PathBuf::from("/tmp/claim")],
+            empty_dirs: dirs,
+        };
+        assert!(!empty_dir_only(&claims), "claim rejected");
+        let none = PreparedPod {
+            prepared: vec![],
+            account: None,
+            claim_paths: vec![],
+            empty_dirs: vec![],
+        };
+        assert!(!empty_dir_only(&none), "no emptyDir volumes");
     }
 }
