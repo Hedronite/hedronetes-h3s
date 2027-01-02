@@ -1200,3 +1200,42 @@ async fn node_runtimeclass_reads_allowed_but_writes_and_deletes_denied_even_with
         .await;
     assert_eq!(code, 404, "node-created should not exist");
 }
+
+/// # Panics
+/// Panics when a node identity can evict a Pod even with wildcard RBAC.
+#[tokio::test]
+async fn node_eviction_is_denied_even_with_wildcard_rbac() {
+    let Ok(dir) = tempfile::tempdir() else {
+        return;
+    };
+    let s = Server::start(dir.path()).await;
+    s.namespace("team-a").await;
+    let (code, created) = s
+        .json(
+            s.admin(),
+            "POST",
+            "/api/v1/namespaces/team-a/pods",
+            pod("victim", "a"),
+        )
+        .await;
+    assert_eq!(code, 201, "create Pod: {created}");
+    broad_node_role(&s).await;
+    let body = json!({
+        "apiVersion": "policy/v1",
+        "kind": "Eviction",
+        "metadata": {"name": "victim", "namespace": "team-a"},
+        "deleteOptions": {"gracePeriodSeconds": 0}
+    });
+    let path = "/api/v1/namespaces/team-a/pods/victim/eviction";
+    let (code, denied) = s.json(worker(&s, "a"), "POST", path, body).await;
+    assert_eq!(code, 403, "{denied}");
+    let (code, kept) = s
+        .json(
+            s.admin(),
+            "GET",
+            "/api/v1/namespaces/team-a/pods/victim",
+            json!({}),
+        )
+        .await;
+    assert_eq!(code, 200, "{kept}");
+}

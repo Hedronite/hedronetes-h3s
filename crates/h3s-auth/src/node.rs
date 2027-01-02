@@ -46,6 +46,7 @@ fn node_pod_allows(
     match (r.group, r.resource, r.subresource) {
         ("", "pods", None) => pod_allows(r, node, selected_node, related),
         ("", "pods", Some("status")) => matches!(r.verb, "update" | "patch") && related,
+        ("", "pods", Some("eviction")) => false,
         _ => false,
     }
 }
@@ -174,4 +175,69 @@ pub fn node_annotation_allowed(key: &str) -> bool {
         .iter()
         .any(|d| domain_is(domain, d));
     kubelet || !admin
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// # Panics
+    /// Panics when a node identity is allowed to evict a Pod.
+    #[test]
+    fn node_eviction_is_default_denied() {
+        let user = User {
+            name: "system:node:worker".into(),
+            groups: vec!["system:nodes".into(), "system:authenticated".into()],
+        };
+        let request = ResourceRequest {
+            verb: "create",
+            group: "",
+            resource: "pods",
+            subresource: Some("eviction"),
+            namespace: Some("team-a"),
+            name: Some("web"),
+        };
+        assert!(
+            !node_allows(&user, &request, Some("worker"), true),
+            "node eviction must be denied even when the Pod is related"
+        );
+        assert!(
+            !node_allows(&user, &request, Some("worker"), false),
+            "node eviction must be denied for unrelated Pods"
+        );
+    }
+
+    /// # Panics
+    /// Panics when node Pod read or status update policy drifts.
+    #[test]
+    fn node_pod_subresources_keep_only_related_status_updates() {
+        let user = User {
+            name: "system:node:worker".into(),
+            groups: vec!["system:nodes".into(), "system:authenticated".into()],
+        };
+        let request = |verb, subresource| ResourceRequest {
+            verb,
+            group: "",
+            resource: "pods",
+            subresource,
+            namespace: Some("team-a"),
+            name: Some("web"),
+        };
+        assert!(
+            node_allows(&user, &request("get", None), Some("worker"), true),
+            "related Pod get allowed"
+        );
+        assert!(
+            node_allows(&user, &request("list", None), Some("worker"), false),
+            "selected-node Pod list allowed"
+        );
+        assert!(
+            node_allows(&user, &request("update", Some("status")), None, true),
+            "related status update allowed"
+        );
+        assert!(
+            !node_allows(&user, &request("update", Some("status")), None, false),
+            "unrelated status update denied"
+        );
+    }
 }

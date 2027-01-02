@@ -6525,3 +6525,454 @@ async fn pdb_table_renders_row_cells() {
         "ALLOWED DISRUPTIONS cell"
     );
 }
+
+/// # Panics
+/// Panics when the fixture Pod cannot be created.
+async fn eviction_pod(s: &Server, namespace: &str, name: &str) -> Value {
+    let (code, created) = s
+        .json(
+            s.admin(),
+            "POST",
+            &format!("/api/v1/namespaces/{namespace}/pods"),
+            restricted_pod(name, &json!({})),
+        )
+        .await;
+    assert_eq!(code, 201, "create fixture Pod: {created}");
+    created
+}
+
+fn eviction_body(version: &str, pod: &str, namespace: &str, options: Value) -> Value {
+    let mut body = json!({
+        "apiVersion": version,
+        "kind": "Eviction",
+        "metadata": {"name": pod, "namespace": namespace}
+    });
+    if let Some(object) = body.as_object_mut() {
+        object.insert("deleteOptions".into(), options);
+    }
+    body
+}
+
+/// # Panics
+/// Panics when a Status success response differs from the contract.
+fn assert_eviction_success(body: &Value, code: i64, label: &str) {
+    assert_eq!(
+        body.pointer("/apiVersion"),
+        Some(&json!("v1")),
+        "{label} apiVersion"
+    );
+    assert_eq!(
+        body.pointer("/kind"),
+        Some(&json!("Status")),
+        "{label} kind"
+    );
+    assert_eq!(
+        body.pointer("/status"),
+        Some(&json!("Success")),
+        "{label} status"
+    );
+    assert_eq!(body.pointer("/code"), Some(&json!(code)), "{label} code");
+}
+
+/// # Panics
+/// Panics when the eviction grant cannot be created.
+async fn grant_eviction_create(s: &Server, namespace: &str) {
+    let role = json!({"apiVersion":"rbac.authorization.k8s.io/v1","kind":"Role","metadata":{"name":"evictor","namespace":namespace},"rules":[{"apiGroups":[""],"resources":["pods/eviction"],"verbs":["create"]}]});
+    let binding = json!({"apiVersion":"rbac.authorization.k8s.io/v1","kind":"RoleBinding","metadata":{"name":"evictor","namespace":namespace},"roleRef":{"apiGroup":"rbac.authorization.k8s.io","kind":"Role","name":"evictor"},"subjects":[{"apiGroup":"rbac.authorization.k8s.io","kind":"User","name":"alice"}]});
+    create_ok(
+        s,
+        &format!("/apis/rbac.authorization.k8s.io/v1/namespaces/{namespace}/roles"),
+        role,
+    )
+    .await;
+    create_ok(
+        s,
+        &format!("/apis/rbac.authorization.k8s.io/v1/namespaces/{namespace}/rolebindings"),
+        binding,
+    )
+    .await;
+}
+
+async fn pod_exists(s: &Server, namespace: &str, name: &str) -> bool {
+    s.json(
+        s.admin(),
+        "GET",
+        &format!("/api/v1/namespaces/{namespace}/pods/{name}"),
+        json!({}),
+    )
+    .await
+    .0 == 200
+}
+
+/// # Panics
+/// Panics when `/api/v1` discovery omits the Pod eviction subresource.
+#[tokio::test]
+async fn eviction_discovery_advertises_pod_eviction_subresource() {
+    let Ok(dir) = tempfile::tempdir() else {
+        return;
+    };
+    let s = Server::start(dir.path()).await;
+    let (code, discovery) = s.json(s.admin(), "GET", "/api/v1", json!({})).await;
+    assert_eq!(code, 200, "{discovery}");
+    let entries = discovery
+        .get("resources")
+        .and_then(Value::as_array)
+        .map_or(&[][..], Vec::as_slice);
+    let entry = entries
+        .iter()
+        .find(|entry| entry.pointer("/name") == Some(&json!("pods/eviction")))
+        .unwrap_or(&Value::Null);
+    assert_eq!(entry.pointer("/group"), Some(&json!("policy")), "group");
+    assert_eq!(entry.pointer("/version"), Some(&json!("v1")), "version");
+    assert_eq!(entry.pointer("/kind"), Some(&json!("Eviction")), "kind");
+    assert_eq!(entry.pointer("/verbs"), Some(&json!(["create"])), "verbs");
+    assert_eq!(
+        entry.pointer("/namespaced"),
+        Some(&json!(true)),
+        "namespaced"
+    );
+}
+
+/// # Panics
+/// Panics when v1 or v1beta1 JSON Eviction requests do not delete Pods.
+#[tokio::test]
+async fn eviction_route_deletes_pod_for_v1_and_v1beta1_json() {
+    let Ok(dir) = tempfile::tempdir() else {
+        return;
+    };
+    let s = Server::start(dir.path()).await;
+    s.namespace("evict-ns").await;
+    eviction_pod(&s, "evict-ns", "web").await;
+    let path = "/api/v1/namespaces/evict-ns/pods/web/eviction";
+    let body = eviction_body(
+        "policy/v1",
+        "web",
+        "evict-ns",
+        json!({"gracePeriodSeconds": 0, "propagationPolicy": "Background"}),
+    );
+    let (code, deleted) = s.json(s.admin(), "POST", path, body).await;
+    assert_eq!(code, 200, "{deleted}");
+    assert_eviction_success(&deleted, 200, "v1 eviction");
+    let (code, gone) = s
+        .json(
+            s.admin(),
+            "GET",
+            "/api/v1/namespaces/evict-ns/pods/web",
+            json!({}),
+        )
+        .await;
+    assert_eq!(code, 404, "{gone}");
+    eviction_pod(&s, "evict-ns", "beta").await;
+    let beta_path = "/api/v1/namespaces/evict-ns/pods/beta/eviction";
+    let beta = json!({
+        "apiVersion": "policy/v1beta1",
+        "kind": "Eviction",
+        "metadata": {"name": "", "namespace": ""},
+        "deleteOptions": {"gracePeriodSeconds": 0}
+    });
+    let (code, deleted) = s.json(s.admin(), "POST", beta_path, beta).await;
+    assert_eq!(code, 200, "{deleted}");
+    assert_eviction_success(&deleted, 200, "v1beta1 eviction");
+}
+
+/// # Panics
+/// Panics when query dry-run eviction mutates the Pod or returns the wrong status.
+#[tokio::test]
+async fn eviction_route_query_dry_run_keeps_pod() {
+    let Ok(dir) = tempfile::tempdir() else {
+        return;
+    };
+    let s = Server::start(dir.path()).await;
+    s.namespace("evict-ns").await;
+    eviction_pod(&s, "evict-ns", "web").await;
+    let body = eviction_body("policy/v1", "web", "evict-ns", json!({}));
+    let path = "/api/v1/namespaces/evict-ns/pods/web/eviction?dryRun=All";
+    let (code, dry) = s.json(s.admin(), "POST", path, body).await;
+    assert_eq!(code, 201, "{dry}");
+    assert_eviction_success(&dry, 201, "query dry-run eviction");
+    let (code, kept) = s
+        .json(
+            s.admin(),
+            "GET",
+            "/api/v1/namespaces/evict-ns/pods/web",
+            json!({}),
+        )
+        .await;
+    assert_eq!(code, 200, "{kept}");
+}
+
+/// # Panics
+/// Panics when body dry-run eviction mutates the Pod or returns the wrong status.
+#[tokio::test]
+async fn eviction_route_body_dry_run_keeps_pod() {
+    let Ok(dir) = tempfile::tempdir() else {
+        return;
+    };
+    let s = Server::start(dir.path()).await;
+    s.namespace("evict-ns").await;
+    eviction_pod(&s, "evict-ns", "web").await;
+    let body = eviction_body(
+        "policy/v1",
+        "web",
+        "evict-ns",
+        json!({"dryRun": ["All"], "gracePeriodSeconds": 0}),
+    );
+    let path = "/api/v1/namespaces/evict-ns/pods/web/eviction";
+    let (code, dry) = s.json(s.admin(), "POST", path, body).await;
+    assert_eq!(code, 201, "{dry}");
+    assert_eviction_success(&dry, 201, "body dry-run eviction");
+    let (code, kept) = s
+        .json(
+            s.admin(),
+            "GET",
+            "/api/v1/namespaces/evict-ns/pods/web",
+            json!({}),
+        )
+        .await;
+    assert_eq!(code, 200, "{kept}");
+}
+
+/// # Panics
+/// Panics when Eviction preconditions do not gate Pod deletion.
+#[tokio::test]
+async fn eviction_route_honors_preconditions() {
+    let Ok(dir) = tempfile::tempdir() else {
+        return;
+    };
+    let s = Server::start(dir.path()).await;
+    s.namespace("evict-ns").await;
+    let created = eviction_pod(&s, "evict-ns", "web").await;
+    let path = "/api/v1/namespaces/evict-ns/pods/web/eviction";
+    let wrong = eviction_body(
+        "policy/v1",
+        "web",
+        "evict-ns",
+        json!({"gracePeriodSeconds": 0, "preconditions": {"uid": "wrong"}}),
+    );
+    let (code, conflict) = s.json(s.admin(), "POST", path, wrong).await;
+    assert_eq!(code, 409, "{conflict}");
+    let uid = created
+        .pointer("/metadata/uid")
+        .cloned()
+        .unwrap_or(Value::Null);
+    let rv = created
+        .pointer("/metadata/resourceVersion")
+        .cloned()
+        .unwrap_or(Value::Null);
+    let correct = eviction_body(
+        "policy/v1",
+        "web",
+        "evict-ns",
+        json!({"gracePeriodSeconds": 0, "preconditions": {"uid": uid, "resourceVersion": rv}}),
+    );
+    let (code, deleted) = s.json(s.admin(), "POST", path, correct).await;
+    assert_eq!(code, 200, "{deleted}");
+    assert_eviction_success(&deleted, 200, "preconditions eviction");
+}
+
+/// # Panics
+/// Panics when invalid Eviction payloads are accepted or mutate the Pod.
+#[tokio::test]
+async fn eviction_route_rejects_invalid_payloads_with_400() {
+    let Ok(dir) = tempfile::tempdir() else {
+        return;
+    };
+    let s = Server::start(dir.path()).await;
+    s.namespace("evict-ns").await;
+    eviction_pod(&s, "evict-ns", "web").await;
+    let path = "/api/v1/namespaces/evict-ns/pods/web/eviction";
+    let cases = [
+        json!({"apiVersion": "apps/v1", "kind": "Eviction"}),
+        json!({"apiVersion": "policy/v1", "kind": "Pod"}),
+        json!({"apiVersion": "policy/v1", "kind": "Eviction", "metadata": {"name": "other"}}),
+        json!({"apiVersion": "policy/v1", "kind": "Eviction", "metadata": {"namespace": "other"}}),
+        json!({"apiVersion": "policy/v1", "kind": "Eviction", "metadata": "bad"}),
+        json!({"apiVersion": "policy/v1", "kind": "Eviction", "deleteOptions": "bad"}),
+        eviction_body(
+            "policy/v1",
+            "web",
+            "evict-ns",
+            json!({"gracePeriodSeconds": -1}),
+        ),
+        eviction_body(
+            "policy/v1",
+            "web",
+            "evict-ns",
+            json!({"preconditions": "bad"}),
+        ),
+    ];
+    for body in cases {
+        let (code, rejected) = s.json(s.admin(), "POST", path, body).await;
+        assert_eq!(code, 400, "{rejected}");
+    }
+    assert!(pod_exists(&s, "evict-ns", "web").await, "Pod must remain");
+}
+
+/// # Panics
+/// Panics when invalid Eviction dryRun options are accepted.
+#[tokio::test]
+async fn eviction_route_rejects_invalid_dry_run_with_400() {
+    let Ok(dir) = tempfile::tempdir() else {
+        return;
+    };
+    let s = Server::start(dir.path()).await;
+    s.namespace("evict-ns").await;
+    eviction_pod(&s, "evict-ns", "web").await;
+    let path = "/api/v1/namespaces/evict-ns/pods/web/eviction";
+    let cases = [
+        (
+            eviction_body("policy/v1", "web", "evict-ns", json!({"dryRun": ["None"]})),
+            "",
+        ),
+        (
+            eviction_body(
+                "policy/v1",
+                "web",
+                "evict-ns",
+                json!({"dryRun": ["All", "All"]}),
+            ),
+            "?dryRun=All",
+        ),
+        (
+            eviction_body("policy/v1", "web", "evict-ns", json!({"dryRun": "All"})),
+            "",
+        ),
+    ];
+    for (body, query) in cases {
+        let url = format!("{path}{query}");
+        let (code, rejected) = s.json(s.admin(), "POST", &url, body).await;
+        assert_eq!(code, 400, "{url}: {rejected}");
+    }
+    assert!(pod_exists(&s, "evict-ns", "web").await, "Pod must remain");
+}
+
+/// # Panics
+/// Panics when eviction misses Pod existence or RBAC create checks.
+#[tokio::test]
+async fn eviction_route_requires_pod_and_rbac_create() {
+    let Ok(dir) = tempfile::tempdir() else {
+        return;
+    };
+    let s = Server::start(dir.path()).await;
+    s.namespace("evict-ns").await;
+    let path = "/api/v1/namespaces/evict-ns/pods/web/eviction";
+    let body = eviction_body(
+        "policy/v1",
+        "web",
+        "evict-ns",
+        json!({"gracePeriodSeconds": 0}),
+    );
+    let (code, missing) = s.json(s.admin(), "POST", path, body.clone()).await;
+    assert_eq!(code, 404, "{missing}");
+    eviction_pod(&s, "evict-ns", "web").await;
+    let Ok(identity) = s.pki.issue_client("alice", None) else {
+        return;
+    };
+    let Ok(client) = s.pki.client_config(Some(&identity)) else {
+        return;
+    };
+    let (code, denied) = s.json(client.clone(), "POST", path, body.clone()).await;
+    assert_eq!(code, 403, "{denied}");
+    grant_eviction_create(&s, "evict-ns").await;
+    let (code, deleted) = s.json(client, "POST", path, body).await;
+    assert_eq!(code, 200, "{deleted}");
+    assert_eviction_success(&deleted, 200, "rbac eviction");
+}
+
+/// # Panics
+/// Panics when eviction accepts an unsupported delete propagation policy.
+#[tokio::test]
+async fn eviction_route_rejects_unsupported_delete_policy() {
+    let Ok(dir) = tempfile::tempdir() else {
+        return;
+    };
+    let s = Server::start(dir.path()).await;
+    s.namespace("evict-ns").await;
+    eviction_pod(&s, "evict-ns", "fg").await;
+    let unsupported = eviction_body(
+        "policy/v1",
+        "fg",
+        "evict-ns",
+        json!({"gracePeriodSeconds": 0, "propagationPolicy": "Foreground"}),
+    );
+    let path = "/api/v1/namespaces/evict-ns/pods/fg/eviction";
+    let (code, rejected) = s.json(s.admin(), "POST", path, unsupported).await;
+    assert_eq!(code, 422, "{rejected}");
+    let (code, kept) = s
+        .json(
+            s.admin(),
+            "GET",
+            "/api/v1/namespaces/evict-ns/pods/fg",
+            json!({}),
+        )
+        .await;
+    assert_eq!(code, 200, "{kept}");
+}
+
+/// # Panics
+/// Panics when protobuf descriptor lookups fail while building the fixture.
+fn protobuf_eviction(name: &str) -> Option<Vec<u8>> {
+    let pool =
+        DescriptorPool::decode(include_bytes!("../proto/kubernetes-v1.34.bin").as_ref()).ok()?;
+    let mut metadata = DynamicMessage::new(
+        pool.get_message_by_name("k8s.io.apimachinery.pkg.apis.meta.v1.ObjectMeta")?,
+    );
+    metadata.set_field_by_name("name", Pb::String(name.into()));
+    let mut options = DynamicMessage::new(
+        pool.get_message_by_name("k8s.io.apimachinery.pkg.apis.meta.v1.DeleteOptions")?,
+    );
+    options.set_field_by_name("gracePeriodSeconds", Pb::I64(0));
+    let mut object =
+        DynamicMessage::new(pool.get_message_by_name("k8s.io.api.policy.v1.Eviction")?);
+    object.set_field_by_name("metadata", Pb::Message(metadata));
+    object.set_field_by_name("deleteOptions", Pb::Message(options));
+    let mut type_meta =
+        DynamicMessage::new(pool.get_message_by_name("k8s.io.apimachinery.pkg.runtime.TypeMeta")?);
+    type_meta.set_field_by_name("apiVersion", Pb::String("policy/v1".into()));
+    type_meta.set_field_by_name("kind", Pb::String("Eviction".into()));
+    let mut envelope =
+        DynamicMessage::new(pool.get_message_by_name("k8s.io.apimachinery.pkg.runtime.Unknown")?);
+    envelope.set_field_by_name("typeMeta", Pb::Message(type_meta));
+    envelope.set_field_by_name("raw", Pb::Bytes(object.encode_to_vec().into()));
+    let mut wire = b"k8s\0".to_vec();
+    wire.extend(envelope.encode_to_vec());
+    Some(wire)
+}
+
+/// # Panics
+/// Panics when a protobuf policy/v1 Eviction request fails to delete the Pod.
+#[tokio::test]
+async fn eviction_route_decodes_policy_v1_protobuf() {
+    let Ok(dir) = tempfile::tempdir() else {
+        return;
+    };
+    let s = Server::start(dir.path()).await;
+    s.namespace("evict-ns").await;
+    eviction_pod(&s, "evict-ns", "web").await;
+    let wire = protobuf_eviction("web").unwrap_or_default();
+    assert!(!wire.is_empty(), "protobuf eviction fixture");
+    let path = "/api/v1/namespaces/evict-ns/pods/web/eviction";
+    let response = s
+        .raw_bytes(
+            s.admin(),
+            "POST",
+            path,
+            wire,
+            &[("Content-Type", "application/vnd.kubernetes.protobuf")],
+        )
+        .await;
+    let Some((code, deleted)) = response_json(response).await else {
+        return;
+    };
+    assert_eq!(code, 200, "{deleted}");
+    assert_eviction_success(&deleted, 200, "protobuf eviction");
+    let (code, gone) = s
+        .json(
+            s.admin(),
+            "GET",
+            "/api/v1/namespaces/evict-ns/pods/web",
+            json!({}),
+        )
+        .await;
+    assert_eq!(code, 404, "{gone}");
+}

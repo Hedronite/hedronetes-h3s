@@ -8,6 +8,10 @@ exclude_re = [
   # Equivalent mutant: 0-arg wrapper over const NIXOS_MODULE is identically true
   # whenever integration/tower/nixos/h3s.nix passes module_encodes_persistence.
   "crates/h3s-packaging/src/lib\\.rs:[0-9]+:[0-9]+: replace nixos_module_encodes_persistence -> bool with true$",
+  # Equivalent mutant: the explicit pods/eviction default-deny arm has the same
+  # false result as the wildcard default; node_eviction_is_default_denied pins
+  # the deny semantics.
+  "crates/h3s-auth/src/node\\.rs:[0-9]+:[0-9]+: delete match arm \\(\"\", \"pods\", Some\\(\"eviction\"\\)\\) in node_pod_allows$",
 ]
 examine_re = ["src/"]
 timeout_multiplier = 2.0

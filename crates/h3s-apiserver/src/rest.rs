@@ -221,7 +221,7 @@ const NAMED_WRITE_VERBS: &[(&str, &str)] =
 /// Returns `MethodNotAllowed` for unsupported method/target combinations.
 fn match_write_verb(method: &str, named: bool, subresource: Option<&str>) -> Result<&'static str> {
     match (method, named, subresource) {
-        ("POST", false, None) | ("POST", _, Some("binding")) => Ok("create"),
+        ("POST", false, None) | ("POST", _, Some("binding" | "eviction")) => Ok("create"),
         ("DELETE", false, None) => Ok("deletecollection"),
         _ => named_write_verb(method, named).ok_or_else(|| {
             Failure::new(
@@ -255,6 +255,7 @@ const SUBRESOURCE_VERBS: &[(&str, &[&str], &str)] = &[
     ),
     ("finalize", &["update"], "finalize supports update"),
     ("binding", &["create"], "binding supports create"),
+    ("eviction", &["create"], "eviction supports create"),
     ("log", &["get"], "log supports get"),
     ("exec", &["create"], "exec supports create"),
 ];
@@ -331,6 +332,20 @@ mod tests {
         assert!(
             match_write_verb("PUT", false, None).is_err(),
             "collection put rejected"
+        );
+    }
+    /// # Panics
+    /// Panics when eviction subresource verb mapping drifts.
+    #[test]
+    fn eviction_maps_only_post_create() {
+        assert_eq!(
+            match_write_verb("POST", true, Some("eviction")).ok(),
+            Some("create"),
+            "eviction post"
+        );
+        assert!(
+            check_subresource_verb(Some("eviction"), "get").is_err(),
+            "eviction only supports create"
         );
     }
     /// # Panics
