@@ -290,6 +290,7 @@ const SHORT_NAMES: &[(&str, &[&str])] = &[
     ("NetworkPolicy", &["netpol"]),
     ("Event", &["ev"]),
     ("CertificateSigningRequest", &["csr"]),
+    ("PodDisruptionBudget", &["pdb"]),
 ];
 
 fn short_names(kind: &str) -> &'static [&'static str] {
@@ -422,6 +423,9 @@ mod tests {
         assert!(discovery("/apis/apps").is_some());
         assert!(discovery("/apis/batch").is_some());
         assert!(discovery("/apis/batch/v1").is_some());
+        assert!(discovery("/apis/policy").is_some());
+        assert!(discovery("/apis/policy/v1").is_some());
+        assert_eq!(short_names("PodDisruptionBudget"), &["pdb"]);
         assert_eq!(short_names("DaemonSet"), &["ds"]);
         assert_eq!(short_names("StatefulSet"), &["sts"]);
         assert_eq!(short_names("CronJob"), &["cj"]);

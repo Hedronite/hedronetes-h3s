@@ -73,6 +73,10 @@
     "k8s.io/api/certificates/v1/generated.proto": {
       "url": "https://raw.githubusercontent.com/kubernetes/api/v0.34.11/certificates/v1/generated.proto",
       "sha256": "66f1012edae167d85b19233982c7755634067633c4503a9d1073cf6349aa6187"
+    },
+    "k8s.io/api/policy/v1/generated.proto": {
+      "url": "https://raw.githubusercontent.com/kubernetes/api/v0.34.11/policy/v1/generated.proto",
+      "sha256": "d129e63f082d6c5d0d95f0a2a9469e960ef15c7d108863e68b5f3f4dc49f99f1"
     }
   }
 }

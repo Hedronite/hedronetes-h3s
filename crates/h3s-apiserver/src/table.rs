@@ -295,6 +295,28 @@ const CSR_COLS: &[ColDef] = &[
     ),
     col("CONDITION", "string", 0, "Approval or issuance condition"),
 ];
+const PDB_COLS: &[ColDef] = &[
+    col("NAME", "string", 0, "Name of the poddisruptionbudget"),
+    col(
+        "MIN AVAILABLE",
+        "string",
+        0,
+        "Minimum number of pods that must be available",
+    ),
+    col(
+        "MAX UNAVAILABLE",
+        "string",
+        0,
+        "Maximum number of pods that may be unavailable",
+    ),
+    col(
+        "ALLOWED DISRUPTIONS",
+        "integer",
+        0,
+        "Number of disruptions allowed",
+    ),
+    col("AGE", "string", 0, "Time since creation"),
+];
 const GENERIC_COLS: &[ColDef] = &[
     col("NAME", "string", 0, "Name of the object"),
     col("AGE", "string", 0, "Time since creation"),
@@ -326,6 +348,7 @@ const KIND_COLUMNS: &[(&str, &[ColDef])] = &[
     ("Lease", LEASE_COLS),
     ("Event", EVENT_COLS),
     ("CertificateSigningRequest", CSR_COLS),
+    ("PodDisruptionBudget", PDB_COLS),
 ];
 
 fn columns_for(kind: &str) -> &'static [ColDef] {
@@ -771,6 +794,25 @@ fn csr_cells(item: &Value) -> Vec<Value> {
         json!(condition),
     ]
 }
+fn pdb_amount_cell(item: &Value, field: &str) -> Value {
+    let value = json_at(item, &["spec", field]);
+    if let Some(text) = value.as_str() {
+        return json!(text);
+    }
+    if let Some(number) = value.as_i64() {
+        return json!(number.to_string());
+    }
+    json!("<none>")
+}
+fn pdb_cells(item: &Value) -> Vec<Value> {
+    vec![
+        str_or(item, &["metadata", "name"], ""),
+        pdb_amount_cell(item, "minAvailable"),
+        pdb_amount_cell(item, "maxUnavailable"),
+        int_at(item, &["status", "disruptionsAllowed"]),
+        age_cell(item),
+    ]
+}
 fn generic_cells(item: &Value) -> Vec<Value> {
     vec![str_or(item, &["metadata", "name"], ""), age_cell(item)]
 }
@@ -801,6 +843,7 @@ const KIND_CELLS: &[(&str, CellFn)] = &[
     ("Lease", lease_cells),
     ("Event", event_cells),
     ("CertificateSigningRequest", csr_cells),
+    ("PodDisruptionBudget", pdb_cells),
 ];
 fn row_cells(kind: &str, item: &Value) -> Vec<Value> {
     let renderer = KIND_CELLS
@@ -1706,6 +1749,36 @@ mod tests {
             (sc.get(1), sc.get(4)),
             (Some(&json!("p")), Some(&json!(true))),
             "sc"
+        );
+    }
+
+    /// # Panics
+    /// Panics when PodDisruptionBudget table cells or columns drift.
+    #[test]
+    fn pod_disruption_budget_cells_render_amounts_and_disruptions() {
+        let min = json!({
+            "metadata": {"name": "pdb-min"},
+            "spec": {"minAvailable": 2},
+            "status": {"disruptionsAllowed": 1}
+        });
+        let cells = pdb_cells(&min);
+        assert_eq!(cells.get(1), Some(&json!("2")), "integer minAvailable");
+        assert_eq!(cells.get(2), Some(&json!("<none>")), "missing max");
+        assert_eq!(cells.get(3), Some(&json!(1)), "allowed disruptions");
+        assert_eq!(
+            columns_for("PodDisruptionBudget").len(),
+            PDB_COLS.len(),
+            "pdb columns"
+        );
+        let max = json!({
+            "metadata": {"name": "pdb-max"},
+            "spec": {"maxUnavailable": "25%"},
+            "status": {"disruptionsAllowed": 0}
+        });
+        assert_eq!(
+            pdb_cells(&max).get(2),
+            Some(&json!("25%")),
+            "percent maxUnavailable"
         );
     }
 

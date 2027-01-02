@@ -34,6 +34,12 @@ fn status_default(kind: &str) -> Value {
         "Namespace" => json!({"phase":"Active"}),
         "Pod" => json!({"phase":"Pending"}),
         "PersistentVolumeClaim" => json!({"phase":"Pending"}),
+        "PodDisruptionBudget" => json!({
+            "currentHealthy": 0,
+            "desiredHealthy": 0,
+            "disruptionsAllowed": 0,
+            "expectedPods": 0
+        }),
         _ => json!({}),
     }
 }
@@ -143,7 +149,17 @@ fn prepare_status(value: &mut Value, old: Option<&Value>, kind: &str) -> Result<
             "invalid Pod status.phase",
         )?;
     }
-    Ok(())
+    validate_pdb_status(value, kind)
+}
+
+/// # Errors
+/// Returns 422 when a PodDisruptionBudget status is invalid.
+fn validate_pdb_status(value: &Value, kind: &str) -> Result<()> {
+    if kind != "PodDisruptionBudget" {
+        return Ok(());
+    }
+    h3s_api::pdb::validate_status(crate::json_at(value, &["status"]))
+        .map_err(|error| invalid(error.message()))
 }
 
 fn prepare_status_metadata(value: &mut Value, old: &Value, kind: &str) {
@@ -192,14 +208,11 @@ fn validate_map_keys(value: &Value, kind: &str) -> Result<()> {
 /// # Errors
 /// Returns an error when the operation or validation fails.
 fn prepare_kind(resource: Resource, value: &mut Value, old: Option<&Value>) -> Result<()> {
-    if resource.kind == "Event" {
-        return prepare_event(value);
-    }
-    if resource.kind == "IngressClass" {
-        return prepare_ingress_class(value, old);
-    }
-    if matches!(resource.kind, "ConfigMap" | "Secret") {
-        return validate_map_keys(value, resource.kind);
+    if matches!(
+        resource.kind,
+        "Event" | "IngressClass" | "ConfigMap" | "Secret"
+    ) {
+        return prepare_special_kind(resource.kind, value, old);
     }
     if matches!(
         resource.kind,
@@ -213,7 +226,23 @@ fn prepare_kind(resource: Resource, value: &mut Value, old: Option<&Value>) -> R
     ) {
         return prepare_network(resource.kind, value);
     }
+    if resource.kind == "PodDisruptionBudget" {
+        let spec = value.get("spec").unwrap_or(&Value::Null);
+        return h3s_api::pdb::validate_spec(spec).map_err(|error| invalid(error.message()));
+    }
     prepare_storage(resource.kind, value, old)
+}
+
+/// # Errors
+/// Returns 422 when a special kind's object or map key is invalid.
+fn prepare_special_kind(kind: &str, value: &mut Value, old: Option<&Value>) -> Result<()> {
+    if kind == "Event" {
+        return prepare_event(value);
+    }
+    if kind == "IngressClass" {
+        return prepare_ingress_class(value, old);
+    }
+    validate_map_keys(value, kind)
 }
 
 /// # Errors
@@ -1532,6 +1561,11 @@ mod tests {
         assert_eq!(
             status_default("PersistentVolumeClaim"),
             json!({"phase":"Pending"})
+        );
+        assert_eq!(
+            status_default("PodDisruptionBudget"),
+            json!({"currentHealthy":0,"desiredHealthy":0,"disruptionsAllowed":0,"expectedPods":0}),
+            "PDB counters default to zero"
         );
         assert_eq!(status_default("Node"), json!({}));
     }

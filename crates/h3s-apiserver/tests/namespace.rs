@@ -149,7 +149,7 @@ async fn get_with_accept(s: &Server, path: &str, accept: &str) -> (u16, Value) {
     )
 }
 
-fn expected_short_names() -> [(&'static str, &'static [&'static str]); 31] {
+fn expected_short_names() -> [(&'static str, &'static [&'static str]); 32] {
     [
         ("Namespace", &["ns"]),
         ("ConfigMap", &["cm"]),
@@ -182,6 +182,7 @@ fn expected_short_names() -> [(&'static str, &'static [&'static str]); 31] {
         ("PodTemplate", &[]),
         ("ServiceCIDR", &[]),
         ("IPAddress", &[]),
+        ("PodDisruptionBudget", &["pdb"]),
     ]
 }
 
@@ -224,6 +225,7 @@ async fn discovery_advertises_standard_short_names_only_for_shipped_kinds() {
         "/apis/storage.k8s.io/v1",
         "/apis/networking.k8s.io/v1",
         "/apis/node.k8s.io/v1",
+        "/apis/policy/v1",
     ] {
         let (code, doc) = s.json(s.admin(), "GET", path, json!({})).await;
         assert_eq!(code, 200, "{path}: {doc}");

@@ -31,6 +31,7 @@ roots = {
        ["Role", "RoleBinding", "ClusterRole", "ClusterRoleBinding"]},
     "RuntimeClass": "io.k8s.api.node.v1.RuntimeClass",
     "CertificateSigningRequest": "io.k8s.api.certificates.v1.CertificateSigningRequest",
+    "PodDisruptionBudget": "io.k8s.api.policy.v1.PodDisruptionBudget",
 }
 kept = {}
 
