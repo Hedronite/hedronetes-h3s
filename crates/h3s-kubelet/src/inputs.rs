@@ -1,4 +1,5 @@
 //! Resolve only references in an assigned Pod through its node identity.
+use crate::downward::{self, FieldContext};
 use crate::{invalid, pod, Agent, Result};
 use base64::{engine::general_purpose::STANDARD, Engine};
 use h3s_cri::v1::KeyValue;
@@ -397,42 +398,9 @@ async fn env_source(
     apply_env_values(source, values, vars)
 }
 /// # Errors
-fn field_path(source: &Value) -> Result<&str> {
-    pod::fields(source.at("fieldRef"), &["fieldPath", "apiVersion"])?;
-    Ok(pod::text(source.at("fieldRef"), "fieldPath")?)
-}
-/// # Errors
-fn pod_name(pod: &Value) -> Result<String> {
-    Ok(pod::text(pod.at("metadata"), "name")?.into())
-}
-/// # Errors
-fn pod_uid_string(pod: &Value) -> Result<String> {
-    Ok(pod::text(pod.at("metadata"), "uid")?.into())
-}
-/// # Errors
-fn metadata_field(field: &str, pod: &Value) -> Result<String> {
-    if field == "metadata.name" {
-        return pod_name(pod);
-    }
-    if field == "metadata.uid" {
-        return pod_uid_string(pod);
-    }
-    Err(invalid("unsupported downward API field"))
-}
-/// # Errors
-fn field_value(field: &str, agent: &Agent, pod: &Value, ns: &str) -> Result<String> {
-    if field == "metadata.namespace" {
-        return Ok(ns.into());
-    }
-    if field == "spec.nodeName" {
-        return Ok(agent.name.clone());
-    }
-    metadata_field(field, pod)
-}
-/// # Errors
-fn downward_value(agent: &Agent, pod: &Value, ns: &str, source: &Value) -> Result<String> {
-    let field = field_path(source)?;
-    field_value(field, agent, pod, ns)
+fn downward_value(pod: &Value, fields: &FieldContext<'_>, source: &Value) -> Result<String> {
+    let field = downward::field_path(source)?;
+    downward::field_value(field, pod, fields)
 }
 fn key_ref_kind(source: &Value) -> (&Value, &'static str) {
     if source.at("secretKeyRef").is_null() {
@@ -494,6 +462,7 @@ async fn value_source(
     agent: &Agent,
     pod: &Value,
     context: (&str, InputScope<'_>),
+    fields: &FieldContext<'_>,
     source: &Value,
 ) -> Result<Option<String>> {
     pod::fields(source, &["configMapKeyRef", "secretKeyRef", "fieldRef"])?;
@@ -508,7 +477,7 @@ async fn value_source(
     if source.at("fieldRef").is_null() {
         key_ref_value(agent, context, source).await
     } else {
-        downward_value(agent, pod, context.0, source).map(Some)
+        downward_value(pod, fields, source).map(Some)
     }
 }
 fn ambiguous_env_value(e: &Value) -> bool {
@@ -538,24 +507,26 @@ async fn entry_value(
     agent: &Agent,
     pod: &Value,
     context: (&str, InputScope<'_>),
+    fields: &FieldContext<'_>,
     vars: &BTreeMap<String, String>,
     e: &Value,
 ) -> Result<Option<String>> {
     if e.at("valueFrom").is_null() {
         return Ok(Some(expand(e.at("value").as_str().unwrap_or(""), vars)));
     }
-    value_source(agent, pod, context, e.at("valueFrom")).await
+    value_source(agent, pod, context, fields, e.at("valueFrom")).await
 }
 /// # Errors
 async fn env_entry(
     agent: &Agent,
     pod: &Value,
     context: (&str, InputScope<'_>),
+    fields: &FieldContext<'_>,
     vars: &BTreeMap<String, String>,
     e: &Value,
 ) -> Result<Option<(String, String)>> {
     let name = env_entry_name(e)?;
-    let Some(value) = entry_value(agent, pod, context, vars, e).await? else {
+    let Some(value) = entry_value(agent, pod, context, fields, vars, e).await? else {
         return Ok(None);
     };
     let value = check_env_nul(value)?;
@@ -603,23 +574,31 @@ async fn env_entries(
     agent: &Agent,
     pod: &Value,
     context: (&str, InputScope<'_>),
+    fields: &FieldContext<'_>,
     entries: &Value,
     vars: &mut BTreeMap<String, String>,
 ) -> Result<()> {
     for e in entries.as_array().into_iter().flatten() {
-        if let Some((name, value)) = env_entry(agent, pod, context, vars, e).await? {
+        if let Some((name, value)) = env_entry(agent, pod, context, fields, vars, e).await? {
             vars.insert(name, value);
         }
     }
     Ok(())
 }
 /// # Errors
-pub(super) async fn env(agent: &Agent, p: &Value, c: &Value) -> Result<Vec<KeyValue>> {
+pub(super) async fn env(
+    agent: &Agent,
+    p: &Value,
+    c: &Value,
+    pod_ip: &str,
+    host_ip: &str,
+) -> Result<Vec<KeyValue>> {
     let scope_key = input_scope(p)?;
     let context = env_context(p, &scope_key)?;
+    let fields = FieldContext::new(context.0, &agent.name, pod_ip, host_ip);
     let mut vars = BTreeMap::new();
     env_from_sources(agent, context, c.at("envFrom"), &mut vars).await?;
-    env_entries(agent, p, context, c.at("env"), &mut vars).await?;
+    env_entries(agent, p, context, &fields, c.at("env"), &mut vars).await?;
     inject_kubernetes_service_env(p, &mut vars);
     Ok(vars
         .into_iter()
@@ -820,7 +799,7 @@ mod tests {
     fn env_map(agent: &crate::Agent, pod: &Value, container: &Value) -> BTreeMap<String, String> {
         let vars = tokio::runtime::Runtime::new()
             .unwrap()
-            .block_on(env(agent, pod, container))
+            .block_on(env(agent, pod, container, "10.42.0.10", "192.0.2.2"))
             .unwrap();
         vars.into_iter().map(|kv| (kv.key, kv.value)).collect()
     }
@@ -873,6 +852,46 @@ mod tests {
         let vars = env_map(&agent, &pod, &partial);
         assert_env(&vars, "KUBERNETES_SERVICE_HOST", "10.43.0.1");
         assert_env(&vars, "KUBERNETES_SERVICE_PORT", "9443");
+    }
+
+    /// # Panics
+    /// Panics when fieldRef labels, annotations, or runtime IPs resolve wrongly.
+    #[test]
+    fn environment_field_refs_cover_labels_annotations_and_runtime_ips() {
+        let (_dir, agent) = env_agent();
+        let pod = serde_json::json!({
+            "metadata": {
+                "namespace": "default", "name": "p", "uid": "uid-1",
+                "labels": {"app": "web"}, "annotations": {"k": "note"}
+            },
+            "spec": {"serviceAccountName": "runner"}
+        });
+        let container = serde_json::json!({"env": [
+            {"name":"SA","valueFrom":{"fieldRef":{"fieldPath":"spec.serviceAccountName"}}},
+            {"name":"LABEL","valueFrom":{"fieldRef":{"fieldPath":"metadata.labels['app']"}}},
+            {"name":"MISSING_LABEL","valueFrom":{"fieldRef":{"fieldPath":"metadata.labels['missing']"}}},
+            {"name":"ANNOTATION","valueFrom":{"fieldRef":{"fieldPath":"metadata.annotations['k']"}}},
+            {"name":"POD_IP","valueFrom":{"fieldRef":{"fieldPath":"status.podIP"}}},
+            {"name":"POD_IPS","valueFrom":{"fieldRef":{"fieldPath":"status.podIPs"}}},
+            {"name":"HOST_IP","valueFrom":{"fieldRef":{"fieldPath":"status.hostIP"}}},
+            {"name":"HOST_IPS","valueFrom":{"fieldRef":{"fieldPath":"status.hostIPs"}}}
+        ]});
+        let vars = env_map(&agent, &pod, &container);
+        assert_env(&vars, "SA", "runner");
+        assert_env(&vars, "LABEL", "web");
+        assert_env(&vars, "MISSING_LABEL", "");
+        assert_env(&vars, "ANNOTATION", "note");
+        assert_env(&vars, "POD_IP", "10.42.0.10");
+        assert_env(&vars, "POD_IPS", "10.42.0.10");
+        assert_env(&vars, "HOST_IP", "192.0.2.2");
+        assert_env(&vars, "HOST_IPS", "192.0.2.2");
+        let malformed = serde_json::json!({"env": [
+            {"name":"BAD","valueFrom":{"fieldRef":{"fieldPath":"metadata.labels[app]"}}}
+        ]});
+        assert!(tokio::runtime::Runtime::new()
+            .unwrap()
+            .block_on(env(&agent, &pod, &malformed, "", ""))
+            .is_err());
     }
 
     #[test]
