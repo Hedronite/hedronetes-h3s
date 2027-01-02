@@ -200,7 +200,7 @@ fn insert_merged_or_fresh(
 }
 
 /// # Errors
-/// Returns 422/413 when merging a single map entry fails.
+/// Returns 422/413 when merging or replacing a single map entry fails.
 fn merge_map_field(
     result: &mut Map<String, Value>,
     key: &str,
@@ -210,6 +210,18 @@ fn merge_map_field(
 ) -> Result<()> {
     if value.is_null() {
         result.remove(key);
+        return Ok(());
+    }
+    let child = field(ctx.schema, key);
+    if strategy(child, "replace") {
+        let replaced = merge(
+            Value::Null,
+            value,
+            child,
+            ctx.depth.saturating_add(1),
+            budget,
+        )?;
+        result.insert(key.to_owned(), replaced);
         return Ok(());
     }
     let old = result.remove(key).unwrap_or(Value::Null);

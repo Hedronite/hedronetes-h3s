@@ -12,6 +12,7 @@ use k8s_openapi::api::{
     discovery::v1::EndpointSlice,
     networking::v1::{IPAddress, Ingress, IngressClass, NetworkPolicy, ServiceCIDR},
     node::v1::RuntimeClass,
+    policy::v1::PodDisruptionBudget,
     rbac::v1::{ClusterRole, ClusterRoleBinding, Role, RoleBinding},
     storage::v1::StorageClass,
 };
@@ -325,6 +326,14 @@ pub(crate) const RESOURCES: &[Resource] = &[
         namespaced: false,
         convert: convert::<IPAddress>,
     },
+    Resource {
+        group: "policy",
+        version: "v1",
+        plural: "poddisruptionbudgets",
+        kind: "PodDisruptionBudget",
+        namespaced: true,
+        convert: convert::<PodDisruptionBudget>,
+    },
 ];
 impl Resource {
     pub fn valid_name(&self, name: &str) -> bool {
@@ -359,12 +368,20 @@ impl Resource {
                 | "Ingress"
                 | "CertificateSigningRequest"
                 | "ServiceCIDR"
+                | "PodDisruptionBudget"
         )
     }
     pub fn has_generation(&self) -> bool {
         matches!(
             self.kind,
-            "Pod" | "Deployment" | "ReplicaSet" | "DaemonSet" | "StatefulSet" | "Job" | "CronJob"
+            "Pod"
+                | "Deployment"
+                | "ReplicaSet"
+                | "DaemonSet"
+                | "StatefulSet"
+                | "Job"
+                | "CronJob"
+                | "PodDisruptionBudget"
         )
     }
     pub(crate) fn has_scale(&self) -> bool {

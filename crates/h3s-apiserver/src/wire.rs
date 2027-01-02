@@ -67,6 +67,7 @@ const EXTENDED_PROTOBUF_GROUPS: &[(&str, &str)] = &[
     ("storage.k8s.io/v1", "storage"),
     ("networking.k8s.io/v1", "networking"),
     ("certificates.k8s.io/v1", "certificates"),
+    ("policy/v1", "policy"),
 ];
 fn group_for_version_extended(version: &str) -> Option<&'static str> {
     EXTENDED_PROTOBUF_GROUPS
@@ -185,6 +186,7 @@ fn supported_message(kind: &str, version: &str) -> bool {
     matches!(
         (kind, version),
         ("Binding", "v1")
+            | ("Eviction", "policy/v1")
             | ("TokenRequest" | "TokenReview", "authentication.k8s.io/v1")
             | (
                 "SubjectAccessReview" | "SelfSubjectAccessReview" | "LocalSubjectAccessReview",
@@ -573,6 +575,7 @@ mod tests {
             ("storage.k8s.io/v1", Some("storage")),
             ("networking.k8s.io/v1", Some("networking")),
             ("certificates.k8s.io/v1", Some("certificates")),
+            ("policy/v1", Some("policy")),
             ("example.com/v1", None),
         ] {
             assert_eq!(group_for_version(version), group, "{version}");
@@ -637,6 +640,111 @@ mod tests {
         assert_eq!(
             class.pointer("/provisioner"),
             Some(&json!("h3s.io/local-path"))
+        );
+    }
+
+    /// # Panics
+    /// Panics when the pinned PDB descriptor is unavailable.
+    fn web_pdb_message() -> DynamicMessage {
+        let mut amount = dynamic("k8s.io.apimachinery.pkg.util.intstr.IntOrString")
+            .expect("IntOrString descriptor");
+        amount.set_field_by_name("type", Pb::I64(1));
+        amount.set_field_by_name("strVal", Pb::String("25%".into()));
+        let mut spec =
+            dynamic("k8s.io.api.policy.v1.PodDisruptionBudgetSpec").expect("PDB spec descriptor");
+        spec.set_field_by_name("minAvailable", Pb::Message(amount));
+        let mut metadata =
+            dynamic("k8s.io.apimachinery.pkg.apis.meta.v1.ObjectMeta").expect("metadata");
+        metadata.set_field_by_name("name", Pb::String("web-pdb".into()));
+        let mut pdb = dynamic("k8s.io.api.policy.v1.PodDisruptionBudget").expect("PDB descriptor");
+        pdb.set_field_by_name("metadata", Pb::Message(metadata));
+        pdb.set_field_by_name("spec", Pb::Message(spec));
+        pdb
+    }
+
+    #[test]
+    /// # Panics
+    /// Panics when a policy/v1 PodDisruptionBudget envelope fails to round-trip.
+    fn protobuf_pod_disruption_budget_round_trip() {
+        assert!(
+            supported_message("PodDisruptionBudget", "policy/v1"),
+            "policy/v1 PDB supported"
+        );
+        let value = decode_grouped("policy/v1", "PodDisruptionBudget", &web_pdb_message());
+        assert_eq!(
+            value.pointer("/apiVersion"),
+            Some(&json!("policy/v1")),
+            "apiVersion"
+        );
+        assert_eq!(
+            value.pointer("/kind"),
+            Some(&json!("PodDisruptionBudget")),
+            "kind"
+        );
+        assert_eq!(
+            value.pointer("/spec/minAvailable"),
+            Some(&json!("25%")),
+            "minAvailable"
+        );
+    }
+
+    #[test]
+    /// # Panics
+    /// Panics when a policy/v1 PodDisruptionBudgetList fails to round-trip.
+    fn protobuf_pod_disruption_budget_list_round_trip() {
+        let mut list = dynamic("k8s.io.api.policy.v1.PodDisruptionBudgetList").expect("PDB list");
+        list.set_field_by_name("items", Pb::List(vec![Pb::Message(web_pdb_message())]));
+        let decoded = protobuf_payload(
+            "k8s.io.api.policy.v1.PodDisruptionBudgetList",
+            &list.encode_to_vec(),
+        )
+        .expect("PDB list decode");
+        assert_eq!(
+            decoded.pointer("/items/0/metadata/name"),
+            Some(&json!("web-pdb")),
+            "list item"
+        );
+        assert_eq!(
+            decoded.pointer("/items/0/spec/minAvailable"),
+            Some(&json!("25%")),
+            "list item spec"
+        );
+    }
+
+    #[test]
+    /// # Panics
+    /// Panics when a policy/v1 Eviction envelope fails to round-trip.
+    fn protobuf_eviction_round_trip() {
+        assert!(
+            supported_message("Eviction", "policy/v1"),
+            "policy/v1 Eviction supported"
+        );
+        let mut metadata =
+            dynamic("k8s.io.apimachinery.pkg.apis.meta.v1.ObjectMeta").expect("metadata");
+        metadata.set_field_by_name("name", Pb::String("web-0".into()));
+        metadata.set_field_by_name("namespace", Pb::String("team-a".into()));
+        let mut options =
+            dynamic("k8s.io.apimachinery.pkg.apis.meta.v1.DeleteOptions").expect("options");
+        options.set_field_by_name("gracePeriodSeconds", Pb::I64(30));
+        let mut eviction = dynamic("k8s.io.api.policy.v1.Eviction").expect("Eviction descriptor");
+        eviction.set_field_by_name("metadata", Pb::Message(metadata));
+        eviction.set_field_by_name("deleteOptions", Pb::Message(options));
+        let value = decode_grouped("policy/v1", "Eviction", &eviction);
+        assert_eq!(
+            value.pointer("/apiVersion"),
+            Some(&json!("policy/v1")),
+            "apiVersion"
+        );
+        assert_eq!(value.pointer("/kind"), Some(&json!("Eviction")), "kind");
+        assert_eq!(
+            value.pointer("/metadata/name"),
+            Some(&json!("web-0")),
+            "pod name"
+        );
+        assert_eq!(
+            value.pointer("/deleteOptions/gracePeriodSeconds"),
+            Some(&json!(30)),
+            "grace period"
         );
     }
 
