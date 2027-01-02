@@ -6,6 +6,7 @@
 //! containers receive read-only bind mounts. Payloads never enter errors or logs.
 //! Which volumes and mounts are legal is decided by the runtime profile before
 //! any of this runs; here the admitted spec is only parsed and projected.
+use crate::downward::{self, FieldContext};
 use crate::emptydir::{self, EmptyDir};
 use crate::{inputs, invalid, pod, Agent, Result};
 use h3s_certs::private;
@@ -55,6 +56,7 @@ struct PrepareSpec<'a> {
     sources: Vec<Source<'a>>,
     claims: Vec<ClaimVolume>,
     empty_dirs: Vec<EmptyDir>,
+    projections: bool,
     automount: bool,
 }
 struct PreparedPod {
@@ -126,9 +128,14 @@ fn sources(p: &Value) -> Result<Vec<Source<'_>>> {
 }
 
 fn skip_source_volume(volume: &Value) -> bool {
-    !volume["persistentVolumeClaim"].is_null()
-        || !volume["projected"].is_null()
-        || volume.get("emptyDir").is_some_and(|value| !value.is_null())
+    [
+        "persistentVolumeClaim",
+        "projected",
+        "downwardAPI",
+        "emptyDir",
+    ]
+    .iter()
+    .any(|key| volume.get(*key).is_some_and(|value| !value.is_null()))
 }
 
 /// # Errors
@@ -249,50 +256,121 @@ fn optional_field(v: &Value) -> bool {
     v.get("optional") == Some(&Value::Bool(true))
 }
 /// # Errors
-///
-/// Returns an error if token issuance fails or the token path is missing.
+/// Returns an error when two sources project the same path.
+fn merge_payload(out: &mut Payload, files: Payload) -> Result<()> {
+    for (path, file) in files {
+        if out.insert(path, file).is_some() {
+            return Err(invalid("duplicate projected path"));
+        }
+    }
+    Ok(())
+}
+
+/// # Errors
+/// Returns an error when token audience or expiration fields are malformed.
+fn optional_audience(token: &Value) -> Result<Option<&str>> {
+    match token.get("audience") {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(audience)) if !audience.is_empty() => Ok(Some(audience)),
+        Some(_) => Err(invalid("invalid service account token audience")),
+    }
+}
+
+/// # Errors
+/// Returns an error when expirationSeconds is not an integer.
+fn optional_expiration(token: &Value) -> Result<Option<i64>> {
+    match token.get("expirationSeconds") {
+        None | Some(Value::Null) => Ok(None),
+        Some(value) => value
+            .as_i64()
+            .map(Some)
+            .ok_or_else(|| invalid("invalid service account token expiration")),
+    }
+}
+
+fn token_account(p: &Value) -> &str {
+    p.pointer("/spec/serviceAccountName")
+        .and_then(Value::as_str)
+        .filter(|name| !name.is_empty())
+        .unwrap_or("default")
+}
+
+/// # Errors
+/// Returns an error when Pod metadata lacks a name or UID.
+fn token_subject(p: &Value) -> Result<(&str, &str)> {
+    let metadata = p.get("metadata").unwrap_or(&Value::Null);
+    Ok((pod::text(metadata, "name")?, pod::text(metadata, "uid")?))
+}
+
+/// # Errors
+/// Returns an error when token audience or expiration fields are malformed.
+fn token_options(token: &Value) -> Result<(Option<&str>, Option<i64>)> {
+    Ok((optional_audience(token)?, optional_expiration(token)?))
+}
+
+/// # Errors
+/// Returns an error when token fields, subject, or issuance are invalid.
+async fn issue_projected_token(
+    agent: &Agent,
+    p: &Value,
+    ns: &str,
+    token: &Value,
+) -> Result<String> {
+    pod::fields(token, &["path", "audience", "expirationSeconds"])?;
+    let (pod_name, uid) = token_subject(p)?;
+    let (audience, expiration_seconds) = token_options(token)?;
+    let issued = inputs::token_with_options(
+        agent,
+        inputs::TokenRequest {
+            ns,
+            account: token_account(p),
+            pod_name,
+            uid,
+            audience,
+            expiration_seconds,
+        },
+    )
+    .await?;
+    Ok(issued)
+}
+
+/// # Errors
+/// Returns an error when token issuance fails or the token path is missing.
 async fn projected_token(
     agent: &Agent,
     p: &Value,
     ns: &str,
     token: &Value,
+    default_mode: u32,
 ) -> Result<(String, File)> {
-    let account = p
-        .pointer("/spec/serviceAccountName")
-        .and_then(Value::as_str)
-        .unwrap_or("default");
-    let issued = inputs::token(
-        agent,
-        ns,
-        account,
-        pod::text(&p["metadata"], "name")?,
-        pod::text(&p["metadata"], "uid")?,
-    )
-    .await?;
+    let issued = issue_projected_token(agent, p, ns, token).await?;
     Ok((
         pod::text(token, "path")?.to_owned(),
         File {
             bytes: issued.into_bytes(),
-            mode: 0o644,
+            mode: default_mode,
         },
     ))
 }
+
 /// # Errors
-///
-/// Returns an error if ConfigMap input resolution or payload validation fails.
-async fn projected_config_map(
+/// Returns an error if ConfigMap or Secret source loading or validation fails.
+async fn projected_object(
     agent: &Agent,
     ns: &str,
+    kind: &'static str,
     config: &Value,
     scope: inputs::InputScope<'_>,
+    default_mode: u32,
 ) -> Result<Payload> {
+    pod::fields(config, &["name", "items", "optional"])?;
     let name = pod::text(config, "name")?;
     let optional = optional_field(config);
     let data = inputs::data(
         agent,
         inputs::DataSpec {
             namespace: ns,
-            kind: "configmaps",
+            kind,
             name,
             scope,
             optional,
@@ -303,63 +381,267 @@ async fn projected_config_map(
     let projected = Source {
         name: "",
         object: name,
-        kind: "configmaps",
+        kind,
         spec: config,
         optional,
-        mode: mode(config.get("defaultMode").unwrap_or(&Value::Null), 0o644)?,
+        mode: default_mode,
     };
     payload(&projected, data)
 }
-fn projected_downward_api(ns: &str) -> (String, File) {
-    (
-        "namespace".into(),
-        File {
-            bytes: ns.as_bytes().to_vec(),
-            mode: 0o644,
-        },
-    )
+
+/// # Errors
+/// Returns an error when a downward API item is malformed or unsupported.
+fn validate_downward_item(item: &Value) -> Result<()> {
+    pod::fields(item, &["path", "fieldRef", "resourceFieldRef", "mode"])?;
+    if item
+        .get("resourceFieldRef")
+        .is_some_and(|value| !value.is_null())
+    {
+        return Err(invalid("resourceFieldRef is unsupported"));
+    }
+    Ok(())
+}
+
+/// # Errors
+/// Returns an error when a downward API field or mode is invalid.
+fn downward_file(
+    item: &Value,
+    pod: &Value,
+    fields: &FieldContext<'_>,
+    default_mode: u32,
+) -> Result<File> {
+    let field = downward::field_path(item)?;
+    let value = downward::field_value(field, pod, fields)?;
+    let file_mode = mode(item.get("mode").unwrap_or(&Value::Null), default_mode)?;
+    Ok(File {
+        bytes: value.into_bytes(),
+        mode: file_mode,
+    })
+}
+
+/// # Errors
+/// Returns an error when a downward API item path, field, or mode is invalid.
+fn downward_item(
+    item: &Value,
+    pod: &Value,
+    fields: &FieldContext<'_>,
+    default_mode: u32,
+) -> Result<(String, File)> {
+    validate_downward_item(item)?;
+    let file = downward_file(item, pod, fields, default_mode)?;
+    Ok((pod::text(item, "path")?.to_owned(), file))
+}
+
+/// # Errors
+/// Returns an error when a downward API item projects a duplicate path.
+fn insert_downward_file(out: &mut Payload, path: String, file: File) -> Result<()> {
+    if out.insert(path, file).is_some() {
+        return Err(invalid("duplicate downward API item path"));
+    }
+    Ok(())
+}
+
+/// # Errors
+/// Returns an error when projected paths or total size exceed limits.
+fn finish_payload(files: Payload) -> Result<Payload> {
+    validate_payload(&files)?;
+    Ok(files)
+}
+
+/// # Errors
+/// Returns an error when downward API item fields or paths are invalid.
+fn downward_payload(
+    pod: &Value,
+    items: &Value,
+    fields: &FieldContext<'_>,
+    default_mode: u32,
+) -> Result<Payload> {
+    let mut out = Payload::new();
+    for item in array(items)? {
+        let (path, file) = downward_item(item, pod, fields, default_mode)?;
+        insert_downward_file(&mut out, path, file)?;
+    }
+    finish_payload(out)
+}
+
+/// # Errors
+/// Returns an error when downward API items or selectors are invalid.
+fn projected_downward(
+    pod: &Value,
+    source: &Value,
+    fields: &FieldContext<'_>,
+    default_mode: u32,
+) -> Result<Payload> {
+    pod::fields(source, &["items"])?;
+    let items = source.get("items").unwrap_or(&Value::Null);
+    downward_payload(pod, items, fields, default_mode)
+}
+
+enum ProjectedSource<'a> {
+    Config(&'a Value),
+    Secret(&'a Value),
+    Downward(&'a Value),
+    Token(&'a Value),
+}
+
+/// # Errors
+/// Returns an error when a projected source contains unsupported fields.
+fn validate_projected_source(source: &Value) -> Result<()> {
+    pod::fields(
+        source,
+        &["configMap", "secret", "downwardAPI", "serviceAccountToken"],
+    )?;
+    Ok(())
+}
+
+/// # Errors
+/// Returns an error when no projected source was selected.
+fn select_projected_source<'a>(
+    config: Option<&'a Value>,
+    secret: Option<&'a Value>,
+    downward: Option<&'a Value>,
+    token: Option<&'a Value>,
+) -> Result<ProjectedSource<'a>> {
+    if let Some(value) = config {
+        return Ok(ProjectedSource::Config(value));
+    }
+    if let Some(value) = secret {
+        return Ok(ProjectedSource::Secret(value));
+    }
+    if let Some(value) = downward {
+        return Ok(ProjectedSource::Downward(value));
+    }
+    token
+        .map(ProjectedSource::Token)
+        .ok_or_else(|| invalid("projected source must have exactly one type"))
+}
+
+/// # Errors
+/// Returns an error when a projected source has zero or multiple source kinds.
+fn projected_source_kind(source: &Value) -> Result<ProjectedSource<'_>> {
+    let config = source.get("configMap").filter(|value| !value.is_null());
+    let secret = source.get("secret").filter(|value| !value.is_null());
+    let downward = source.get("downwardAPI").filter(|value| !value.is_null());
+    let token = source
+        .get("serviceAccountToken")
+        .filter(|value| !value.is_null());
+    if [config, secret, downward, token].iter().flatten().count() != 1 {
+        return Err(invalid("projected source must have exactly one type"));
+    }
+    select_projected_source(config, secret, downward, token)
 }
 /// # Errors
-///
-/// Returns an error if the projected source is unsupported or fails to load.
+/// Returns an error when the projected source is invalid or fails to load.
 async fn projected_source(
     agent: &Agent,
     p: &Value,
-    ns: &str,
     source: &Value,
     scope: inputs::InputScope<'_>,
+    fields: &FieldContext<'_>,
+    default_mode: u32,
 ) -> Result<Payload> {
-    if let Some(token) = source.get("serviceAccountToken").filter(|v| !v.is_null()) {
-        let (path, file) = projected_token(agent, p, ns, token).await?;
-        return Ok(Payload::from([(path, file)]));
-    }
-    if let Some(config) = source.get("configMap").filter(|v| !v.is_null()) {
-        return projected_config_map(agent, ns, config, scope).await;
-    }
-    if source.get("downwardAPI").is_some_and(|v| !v.is_null()) {
-        let (path, file) = projected_downward_api(ns);
-        return Ok(Payload::from([(path, file)]));
-    }
-    Err(invalid("unsupported projected volume source"))
+    validate_projected_source(source)?;
+    let kind = projected_source_kind(source)?;
+    render_projected_source(kind, agent, p, scope, fields, default_mode).await
 }
-/// A projected volume whose sources are the bound token, the cluster CA and the
-/// namespace the API injects for `automountServiceAccountToken`.
+
 /// # Errors
-async fn projected_files(
+/// Returns an error when projected token issuance fails.
+async fn projected_token_payload(
     agent: &Agent,
     p: &Value,
     ns: &str,
-    volume: &Value,
+    token: &Value,
+    default_mode: u32,
+) -> Result<Payload> {
+    let (path, file) = projected_token(agent, p, ns, token, default_mode).await?;
+    Ok(Payload::from([(path, file)]))
+}
+
+/// # Errors
+/// Returns an error when the selected projected source fails to load.
+async fn render_projected_source(
+    kind: ProjectedSource<'_>,
+    agent: &Agent,
+    p: &Value,
     scope: inputs::InputScope<'_>,
+    fields: &FieldContext<'_>,
+    default_mode: u32,
+) -> Result<Payload> {
+    match kind {
+        ProjectedSource::Config(config) => {
+            projected_object(
+                agent,
+                fields.namespace(),
+                "configmaps",
+                config,
+                scope,
+                default_mode,
+            )
+            .await
+        }
+        ProjectedSource::Secret(secret) => {
+            projected_object(
+                agent,
+                fields.namespace(),
+                "secrets",
+                secret,
+                scope,
+                default_mode,
+            )
+            .await
+        }
+        ProjectedSource::Downward(downward) => {
+            projected_downward(p, downward, fields, default_mode)
+        }
+        ProjectedSource::Token(token) => {
+            projected_token_payload(agent, p, fields.namespace(), token, default_mode).await
+        }
+    }
+}
+
+/// # Errors
+/// Returns an error when projected volume metadata is invalid.
+fn projected_default_mode(projected: &Value) -> Result<u32> {
+    pod::fields(projected, &["defaultMode", "sources"])?;
+    mode(projected.get("defaultMode").unwrap_or(&Value::Null), 0o644)
+}
+
+/// # Errors
+/// Returns an error when any projected source fails to load or paths conflict.
+async fn projected_sources(
+    agent: &Agent,
+    p: &Value,
+    sources: &[Value],
+    scope: inputs::InputScope<'_>,
+    fields: &FieldContext<'_>,
+    default_mode: u32,
 ) -> Result<Payload> {
     let mut files = Payload::new();
-    for source in array(&volume["projected"]["sources"])? {
-        files.extend(projected_source(agent, p, ns, source, scope).await?);
+    for source in sources {
+        let rendered = projected_source(agent, p, source, scope, fields, default_mode).await?;
+        merge_payload(&mut files, rendered)?;
     }
+    validate_payload(&files)?;
     Ok(files)
 }
+
 /// # Errors
-///
+/// Returns an error when any projected source fails to load or paths conflict.
+async fn projected_files(
+    agent: &Agent,
+    p: &Value,
+    volume: &Value,
+    scope: inputs::InputScope<'_>,
+    fields: &FieldContext<'_>,
+) -> Result<Payload> {
+    let projected = volume.get("projected").unwrap_or(&Value::Null);
+    let default_mode = projected_default_mode(projected)?;
+    let sources = array(projected.get("sources").unwrap_or(&Value::Null))?;
+    projected_sources(agent, p, sources, scope, fields, default_mode).await
+}
+
+/// # Errors
 /// Returns an error if fetching or validating any ConfigMap/Secret source fails.
 async fn fetch_sources(
     agent: &Agent,
@@ -388,43 +670,81 @@ async fn fetch_sources(
     }
     Ok(out)
 }
+
 /// # Errors
-///
-/// Returns an error if any projected volume cannot be resolved.
-/// # Errors
-///
-/// Returns an error if the projected volume name is missing or source loading fails.
-async fn fetch_one_projected(
+/// Returns an error if the projected volume name or sources fail to resolve.
+async fn fetch_projected_volume(
     agent: &Agent,
     p: &Value,
-    ns: &str,
     volume: &Value,
     scope: inputs::InputScope<'_>,
-) -> Result<Option<ItemRef>> {
-    if volume.get("projected").is_none_or(Value::is_null) {
-        return Ok(None);
-    }
-    let files = projected_files(agent, p, ns, volume, scope).await?;
-    Ok(Some(ItemRef {
+    fields: &FieldContext<'_>,
+) -> Result<ItemRef> {
+    let files = projected_files(agent, p, volume, scope, fields).await?;
+    Ok(ItemRef {
         name: pod::text(volume, "name")?.to_owned(),
         files,
-    }))
+    })
 }
+
 /// # Errors
-async fn fetch_projected(
+/// Returns an error if the downwardAPI volume metadata or items are invalid.
+fn fetch_downward_volume(
+    p: &Value,
+    volume: &Value,
+    source: &Value,
+    fields: &FieldContext<'_>,
+) -> Result<ItemRef> {
+    pod::fields(source, &["defaultMode", "items"])?;
+    let default_mode = mode(source.get("defaultMode").unwrap_or(&Value::Null), 0o644)?;
+    let items = source.get("items").unwrap_or(&Value::Null);
+    let files = downward_payload(p, items, fields, default_mode)?;
+    Ok(ItemRef {
+        name: pod::text(volume, "name")?.to_owned(),
+        files,
+    })
+}
+
+/// # Errors
+/// Returns an error if any projected or downwardAPI volume cannot be resolved.
+async fn fetch_one_projection(
     agent: &Agent,
     p: &Value,
-    ns: &str,
+    volume: &Value,
     scope: inputs::InputScope<'_>,
+    fields: &FieldContext<'_>,
+) -> Result<Option<ItemRef>> {
+    if volume
+        .get("projected")
+        .is_some_and(|value| !value.is_null())
+    {
+        return fetch_projected_volume(agent, p, volume, scope, fields)
+            .await
+            .map(Some);
+    }
+    let Some(source) = volume.get("downwardAPI").filter(|value| !value.is_null()) else {
+        return Ok(None);
+    };
+    fetch_downward_volume(p, volume, source, fields).map(Some)
+}
+
+/// # Errors
+/// Returns an error if any projected or downwardAPI volume cannot be resolved.
+async fn fetch_projections(
+    agent: &Agent,
+    p: &Value,
+    scope: inputs::InputScope<'_>,
+    fields: &FieldContext<'_>,
 ) -> Result<Vec<ItemRef>> {
     let mut out = vec![];
-    for volume in array(&p["spec"]["volumes"])? {
-        if let Some(item) = fetch_one_projected(agent, p, ns, volume, scope).await? {
+    for volume in array(p.pointer("/spec/volumes").unwrap_or(&Value::Null))? {
+        if let Some(item) = fetch_one_projection(agent, p, volume, scope, fields).await? {
             out.push(item);
         }
     }
     Ok(out)
 }
+
 /// # Errors
 ///
 /// Returns an error if any claim path cannot be resolved or escapes the local-path root.
@@ -520,11 +840,23 @@ async fn fetch_account(
 /// # Errors
 ///
 /// Returns an error if volume or claim specifications are malformed.
+fn has_projection_volume(p: &Value) -> Result<bool> {
+    for volume in array(p.pointer("/spec/volumes").unwrap_or(&Value::Null))? {
+        if ["projected", "downwardAPI"]
+            .iter()
+            .any(|key| volume.get(*key).is_some_and(|value| !value.is_null()))
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
 fn parse_prepare_spec(p: &Value) -> Result<PrepareSpec<'_>> {
     Ok(PrepareSpec {
         sources: sources(p)?,
         claims: claim_volumes(p)?,
         empty_dirs: emptydir::parse(p)?,
+        projections: has_projection_volume(p)?,
         automount: p.pointer("/spec/automountServiceAccountToken") == Some(&Value::Bool(true)),
     })
 }
@@ -532,6 +864,7 @@ fn spec_is_empty(spec: &PrepareSpec<'_>) -> bool {
     spec.sources.is_empty()
         && spec.claims.is_empty()
         && spec.empty_dirs.is_empty()
+        && !spec.projections
         && !spec.automount
 }
 /// # Errors
@@ -546,9 +879,10 @@ async fn fetch_volume_items(
     sources: &[Source<'_>],
     ns: &str,
     scope: inputs::InputScope<'_>,
+    fields: &FieldContext<'_>,
 ) -> Result<Vec<ItemRef>> {
     let mut prepared = fetch_sources(agent, sources, ns, scope).await?;
-    prepared.extend(fetch_projected(agent, p, ns, scope).await?);
+    prepared.extend(fetch_projections(agent, p, scope, fields).await?);
     Ok(prepared)
 }
 /// # Errors
@@ -566,11 +900,12 @@ async fn fetch_prepared(
     p: &Value,
     pod_root: &Path,
     spec: &PrepareSpec<'_>,
+    fields: &FieldContext<'_>,
 ) -> Result<PreparedPod> {
     let (ns, scope_key, pod_uid) = pod_ns_and_scope(p)?;
     let scope = inputs::InputScope::new(&scope_key, &pod_uid);
     // Resolve all required inputs before mutating any mounted payload.
-    let prepared = fetch_volume_items(agent, p, &spec.sources, ns, scope).await?;
+    let prepared = fetch_volume_items(agent, p, &spec.sources, ns, scope, fields).await?;
     let account = fetch_account(agent, p, pod_root, ns, spec.automount).await?;
     let claim_paths = fetch_claims(agent, &spec.claims, ns, scope).await?;
     Ok(PreparedPod {
@@ -589,13 +924,48 @@ async fn run_materialize(pod_root: PathBuf, data: PreparedPod) -> Result<()> {
         .map_err(std::io::Error::other)?
 }
 /// # Errors
-pub async fn prepare(agent: &Agent, p: &Value, pod_root: &Path) -> Result<()> {
+pub(crate) async fn prepare(
+    agent: &Agent,
+    p: &Value,
+    pod_root: &Path,
+    pod_ip: &str,
+    host_ip: &str,
+) -> Result<()> {
     let spec = parse_prepare_spec(p)?;
     if spec_is_empty(&spec) {
         return Ok(());
     }
-    let data = fetch_prepared(agent, p, pod_root, &spec).await?;
+    let ns = pod::text(p.get("metadata").unwrap_or(&Value::Null), "namespace")?;
+    let fields = FieldContext::new(ns, &agent.name, pod_ip, host_ip);
+    let data = fetch_prepared(agent, p, pod_root, &spec, &fields).await?;
     run_materialize(pod_root.to_owned(), data).await
+}
+
+/// Re-renders projected and downwardAPI volumes with fresh runtime IPs.
+///
+/// # Errors
+/// Returns an error if projection inputs cannot be resolved or written.
+pub(crate) async fn refresh(
+    agent: &Agent,
+    p: &Value,
+    pod_root: &Path,
+    pod_ip: &str,
+    host_ip: &str,
+) -> Result<()> {
+    let (ns, scope_key, pod_uid) = pod_ns_and_scope(p)?;
+    let scope = inputs::InputScope::new(&scope_key, &pod_uid);
+    let fields = FieldContext::new(ns, &agent.name, pod_ip, host_ip);
+    let items = fetch_projections(agent, p, scope, &fields).await?;
+    if items.is_empty() {
+        return Ok(());
+    }
+    let root = pod_root.join("volumes");
+    tokio::task::spawn_blocking(move || -> Result<()> {
+        private::directory(&root)?;
+        write_all_projections(&root, &items, None)
+    })
+    .await
+    .map_err(std::io::Error::other)?
 }
 
 fn empty_dir_only(data: &PreparedPod) -> bool {
@@ -1396,6 +1766,9 @@ pub fn cleanup(pod_root: &Path) -> Result<()> {
 mod tests {
     use super::*;
     use serde_json::json;
+    fn field_ctx(ns: &str) -> FieldContext<'_> {
+        FieldContext::new(ns, "worker", "10.0.0.10", "192.0.2.2")
+    }
     fn fixture() -> Value {
         json!({"metadata":{"name":"web","namespace":"team-a","uid":"3e17c2c0-49e2-4f2b-a917-89da3f986647"},"spec":{"volumes":[
             {"name":"config","configMap":{"name":"settings","defaultMode":292,"items":[{"key":"mode","path":"nested/mode","mode":256}]}},
@@ -1595,20 +1968,32 @@ mod tests {
         assert!(projected_files(
             &agent,
             &pod,
-            "default",
             &volume,
-            inputs::InputScope::new("scope", "uid")
+            inputs::InputScope::new("scope", "uid"),
+            &field_ctx("default")
         )
         .await
         .is_err());
         let bad = json!({"metadata":{"name":"p","namespace":"default","uid":"u"},"spec":{"volumes":[{"name":"x","configMap":{}}]}});
-        assert!(prepare(&agent, &bad, &dir.path().join("pod"))
-            .await
-            .is_err());
+        assert!(prepare(
+            &agent,
+            &bad,
+            &dir.path().join("pod"),
+            "10.0.0.10",
+            "192.0.2.2"
+        )
+        .await
+        .is_err());
         let empty = json!({"metadata":{"name":"p","namespace":"default","uid":"u"},"spec":{}});
-        prepare(&agent, &empty, &dir.path().join("empty"))
-            .await
-            .unwrap();
+        prepare(
+            &agent,
+            &empty,
+            &dir.path().join("empty"),
+            "10.0.0.10",
+            "192.0.2.2",
+        )
+        .await
+        .unwrap();
     }
     /// # Panics
     #[test]
@@ -1723,11 +2108,6 @@ mod tests {
         });
         let dup_c = dup.pointer("/spec/containers/0").unwrap();
         assert_eq!(mounts(&dup, dup_c, dir.path()).unwrap().len(), 1);
-        let (k, f) = projected_downward_api("ns");
-        assert_eq!(
-            (k.as_str(), f.bytes.as_slice()),
-            ("namespace", b"ns".as_slice())
-        );
     }
     /// # Panics
     #[test]
@@ -1755,21 +2135,45 @@ mod tests {
         let n = stream.read(&mut buf).await.unwrap_or(0);
         let req = String::from_utf8_lossy(buf.get(..n).unwrap_or(&[]));
         let path = req.split_whitespace().nth(1).unwrap_or("");
-        let body = match path {
-            p if p.contains("/configmaps/") => r#"{"data":{"k":"v"}}"#,
-            p if p.ends_with("/token") => r#"{"status":{"token":"tok-1"}}"#,
-            p if p.contains("/persistentvolumeclaims/") => r#"{"spec":{"volumeName":"pv1"}}"#,
-            p if p.contains("/persistentvolumes/pv1") => {
-                r#"{"spec":{"local":{"path":"/var/lib/hedronetes/local-path/ns_bad"}}}"#
-            }
-            _ => r#"{"data":{}}"#,
+        let (status, body) = if path.contains("/missing-") {
+            (
+                "404 Not Found",
+                r#"{"apiVersion":"v1","kind":"Status","message":"not found"}"#,
+            )
+        } else {
+            let body = match path {
+                p if p.contains("/configmaps/") => r#"{"data":{"k":"v"}}"#,
+                p if p.contains("/secrets/") => r#"{"data":{"s":"c2VjcmV0"}}"#,
+                p if p.ends_with("/token") => r#"{"status":{"token":"tok-1"}}"#,
+                p if p.contains("/persistentvolumeclaims/") => r#"{"spec":{"volumeName":"pv1"}}"#,
+                p if p.contains("/persistentvolumes/pv1") => {
+                    r#"{"spec":{"local":{"path":"/var/lib/hedronetes/local-path/ns_bad"}}}"#
+                }
+                _ => r#"{"data":{}}"#,
+            };
+            ("200 OK", body)
         };
         let resp = format!(
-            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
-            body.len(),
-            body
+            "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+            body.len()
         );
         drop(stream.write_all(resp.as_bytes()).await);
+    }
+    /// # Panics
+    /// Panics when the mock API listener or test agent cannot start.
+    async fn mock_agent() -> (tempfile::TempDir, Agent) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                mock_api_reply(&mut stream).await;
+            }
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let client = reqwest::Client::builder().build().unwrap();
+        let url = format!("http://{addr}");
+        let agent = crate::test_agent(dir.path(), Some(&url), client).unwrap();
+        (dir, agent)
     }
     /// # Panics
     #[test]
@@ -1814,7 +2218,14 @@ mod tests {
             }
         });
         let spec = parse_prepare_spec(&pod).unwrap();
-        let err = fetch_prepared(&agent, &pod, &dir.path().join("pod"), &spec).await;
+        let err = fetch_prepared(
+            &agent,
+            &pod,
+            &dir.path().join("pod"),
+            &spec,
+            &field_ctx("ns"),
+        )
+        .await;
         assert!(err.is_ok());
         let data = err.unwrap();
         assert_eq!(data.prepared.len(), 2);
@@ -1870,7 +2281,7 @@ mod tests {
             outcome.is_err() || cfg!(target_os = "linux"),
             "projection mount or platform result"
         );
-        assert!(prepare(&agent, &pod, &dir.path().join("pod2"))
+        assert!(prepare(&agent, &pod, &dir.path().join("pod2"), "", "")
             .await
             .is_err());
         srv.abort();
@@ -1918,6 +2329,7 @@ mod tests {
             sources: vec![],
             claims: vec![],
             empty_dirs: vec![],
+            projections: false,
             automount: true,
         };
         assert!(!spec_is_empty(&only_auto));
@@ -1929,9 +2341,18 @@ mod tests {
                 sub_path: None,
             }],
             empty_dirs: vec![],
+            projections: false,
             automount: false,
         };
         assert!(!spec_is_empty(&only_claim));
+        let only_projection = PrepareSpec {
+            sources: vec![],
+            claims: vec![],
+            empty_dirs: vec![],
+            projections: true,
+            automount: false,
+        };
+        assert!(!spec_is_empty(&only_projection));
     }
     #[cfg(target_os = "linux")]
     /// # Panics
@@ -2201,7 +2622,9 @@ mod tests {
             "metadata": {"name": "p", "namespace": "default", "uid": "uid-1"},
             "spec": {"volumes": [{"name": "scratch", "emptyDir": {}}]}
         });
-        prepare(&agent, &pod, &pod_root).await.expect("prepare");
+        prepare(&agent, &pod, &pod_root, "10.0.0.10", "192.0.2.2")
+            .await
+            .expect("prepare");
         let volume = pod_root.join("emptydir").join("scratch");
         assert_eq!(
             fs::metadata(&volume).expect("volume").permissions().mode() & 0o777,
@@ -2212,6 +2635,226 @@ mod tests {
         cleanup(&pod_root).expect("cleanup");
         assert!(!pod_root.join("emptydir").exists(), "emptydir removed");
         assert!(!volume.exists(), "volume dir removed");
+    }
+
+    /// # Panics
+    /// Panics when projected token helper parsing drifts.
+    #[test]
+    fn projected_token_helpers_extract_identity_and_options() {
+        let pod = json!({
+            "metadata": {"name": "pod-a", "uid": "uid-1"},
+            "spec": {"serviceAccountName": "runner"}
+        });
+        assert_eq!(token_account(&pod), "runner");
+        assert_eq!(token_account(&json!({"spec": {}})), "default");
+        assert_eq!(
+            token_account(&json!({"spec": {"serviceAccountName": ""}})),
+            "default"
+        );
+        assert_eq!(token_subject(&pod).unwrap(), ("pod-a", "uid-1"));
+        assert!(token_subject(&json!({"metadata": {}})).is_err());
+        let token = json!({"path": "t", "audience": "aud", "expirationSeconds": 120});
+        assert_eq!(optional_audience(&token).unwrap(), Some("aud"));
+        assert_eq!(optional_audience(&json!({})).unwrap(), None);
+        assert!(optional_audience(&json!({"audience": ""})).is_err());
+        assert!(optional_audience(&json!({"audience": 7})).is_err());
+        assert_eq!(optional_expiration(&token).unwrap(), Some(120));
+        assert_eq!(optional_expiration(&json!({})).unwrap(), None);
+        assert!(optional_expiration(&json!({"expirationSeconds": "bad"})).is_err());
+        assert_eq!(token_options(&token).unwrap(), (Some("aud"), Some(120)));
+        assert_eq!(token_options(&json!({})).unwrap(), (None, None));
+    }
+
+    /// # Panics
+    /// Panics when a projected file is missing or its bytes/mode differ.
+    fn assert_projected_file(files: &Payload, path: &str, bytes: &[u8], mode: u32) {
+        let file = files.get(path).expect("projected file");
+        assert_eq!((file.bytes.as_slice(), file.mode), (bytes, mode), "{path}");
+    }
+    fn standalone_downward_pod() -> Value {
+        json!({
+            "metadata": {
+                "name": "p", "namespace": "default", "uid": "u",
+                "labels": {"z": "last", "a": "first"},
+                "annotations": {"b": "two", "a": "one"}
+            },
+            "spec": {
+                "volumes": [{"name": "down", "downwardAPI": {
+                    "defaultMode": 416,
+                    "items": [
+                        {"path": "labels", "fieldRef": {"fieldPath": "metadata.labels"}},
+                        {"path": "annotations", "fieldRef": {"fieldPath": "metadata.annotations"}, "mode": 256},
+                        {"path": "ip", "fieldRef": {"fieldPath": "status.podIP"}}
+                    ]
+                }}],
+                "containers": [{"volumeMounts": [{"name": "down", "mountPath": "/down"}]}]
+            }
+        })
+    }
+    fn projected_fixture() -> Value {
+        json!({
+            "metadata": {
+                "name": "p", "namespace": "default", "uid": "u",
+                "labels": {"z": "last", "a": "first"},
+                "annotations": {"b": "two", "a": "one"}
+            },
+            "spec": {
+                "serviceAccountName": "runner",
+                "volumes": [{"name": "proj", "projected": {
+                    "defaultMode": 416,
+                    "sources": [
+                        {"configMap": {"name": "cm", "items": [
+                            {"key": "k", "path": "cm/file", "mode": 256}
+                        ]}},
+                        {"secret": {"name": "sec", "items": [
+                            {"key": "s", "path": "sec/file"}
+                        ]}},
+                        {"configMap": {"name": "missing-cm", "optional": true}},
+                        {"secret": {"name": "missing-sec", "optional": true}},
+                        {"downwardAPI": {"items": [
+                            {"path": "down/labels", "fieldRef": {"fieldPath": "metadata.labels"}},
+                            {"path": "down/annotations", "fieldRef": {"fieldPath": "metadata.annotations"}},
+                            {"path": "down/name", "fieldRef": {"fieldPath": "metadata.name"}},
+                            {"path": "down/ip", "fieldRef": {"fieldPath": "status.podIP"}, "mode": 384}
+                        ]}},
+                        {"serviceAccountToken": {"path": "token", "audience": "aud", "expirationSeconds": 120}}
+                    ]
+                }}],
+                "containers": [{"volumeMounts": [{"name": "proj", "mountPath": "/proj"}]}]
+            }
+        })
+    }
+
+    /// # Panics
+    /// Panics when projected sources merge incorrectly or lose modes/readonly.
+    #[tokio::test]
+    async fn projected_volume_merges_sources_modes_optional_and_readonly() {
+        let (_dir, agent) = mock_agent().await;
+        let pod = projected_fixture();
+        let volume = pod.pointer("/spec/volumes/0").expect("volume");
+        let files = projected_files(
+            &agent,
+            &pod,
+            volume,
+            inputs::InputScope::new("scope", "u"),
+            &field_ctx("default"),
+        )
+        .await
+        .expect("projected files");
+        assert_eq!(files.len(), 7);
+        assert_projected_file(&files, "cm/file", b"v", 0o400);
+        assert_projected_file(&files, "sec/file", b"secret", 0o640);
+        assert_projected_file(&files, "down/labels", b"a=\"first\"\nz=\"last\"\n", 0o640);
+        assert_projected_file(&files, "down/annotations", b"a=\"one\"\nb=\"two\"\n", 0o640);
+        assert_projected_file(&files, "down/name", b"p", 0o640);
+        assert_projected_file(&files, "down/ip", b"10.0.0.10", 0o600);
+        assert_projected_file(&files, "token", b"tok-1", 0o640);
+        let c = pod.pointer("/spec/containers/0").expect("container");
+        let ms = mounts(&pod, c, Path::new("/private/u")).expect("mounts");
+        assert!(ms.first().expect("mount").readonly);
+    }
+
+    /// # Panics
+    /// Panics when duplicate, conflicting, or traversal projected paths pass.
+    #[tokio::test]
+    async fn projected_rejects_duplicate_conflicts_and_traversal() {
+        let dir = tempfile::tempdir().unwrap();
+        let client = reqwest::Client::builder().build().unwrap();
+        let agent = crate::test_agent(dir.path(), None, client).unwrap();
+        let pod = json!({"metadata":{"name":"p","namespace":"default","uid":"u"},"spec":{}});
+        let scope = inputs::InputScope::new("scope", "u");
+        let cases = [
+            json!([
+                {"downwardAPI":{"items":[{"path":"dup","fieldRef":{"fieldPath":"metadata.name"}}]}},
+                {"downwardAPI":{"items":[{"path":"dup","fieldRef":{"fieldPath":"metadata.uid"}}]}}
+            ]),
+            json!([
+                {"downwardAPI":{"items":[{"path":"a","fieldRef":{"fieldPath":"metadata.name"}}]}},
+                {"downwardAPI":{"items":[{"path":"a/b","fieldRef":{"fieldPath":"metadata.uid"}}]}}
+            ]),
+            json!([
+                {"downwardAPI":{"items":[{"path":"../escape","fieldRef":{"fieldPath":"metadata.name"}}]}}
+            ]),
+            json!([{}]),
+            json!([
+                {"configMap":{"name":"cm"},"secret":{"name":"sec"}}
+            ]),
+            json!([{"downwardAPI":{"items":[]},"bogus":true}]),
+        ];
+        for sources in cases {
+            let volume = json!({"projected":{"sources":sources}});
+            assert!(
+                projected_files(&agent, &pod, &volume, scope, &field_ctx("default"))
+                    .await
+                    .is_err()
+            );
+        }
+    }
+
+    /// # Panics
+    /// Panics when standalone downwardAPI rendering, modes, or mount readonly drift.
+    #[test]
+    fn standalone_downward_volume_renders_maps_and_stays_readonly() {
+        let dir = tempfile::tempdir().unwrap();
+        let client = reqwest::Client::builder().build().unwrap();
+        let agent = crate::test_agent(dir.path(), None, client).unwrap();
+        let pod = standalone_downward_pod();
+        let spec = parse_prepare_spec(&pod).expect("spec");
+        assert!(spec.projections);
+        assert!(sources(&pod).expect("sources").is_empty());
+        let data = tokio::runtime::Runtime::new()
+            .unwrap()
+            .block_on(fetch_prepared(
+                &agent,
+                &pod,
+                &dir.path().join("pod"),
+                &spec,
+                &field_ctx("default"),
+            ))
+            .expect("prepared");
+        let item = data.prepared.first().expect("down item");
+        assert_eq!(item.name, "down");
+        assert_projected_file(&item.files, "labels", b"a=\"first\"\nz=\"last\"\n", 0o640);
+        assert_projected_file(&item.files, "annotations", b"a=\"one\"\nb=\"two\"\n", 0o400);
+        assert_projected_file(&item.files, "ip", b"10.0.0.10", 0o640);
+        let c = pod.pointer("/spec/containers/0").expect("container");
+        let ms = mounts(&pod, c, Path::new("/private/u")).expect("mounts");
+        assert!(ms.first().expect("mount").readonly);
+    }
+
+    /// # Panics
+    /// Panics when downward item validation accepts duplicates or resource refs.
+    #[test]
+    fn downward_payload_rejects_duplicates_resource_refs_and_bad_paths() {
+        let pod = projected_fixture();
+        let fields = field_ctx("default");
+        let dup = json!([
+            {"path": "same", "fieldRef": {"fieldPath": "metadata.name"}},
+            {"path": "same", "fieldRef": {"fieldPath": "metadata.uid"}}
+        ]);
+        assert!(downward_payload(&pod, &dup, &fields, 0o644).is_err());
+        let resource = json!([
+            {"path": "cpu", "resourceFieldRef": {"resource": "limits.cpu"}}
+        ]);
+        assert!(downward_payload(&pod, &resource, &fields, 0o644).is_err());
+        let both = json!([{
+            "path": "x",
+            "fieldRef": {"fieldPath": "metadata.name"},
+            "resourceFieldRef": {"resource": "limits.cpu"}
+        }]);
+        assert!(downward_payload(&pod, &both, &fields, 0o644).is_err());
+        let extra = json!([{
+            "path": "x",
+            "fieldRef": {"fieldPath": "metadata.name"},
+            "extra": true
+        }]);
+        assert!(downward_payload(&pod, &extra, &fields, 0o644).is_err());
+        let bad = json!([
+            {"path": "../escape", "fieldRef": {"fieldPath": "metadata.name"}}
+        ]);
+        assert!(downward_payload(&pod, &bad, &fields, 0o644).is_err());
+        let missing = json!([{"path": "name"}]);
+        assert!(downward_payload(&pod, &missing, &fields, 0o644).is_err());
     }
 
     /// # Panics

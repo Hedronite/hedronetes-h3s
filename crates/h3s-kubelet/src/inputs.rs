@@ -198,19 +198,48 @@ pub(super) async fn claim(
     fetch_claim_path(agent, ns, claim, &key, scope).await
 }
 
+const TOKEN_DEFAULT_EXPIRATION: i64 = 3607;
+const TOKEN_MIN_EXPIRATION: i64 = 600;
+const TOKEN_MAX_EXPIRATION: i64 = 1_000_000_000;
+
+/// A bound ServiceAccount token request subject and optional overrides.
+pub(super) struct TokenRequest<'a> {
+    pub(super) ns: &'a str,
+    pub(super) account: &'a str,
+    pub(super) pod_name: &'a str,
+    pub(super) uid: &'a str,
+    pub(super) audience: Option<&'a str>,
+    pub(super) expiration_seconds: Option<i64>,
+}
+
+fn effective_audience<'a>(agent: &'a Agent, request: &TokenRequest<'a>) -> Option<&'a str> {
+    request.audience.or(agent.token_audience.as_deref())
+}
+
+fn effective_expiration(expiration: Option<i64>) -> i64 {
+    expiration
+        .unwrap_or(TOKEN_DEFAULT_EXPIRATION)
+        .clamp(TOKEN_MIN_EXPIRATION, TOKEN_MAX_EXPIRATION)
+}
+
 /// Build a TokenRequest body; omitted audiences let Kubernetes/GKE use its
 /// cluster default issuer audience.
-fn token_request_body(agent: &Agent, pod_name: &str, uid: &str) -> Value {
-    let bound =
-        serde_json::json!({"apiVersion": "v1", "kind": "Pod", "name": pod_name, "uid": uid});
-    let spec = match &agent.token_audience {
+fn token_request_body(agent: &Agent, request: &TokenRequest<'_>) -> Value {
+    let bound = serde_json::json!({
+        "apiVersion": "v1",
+        "kind": "Pod",
+        "name": request.pod_name,
+        "uid": request.uid,
+    });
+    let expiration = effective_expiration(request.expiration_seconds);
+    let spec = match effective_audience(agent, request) {
         Some(audience) => serde_json::json!({
             "audiences": [audience],
-            "expirationSeconds": 3607,
+            "expirationSeconds": expiration,
             "boundObjectRef": bound,
         }),
         None => serde_json::json!({
-            "expirationSeconds": 3607,
+            "expirationSeconds": expiration,
             "boundObjectRef": bound,
         }),
     };
@@ -219,6 +248,72 @@ fn token_request_body(agent: &Agent, pod_name: &str, uid: &str) -> Value {
         "kind": "TokenRequest",
         "spec": spec,
     })
+}
+
+/// # Errors
+/// Returns an error when the subject namespace, account, Pod name, or UID is invalid.
+fn validate_token_subject(request: &TokenRequest<'_>) -> Result<()> {
+    if [request.ns, request.account, request.pod_name]
+        .iter()
+        .any(|v| !pod::safe_component(v))
+        || request.uid.is_empty()
+    {
+        Err(invalid("invalid token subject"))
+    } else {
+        Ok(())
+    }
+}
+
+fn token_cache_key(agent: &Agent, request: &TokenRequest<'_>) -> String {
+    format!(
+        "{}:{}:{}:{}:{:?}:{:?}:{}",
+        request.ns,
+        request.account,
+        request.pod_name,
+        request.uid,
+        agent.token_audience,
+        request.audience,
+        effective_expiration(request.expiration_seconds)
+    )
+}
+
+/// # Errors
+/// Returns an error when the API token response status is not successful.
+fn ensure_token_success(code: u16) -> Result<()> {
+    if matches!(code, 200 | 201) {
+        Ok(())
+    } else {
+        Err(crate::Error::Status(code))
+    }
+}
+
+/// # Errors
+/// Returns an error when the API response omits a non-empty token.
+fn token_from_response(v: &Value) -> Result<String> {
+    v.at("status")
+        .at("token")
+        .as_str()
+        .filter(|token| !token.is_empty())
+        .map(str::to_owned)
+        .ok_or_else(|| invalid("the API returned no token"))
+}
+
+/// # Errors
+/// Returns an error when token minting fails or returns no token.
+async fn request_token(agent: &Agent, request: &TokenRequest<'_>) -> Result<String> {
+    let body = token_request_body(agent, request);
+    let (code, v) = agent
+        .request(
+            Method::POST,
+            &format!(
+                "api/v1/namespaces/{}/serviceaccounts/{}/token",
+                request.ns, request.account
+            ),
+            Some(body),
+        )
+        .await?;
+    ensure_token_success(code)?;
+    token_from_response(&v)
 }
 
 /// A bound token for this Pod, minted through the API as the node identity.
@@ -230,36 +325,30 @@ pub(super) async fn token(
     pod_name: &str,
     uid: &str,
 ) -> Result<String> {
-    if [ns, account, pod_name]
-        .iter()
-        .any(|v| !pod::safe_component(v))
-        || uid.is_empty()
-    {
-        return Err(invalid("invalid token subject"));
-    }
-    let key = format!("{ns}:{account}:{pod_name}:{uid}:{:?}", agent.token_audience);
+    token_with_options(
+        agent,
+        TokenRequest {
+            ns,
+            account,
+            pod_name,
+            uid,
+            audience: None,
+            expiration_seconds: None,
+        },
+    )
+    .await
+}
+
+/// A bound token honoring an optional projected audience and expiration.
+/// # Errors
+pub(super) async fn token_with_options(agent: &Agent, request: TokenRequest<'_>) -> Result<String> {
+    validate_token_subject(&request)?;
+    let key = token_cache_key(agent, &request);
     if let Some(token) = agent.cached_token(&key, crate::TOKEN_CACHE_TTL) {
         return Ok(token);
     }
-    let body = token_request_body(agent, pod_name, uid);
-    let (code, v) = agent
-        .request(
-            Method::POST,
-            &format!("api/v1/namespaces/{ns}/serviceaccounts/{account}/token"),
-            Some(body),
-        )
-        .await?;
-    if !matches!(code, 200 | 201) {
-        return Err(crate::Error::Status(code));
-    }
-    let token = v
-        .at("status")
-        .at("token")
-        .as_str()
-        .filter(|t| !t.is_empty())
-        .map(str::to_owned)
-        .ok_or_else(|| invalid("the API returned no token"))?;
-    agent.store_token(uid, key, token.clone());
+    let token = request_token(agent, &request).await?;
+    agent.store_token(request.uid, key, token.clone());
     Ok(token)
 }
 /// # Errors
@@ -706,7 +795,15 @@ mod tests {
             .build()
             .unwrap();
         let mut agent = crate::test_agent(dir.path(), None, client).unwrap();
-        let body = token_request_body(&agent, "pod-a", "uid-1");
+        let request = TokenRequest {
+            ns: "default",
+            account: "default",
+            pod_name: "pod-a",
+            uid: "uid-1",
+            audience: None,
+            expiration_seconds: None,
+        };
+        let body = token_request_body(&agent, &request);
         assert!(
             body.pointer("/spec/audiences").is_none(),
             "omitted default audience: {body}"
@@ -722,12 +819,108 @@ mod tests {
             Some("v1")
         );
         agent.token_audience = Some("https://issuer.example/cluster".into());
-        let body = token_request_body(&agent, "pod-a", "uid-1");
+        let body = token_request_body(&agent, &request);
         assert_eq!(
             body.pointer("/spec/audiences"),
             Some(&serde_json::json!(["https://issuer.example/cluster"]))
         );
     }
+    /// # Panics
+    /// Panics when token subject validation accepts invalid namespaces or UIDs.
+    #[test]
+    fn token_subject_validation_checks_all_parts() {
+        let good = TokenRequest {
+            ns: "default",
+            account: "default",
+            pod_name: "pod-a",
+            uid: "uid-1",
+            audience: None,
+            expiration_seconds: None,
+        };
+        assert!(validate_token_subject(&good).is_ok());
+        let bad_ns = TokenRequest {
+            ns: "bad/ns",
+            ..good
+        };
+        assert!(validate_token_subject(&bad_ns).is_err());
+        let empty_uid = TokenRequest {
+            ns: "default",
+            account: "default",
+            pod_name: "pod-a",
+            uid: "",
+            audience: None,
+            expiration_seconds: None,
+        };
+        assert!(validate_token_subject(&empty_uid).is_err());
+    }
+
+    /// # Panics
+    /// Panics when token cache keys ignore audience or clamped expiration.
+    #[test]
+    fn token_cache_key_includes_audience_and_bounds() {
+        let dir = tempfile::tempdir().unwrap();
+        let client = reqwest::Client::builder().build().unwrap();
+        let mut agent = crate::test_agent(dir.path(), None, client).unwrap();
+        let good = TokenRequest {
+            ns: "default",
+            account: "default",
+            pod_name: "pod-a",
+            uid: "uid-1",
+            audience: None,
+            expiration_seconds: None,
+        };
+        assert_eq!(
+            token_cache_key(&agent, &good),
+            "default:default:pod-a:uid-1:None:None:3607"
+        );
+        agent.token_audience = Some("cluster".into());
+        let custom = TokenRequest {
+            audience: Some("custom"),
+            expiration_seconds: Some(10),
+            ..good
+        };
+        assert_ne!(
+            token_cache_key(&agent, &good),
+            token_cache_key(&agent, &custom)
+        );
+        assert!(token_cache_key(&agent, &custom).contains("Some(\"custom\"):600"));
+    }
+
+    /// # Panics
+    /// Panics when projected token audience overrides or expiration clamps drift.
+    #[test]
+    fn token_request_body_honors_projected_overrides_and_bounds() {
+        let dir = tempfile::tempdir().unwrap();
+        let client = reqwest::Client::builder().build().unwrap();
+        let agent = crate::test_agent(dir.path(), None, client).unwrap();
+        let request = TokenRequest {
+            ns: "default",
+            account: "default",
+            pod_name: "pod-a",
+            uid: "uid-1",
+            audience: Some("custom-aud"),
+            expiration_seconds: Some(10),
+        };
+        let body = token_request_body(&agent, &request);
+        assert_eq!(
+            body.pointer("/spec/audiences"),
+            Some(&serde_json::json!(["custom-aud"]))
+        );
+        assert_eq!(
+            body.pointer("/spec/expirationSeconds"),
+            Some(&serde_json::json!(600))
+        );
+        let request = TokenRequest {
+            expiration_seconds: Some(2_000_000_000),
+            ..request
+        };
+        let body = token_request_body(&agent, &request);
+        assert_eq!(
+            body.pointer("/spec/expirationSeconds"),
+            Some(&serde_json::json!(1_000_000_000))
+        );
+    }
+
     #[test]
     /// # Panics
     fn cache_and_validation_helpers_cover_success_and_failure() {

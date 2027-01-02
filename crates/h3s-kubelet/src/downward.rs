@@ -24,6 +24,10 @@ impl<'a> FieldContext<'a> {
             host_ip,
         }
     }
+
+    pub(crate) const fn namespace(&self) -> &'a str {
+        self.namespace
+    }
 }
 
 /// # Errors
@@ -37,6 +41,9 @@ pub(crate) fn field_path(source: &Value) -> Result<&str> {
 /// # Errors
 /// Returns an error for malformed selectors or unsupported field paths.
 pub(crate) fn field_value(field: &str, pod: &Value, ctx: &FieldContext<'_>) -> Result<String> {
+    if let Some(lines) = metadata_map_field(field, pod) {
+        return Ok(lines);
+    }
     if let Some((kind, key)) = metadata_selector(field)? {
         return Ok(metadata_selected(pod, kind, key));
     }
@@ -47,6 +54,46 @@ pub(crate) fn field_value(field: &str, pod: &Value, ctx: &FieldContext<'_>) -> R
         return value;
     }
     status_field(field, pod, ctx).unwrap_or_else(|| Err(invalid("unsupported downward API field")))
+}
+
+fn metadata_map_field(field: &str, pod: &Value) -> Option<String> {
+    match field {
+        "metadata.labels" => Some(metadata_map_lines(pod, "labels")),
+        "metadata.annotations" => Some(metadata_map_lines(pod, "annotations")),
+        _ => None,
+    }
+}
+
+fn metadata_map_lines(pod: &Value, kind: &str) -> String {
+    let Some(values) = pod
+        .get("metadata")
+        .and_then(|metadata| metadata.get(kind))
+        .and_then(Value::as_object)
+    else {
+        return String::new();
+    };
+    let mut entries: Vec<_> = values
+        .iter()
+        .filter_map(|(key, value)| value.as_str().map(|value| (key.as_str(), value)))
+        .collect();
+    entries.sort_by_key(|(key, _)| *key);
+    let mut out = String::new();
+    for (key, value) in entries {
+        out.push_str(key);
+        out.push_str("=\"");
+        out.push_str(&escape_downward(value));
+        out.push_str("\"\n");
+    }
+    out
+}
+
+fn escape_downward(value: &str) -> String {
+    value
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace('\n', "\\n")
+        .replace('\r', "\\r")
+        .replace('\t', "\\t")
 }
 
 /// # Errors
@@ -157,6 +204,7 @@ mod tests {
     fn resolves_metadata_spec_and_status_fields() {
         let pod = sample_pod();
         let ctx = FieldContext::new("team-a", "worker-1", "10.42.0.10", "192.0.2.2");
+        assert_eq!(ctx.namespace(), "team-a");
         let expect = [
             ("metadata.name", "pod-a"),
             ("metadata.namespace", "team-a"),
@@ -175,6 +223,32 @@ mod tests {
         for (field, expected) in expect {
             assert_eq!(field_value(field, &pod, &ctx).unwrap(), expected, "{field}");
         }
+    }
+
+    /// # Panics
+    /// Panics when whole-map labels/annotations rendering is unsorted or unescaped.
+    #[test]
+    fn formats_sorted_label_and_annotation_maps() {
+        let mut pod = sample_pod();
+        if let Some(meta) = pod.get_mut("metadata").and_then(Value::as_object_mut) {
+            meta.insert("labels".into(), json!({"z": "last", "a": "quote\"slash\\"}));
+            meta.insert("annotations".into(), json!({"b": "two", "a": "one"}));
+        }
+        let ctx = FieldContext::new("team-a", "worker-1", "", "");
+        assert_eq!(
+            field_value("metadata.labels", &pod, &ctx).unwrap(),
+            "a=\"quote\\\"slash\\\\\"\nz=\"last\"\n"
+        );
+        assert_eq!(
+            field_value("metadata.annotations", &pod, &ctx).unwrap(),
+            "a=\"one\"\nb=\"two\"\n"
+        );
+        if let Some(meta) = pod.get_mut("metadata").and_then(Value::as_object_mut) {
+            meta.remove("labels");
+            meta.remove("annotations");
+        }
+        assert_eq!(field_value("metadata.labels", &pod, &ctx).unwrap(), "");
+        assert_eq!(field_value("metadata.annotations", &pod, &ctx).unwrap(), "");
     }
 
     /// # Panics
@@ -200,7 +274,7 @@ mod tests {
         );
         let ctx = FieldContext::new("team-a", "worker-1", "", "");
         for bad in [
-            "metadata.labels",
+            "metadata.labels[",
             "metadata.labels[app]",
             "metadata.labels[\"app\"]",
             "metadata.labels['app'",
