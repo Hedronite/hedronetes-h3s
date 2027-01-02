@@ -297,7 +297,7 @@ fn stage_memory(path: &Path, size: u64) -> Result<()> {
         if memory_mounted(path)? {
             return Ok(());
         }
-        return mount_tmpfs(path, size);
+        mount_tmpfs(path, size)
     }
     #[cfg(not(target_os = "linux"))]
     {
@@ -317,7 +317,7 @@ fn mount_tmpfs(path: &Path, size: u64) -> Result<()> {
         let options = CString::new(tmpfs_options(size)).map_err(std::io::Error::other)?;
         // SAFETY: all strings are NUL-terminated and remain live for mount;
         // path is an agent-owned real directory below the Pod root.
-        return check_syscall(unsafe {
+        check_syscall(unsafe {
             libc::mount(
                 c"h3s-emptydir".as_ptr(),
                 target.as_ptr(),
@@ -325,7 +325,7 @@ fn mount_tmpfs(path: &Path, size: u64) -> Result<()> {
                 mount_flags(),
                 options.as_ptr().cast(),
             )
-        });
+        })
     }
     #[cfg(not(target_os = "linux"))]
     {
@@ -396,7 +396,7 @@ fn unmount_tmpfs(path: &Path) -> Result<()> {
         use std::{ffi::CString, os::unix::ffi::OsStrExt};
         let target = CString::new(path.as_os_str().as_bytes()).map_err(std::io::Error::other)?;
         // SAFETY: verified agent-owned tmpfs, with a live NUL-terminated path.
-        return check_syscall(unsafe { libc::umount2(target.as_ptr(), 0) });
+        check_syscall(unsafe { libc::umount2(target.as_ptr(), 0) })
     }
     #[cfg(not(target_os = "linux"))]
     {
