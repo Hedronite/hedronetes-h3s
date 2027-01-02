@@ -698,6 +698,395 @@ fn eviction_propagation_policy(value: Option<&Value>) -> Result<Option<String>, 
     }
 }
 
+/// Returns whether a PodDisruptionBudget selector matches the supplied Pod labels.
+///
+/// A null or absent selector matches no Pods, an empty selector matches every
+/// Pod, and an invalid selector is treated as non-matching.
+pub fn matches_selector(spec: &Value, pod_labels: &Value) -> bool {
+    let Some(selector) = field(spec, "selector").filter(|value| value.is_object()) else {
+        return false;
+    };
+    if validate_selector_fields(selector).is_err() {
+        return false;
+    }
+    selector_matches(selector, pod_labels)
+}
+
+fn selector_matches(selector: &Value, labels: &Value) -> bool {
+    let labels_ok = match field(selector, "matchLabels") {
+        Some(value) => labels_match(value, labels),
+        None => true,
+    };
+    labels_ok
+        && match field(selector, "matchExpressions") {
+            Some(value) => expressions_match(value, labels),
+            None => true,
+        }
+}
+
+fn labels_match(required: &Value, labels: &Value) -> bool {
+    let Some(required) = required.as_object() else {
+        return false;
+    };
+    required
+        .iter()
+        .all(|(key, wanted)| label_matches(labels, key, wanted))
+}
+
+fn label_matches(labels: &Value, key: &str, wanted: &Value) -> bool {
+    wanted
+        .as_str()
+        .is_some_and(|wanted| label_value(labels, key) == Some(wanted))
+}
+
+fn label_value<'a>(labels: &'a Value, key: &str) -> Option<&'a str> {
+    labels.get(key).and_then(Value::as_str)
+}
+
+fn expressions_match(expressions: &Value, labels: &Value) -> bool {
+    let Some(list) = expressions.as_array() else {
+        return false;
+    };
+    list.iter()
+        .all(|expression| expression_matches(expression, labels))
+}
+
+fn expression_matches(expression: &Value, labels: &Value) -> bool {
+    let Some(object) = expression.as_object() else {
+        return false;
+    };
+    let key = object.get("key").and_then(Value::as_str).unwrap_or("");
+    let operator = object.get("operator").and_then(Value::as_str).unwrap_or("");
+    operator_matches(operator, label_value(labels, key), object.get("values"))
+}
+
+fn operator_matches(operator: &str, current: Option<&str>, values: Option<&Value>) -> bool {
+    match operator {
+        "Exists" => current.is_some(),
+        "DoesNotExist" => current.is_none(),
+        "In" => in_values(values, current),
+        "NotIn" => !in_values(values, current),
+        _ => false,
+    }
+}
+
+fn in_values(values: Option<&Value>, current: Option<&str>) -> bool {
+    let Some(current) = current else {
+        return false;
+    };
+    values
+        .and_then(Value::as_array)
+        .is_some_and(|list| list.iter().any(|entry| entry.as_str() == Some(current)))
+}
+
+/// Returns whether a Pod is in a terminal `Succeeded` or `Failed` phase.
+pub fn is_terminal_pod(pod: &Value) -> bool {
+    matches!(
+        pod.pointer("/status/phase").and_then(Value::as_str),
+        Some("Succeeded" | "Failed")
+    )
+}
+
+/// Returns whether a Pod has a `Ready=True` condition.
+pub fn is_pod_ready(pod: &Value) -> bool {
+    pod.pointer("/status/conditions")
+        .and_then(Value::as_array)
+        .is_some_and(|conditions| {
+            conditions.iter().any(|condition| {
+                condition.get("type").and_then(Value::as_str) == Some("Ready")
+                    && condition.get("status").and_then(Value::as_str) == Some("True")
+            })
+        })
+}
+
+/// Returns whether a Pod still needs PDB checks before eviction.
+///
+/// Terminal and already-deleting Pods bypass PDB checks.
+pub fn pod_needs_pdb_check(pod: &Value) -> bool {
+    !is_terminal_pod(pod) && !is_deleting_pod(pod)
+}
+
+fn is_deleting_pod(pod: &Value) -> bool {
+    pod.pointer("/metadata/deletionTimestamp")
+        .and_then(Value::as_str)
+        .is_some_and(|timestamp| !timestamp.is_empty())
+}
+
+/// Computes the desired healthy Pod count for a PDB spec.
+///
+/// Percentages are rounded up for both `minAvailable` and `maxUnavailable`,
+/// and a spec with neither budget protects every expected Pod.
+pub fn desired_healthy(spec: &Value, expected_pods: i64) -> i64 {
+    let expected = expected_pods.max(0);
+    if let Some(value) = field(spec, "maxUnavailable") {
+        let unavailable = scaled_budget(value, expected).unwrap_or(0);
+        return expected.saturating_sub(unavailable).max(0);
+    }
+    if let Some(value) = field(spec, "minAvailable") {
+        return scaled_budget(value, expected).unwrap_or(expected);
+    }
+    expected
+}
+
+fn scaled_budget(value: &Value, expected: i64) -> Option<i64> {
+    if let Some(amount) = value.as_i64() {
+        return (amount >= 0).then_some(amount);
+    }
+    let digits = value.as_str()?.strip_suffix('%')?;
+    let Ok(percent) = digits.parse::<u32>() else {
+        return None;
+    };
+    if percent > 100 {
+        return None;
+    }
+    let percent = i64::from(percent);
+    Some(expected.saturating_mul(percent).saturating_add(99) / 100)
+}
+
+/// A denied Pod eviction with Kubernetes Status details.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EvictionDenial {
+    code: u16,
+    reason: &'static str,
+    message: String,
+    cause: Option<String>,
+}
+
+impl EvictionDenial {
+    /// Returns the HTTP status code for this denial.
+    pub fn code(&self) -> u16 {
+        self.code
+    }
+
+    /// Returns the Kubernetes Status reason.
+    pub fn reason(&self) -> &'static str {
+        self.reason
+    }
+
+    /// Returns the human-readable denial message.
+    pub fn message(&self) -> &str {
+        &self.message
+    }
+
+    /// Returns the optional `DisruptionBudget` cause message.
+    pub fn cause(&self) -> Option<&str> {
+        self.cause.as_deref()
+    }
+}
+
+/// Result of checking a Pod eviction against matching PDBs.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EvictionDecision {
+    denial: Option<EvictionDenial>,
+    updated_pdb: Option<Value>,
+}
+
+impl EvictionDecision {
+    /// Returns whether the eviction may proceed.
+    pub fn is_allowed(&self) -> bool {
+        self.denial.is_none()
+    }
+
+    /// Returns the denial when the eviction is blocked.
+    pub fn denial(&self) -> Option<&EvictionDenial> {
+        self.denial.as_ref()
+    }
+
+    /// Returns the PDB with updated status when the eviction consumes budget.
+    pub fn updated_pdb(&self) -> Option<&Value> {
+        self.updated_pdb.as_ref()
+    }
+
+    fn allow(updated_pdb: Option<Value>) -> Self {
+        Self {
+            denial: None,
+            updated_pdb,
+        }
+    }
+
+    fn deny(denial: EvictionDenial) -> Self {
+        Self {
+            denial: Some(denial),
+            updated_pdb: None,
+        }
+    }
+}
+
+const EVICTION_DENIED: &str = "Cannot evict pod as it would violate the pod's disruption budget.";
+const MULTIPLE_PDBS: &str =
+    "This pod has more than one PodDisruptionBudget, which the eviction subresource does not support.";
+
+/// Checks whether a Pod eviction is allowed by any matching PDBs.
+///
+/// `now` is an RFC 3339 timestamp recorded in `status.disruptedPods`.
+pub fn check_eviction(pdbs: &[Value], pod: &Value, now: &str) -> EvictionDecision {
+    if !pod_needs_pdb_check(pod) {
+        return EvictionDecision::allow(None);
+    }
+    let labels = pod
+        .get("metadata")
+        .and_then(|metadata| metadata.get("labels"))
+        .unwrap_or(&Value::Null);
+    let mut matching = pdbs
+        .iter()
+        .filter(|pdb| matches_selector(pdb.get("spec").unwrap_or(&Value::Null), labels));
+    let Some(pdb) = matching.next() else {
+        return EvictionDecision::allow(None);
+    };
+    if matching.next().is_some() {
+        return EvictionDecision::deny(multiple_pdb_denial());
+    }
+    check_matching_pdb(pdb, pod, now)
+}
+
+fn check_matching_pdb(pdb: &Value, pod: &Value, now: &str) -> EvictionDecision {
+    let status = pdb.get("status").unwrap_or(&Value::Null);
+    let name = pdb
+        .pointer("/metadata/name")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let observed = status_i64(status, "observedGeneration");
+    let generation = pdb
+        .pointer("/metadata/generation")
+        .and_then(Value::as_i64)
+        .unwrap_or(0);
+    if observed < generation {
+        return EvictionDecision::deny(processing_denial(name));
+    }
+    if is_pod_ready(pod) {
+        return check_healthy_pod(pdb, pod, status, name, now);
+    }
+    check_unhealthy_pod(pdb, status, name)
+}
+
+fn check_unhealthy_pod(pdb: &Value, status: &Value, name: &str) -> EvictionDecision {
+    let spec = pdb.get("spec").unwrap_or(&Value::Null);
+    let always =
+        field(spec, "unhealthyPodEvictionPolicy").and_then(Value::as_str) == Some("AlwaysAllow");
+    let desired = status_i64(status, "desiredHealthy");
+    let current = status_i64(status, "currentHealthy");
+    if always || (current >= desired && desired > 0) {
+        return EvictionDecision::allow(None);
+    }
+    EvictionDecision::deny(budget_denial(name, desired, current))
+}
+
+fn check_healthy_pod(
+    pdb: &Value,
+    pod: &Value,
+    status: &Value,
+    name: &str,
+    now: &str,
+) -> EvictionDecision {
+    let allowed = status_i64(status, "disruptionsAllowed");
+    if allowed <= 0 {
+        let desired = status_i64(status, "desiredHealthy");
+        let current = status_i64(status, "currentHealthy");
+        return EvictionDecision::deny(budget_denial(name, desired, current));
+    }
+    let pod_name = pod
+        .pointer("/metadata/name")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    EvictionDecision::allow(Some(updated_pdb(pdb, pod_name, allowed - 1, now)))
+}
+
+fn status_i64(status: &Value, name: &str) -> i64 {
+    status.get(name).and_then(Value::as_i64).unwrap_or(0)
+}
+
+fn multiple_pdb_denial() -> EvictionDenial {
+    EvictionDenial {
+        code: 500,
+        reason: "InternalError",
+        message: MULTIPLE_PDBS.to_owned(),
+        cause: None,
+    }
+}
+
+fn processing_denial(name: &str) -> EvictionDenial {
+    let cause = format!("The disruption budget {name} is still being processed by the controller.");
+    EvictionDenial {
+        code: 429,
+        reason: "TooManyRequests",
+        message: format!("{EVICTION_DENIED} {cause}"),
+        cause: Some(cause),
+    }
+}
+
+fn budget_denial(name: &str, desired: i64, current: i64) -> EvictionDenial {
+    EvictionDenial {
+        code: 429,
+        reason: "TooManyRequests",
+        message: EVICTION_DENIED.to_owned(),
+        cause: Some(format!(
+            "The disruption budget {name} needs {desired} healthy pods and has {current} currently"
+        )),
+    }
+}
+
+fn updated_pdb(pdb: &Value, pod_name: &str, allowed: i64, now: &str) -> Value {
+    let mut status = pdb
+        .get("status")
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+    status.insert("disruptionsAllowed".to_owned(), Value::from(allowed));
+    let mut disrupted = status
+        .get("disruptedPods")
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+    disrupted.insert(pod_name.to_owned(), Value::String(now.to_owned()));
+    status.insert("disruptedPods".to_owned(), Value::Object(disrupted));
+    if allowed == 0 {
+        update_disruption_condition(&mut status, now);
+    }
+    let mut updated = pdb.clone();
+    if let Some(object) = updated.as_object_mut() {
+        object.insert("status".to_owned(), Value::Object(status));
+    }
+    updated
+}
+
+fn update_disruption_condition(status: &mut serde_json::Map<String, Value>, now: &str) {
+    let mut conditions = status
+        .get("conditions")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let existing_index = conditions.iter().position(|condition| {
+        condition.get("type").and_then(Value::as_str) == Some("DisruptionAllowed")
+    });
+    let last_transition = existing_index
+        .and_then(|index| conditions.get(index))
+        .filter(|condition| condition.get("status").and_then(Value::as_str) == Some("False"))
+        .and_then(|condition| condition.get("lastTransitionTime").and_then(Value::as_str))
+        .filter(|time| !time.is_empty())
+        .unwrap_or(now)
+        .to_owned();
+    let observed = status
+        .get("observedGeneration")
+        .and_then(Value::as_i64)
+        .unwrap_or(0);
+    let condition = serde_json::json!({
+        "type": "DisruptionAllowed",
+        "status": "False",
+        "observedGeneration": observed,
+        "lastTransitionTime": last_transition,
+        "reason": "InsufficientPods",
+        "message": ""
+    });
+    if let Some(index) = existing_index {
+        if let Some(slot) = conditions.get_mut(index) {
+            *slot = condition;
+        }
+    } else {
+        conditions.push(condition);
+    }
+    status.insert("conditions".to_owned(), Value::Array(conditions));
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1237,5 +1626,990 @@ mod tests {
         };
         assert_eq!(none.propagation_policy(), None, "null policy");
         assert!(parse(json!(7)).is_err(), "numeric policy rejected");
+    }
+
+    fn test_pdb(name: &str, spec: Value, status: Value) -> Value {
+        let metadata = json!({"name": name, "namespace": "team-a", "generation": 1});
+        let mut object = serde_json::Map::new();
+        object.insert("apiVersion".into(), json!("policy/v1"));
+        object.insert("kind".into(), json!("PodDisruptionBudget"));
+        object.insert("metadata".into(), metadata);
+        object.insert("spec".into(), spec);
+        object.insert("status".into(), status);
+        Value::Object(object)
+    }
+
+    fn test_pod(name: &str, labels: Value, status: Value) -> Value {
+        let mut metadata = serde_json::Map::new();
+        metadata.insert("name".into(), json!(name));
+        metadata.insert("namespace".into(), json!("team-a"));
+        metadata.insert("labels".into(), labels);
+        let mut object = serde_json::Map::new();
+        object.insert("apiVersion".into(), json!("v1"));
+        object.insert("kind".into(), json!("Pod"));
+        object.insert("metadata".into(), Value::Object(metadata));
+        object.insert("status".into(), status);
+        Value::Object(object)
+    }
+
+    fn set_path(value: &mut Value, path: &[&str], replacement: Value) {
+        let Some((last, parents)) = path.split_last() else {
+            return;
+        };
+        let mut current = value;
+        for parent in parents {
+            let Some(object) = current.as_object_mut() else {
+                return;
+            };
+            current = object.entry((*parent).to_owned()).or_insert(Value::Null);
+        }
+        if let Some(object) = current.as_object_mut() {
+            object.insert((*last).to_owned(), replacement);
+        }
+    }
+
+    fn running_ready() -> Value {
+        json!({
+            "phase": "Running",
+            "conditions": [
+                {"type": "Ready", "status": "True", "lastTransitionTime": "2026-01-01T00:00:00Z"}
+            ]
+        })
+    }
+
+    fn running_unready() -> Value {
+        json!({
+            "phase": "Running",
+            "conditions": [
+                {"type": "Ready", "status": "False", "lastTransitionTime": "2026-01-01T00:00:00Z"}
+            ]
+        })
+    }
+
+    fn pdb_counters(desired: i64, current: i64, allowed: i64) -> Value {
+        json!({
+            "observedGeneration": 1,
+            "desiredHealthy": desired,
+            "currentHealthy": current,
+            "disruptionsAllowed": allowed,
+            "expectedPods": current
+        })
+    }
+
+    /// # Panics
+    /// Panics when absent or empty PDB selectors match incorrectly.
+    #[test]
+    fn pdb_selector_matching_handles_missing_and_empty_selectors() {
+        let labels = json!({"app": "web"});
+        assert!(
+            !matches_selector(&json!({}), &labels),
+            "absent selector matches none"
+        );
+        assert!(
+            !matches_selector(&json!({"selector": null}), &labels),
+            "null selector matches none"
+        );
+        assert!(
+            !matches_selector(&Value::Null, &labels),
+            "null spec matches none"
+        );
+        assert!(
+            !matches_selector(&json!({"selector": "app=web"}), &labels),
+            "non-object selector matches none"
+        );
+        let empty = json!({"selector": {}});
+        assert!(matches_selector(&empty, &labels), "empty selector matches");
+        assert!(
+            matches_selector(&empty, &json!({})),
+            "empty selector matches empty labels"
+        );
+        assert!(
+            matches_selector(&empty, &Value::Null),
+            "empty selector matches null labels"
+        );
+        let null_fields = json!({"selector": {"matchLabels": null, "matchExpressions": null}});
+        assert!(
+            matches_selector(&null_fields, &json!({})),
+            "null selector fields match"
+        );
+    }
+
+    /// # Panics
+    /// Panics when matchLabels matching drifts from selector semantics.
+    #[test]
+    fn pdb_selector_matches_labels_and_rejects_bad_shapes() {
+        let selector = json!({"selector": {"matchLabels": {"app": "web", "tier": "front"}}});
+        assert!(
+            matches_selector(
+                &selector,
+                &json!({"app": "web", "tier": "front", "extra": "x"})
+            ),
+            "all matchLabels match"
+        );
+        assert!(
+            !matches_selector(&selector, &json!({"app": "web"})),
+            "missing label fails"
+        );
+        assert!(
+            !matches_selector(&selector, &json!({"app": "api", "tier": "front"})),
+            "wrong label value fails"
+        );
+        assert!(
+            !matches_selector(&selector, &json!("not-a-map")),
+            "non-object labels fail"
+        );
+        let empty = json!({"selector": {"matchLabels": {}}});
+        assert!(
+            matches_selector(&empty, &json!({})),
+            "empty matchLabels matches all"
+        );
+        for invalid in [
+            json!({"selector": {"matchLabels": "bad"}}),
+            json!({"selector": {"matchLabels": {"app": 1}}}),
+            json!({"selector": {"matchLabels": {"": "web"}}}),
+        ] {
+            assert!(
+                !matches_selector(&invalid, &json!({"app": "web"})),
+                "invalid matchLabels ignored: {invalid}"
+            );
+        }
+        assert!(
+            !labels_match(&json!("bad"), &json!({})),
+            "defensive non-object required labels"
+        );
+    }
+
+    /// # Panics
+    /// Panics when In or NotIn matchExpressions match incorrectly.
+    #[test]
+    fn pdb_selector_expression_in_and_not_in() {
+        let labels = json!({"app": "web", "tier": "front"});
+        let cases = [
+            (
+                json!({"key": "app", "operator": "In", "values": ["web", "api"]}),
+                true,
+            ),
+            (
+                json!({"key": "app", "operator": "In", "values": ["api"]}),
+                false,
+            ),
+            (
+                json!({"key": "missing", "operator": "In", "values": ["web"]}),
+                false,
+            ),
+            (
+                json!({"key": "app", "operator": "NotIn", "values": ["api"]}),
+                true,
+            ),
+            (
+                json!({"key": "app", "operator": "NotIn", "values": ["web"]}),
+                false,
+            ),
+            (
+                json!({"key": "missing", "operator": "NotIn", "values": ["web"]}),
+                true,
+            ),
+        ];
+        assert_expression_cases(&labels, &cases);
+    }
+
+    /// # Panics
+    /// Panics when expression selector matching drifts.
+    fn assert_expression_cases(labels: &Value, cases: &[(Value, bool)]) {
+        for (expression, expected) in cases {
+            let selector = json!({"selector": {"matchExpressions": [expression.clone()]}});
+            assert_eq!(
+                matches_selector(&selector, labels),
+                *expected,
+                "expression {expression}"
+            );
+        }
+    }
+
+    /// # Panics
+    /// Panics when Exists or composed matchExpressions selectors drift.
+    #[test]
+    fn pdb_selector_expression_exists_and_composition() {
+        let labels = json!({"app": "web", "tier": "front"});
+        let cases = [
+            (json!({"key": "app", "operator": "Exists"}), true),
+            (json!({"key": "missing", "operator": "Exists"}), false),
+            (json!({"key": "missing", "operator": "DoesNotExist"}), true),
+            (json!({"key": "app", "operator": "DoesNotExist"}), false),
+            (
+                json!({"key": "missing", "operator": "DoesNotExist", "values": null}),
+                true,
+            ),
+        ];
+        assert_expression_cases(&labels, &cases);
+        let both = json!({"selector": {"matchExpressions": [
+            {"key": "app", "operator": "In", "values": ["web"]},
+            {"key": "tier", "operator": "Exists"}
+        ]}});
+        assert!(matches_selector(&both, &labels), "all expressions match");
+        let split = json!({"selector": {"matchExpressions": [
+            {"key": "app", "operator": "In", "values": ["web"]},
+            {"key": "missing", "operator": "Exists"}
+        ]}});
+        assert!(
+            !matches_selector(&split, &labels),
+            "one failing expression fails"
+        );
+        let combined = json!({"selector": {
+            "matchLabels": {"app": "web"},
+            "matchExpressions": [{"key": "tier", "operator": "Exists"}]
+        }});
+        assert!(matches_selector(&combined, &labels), "both fields match");
+        let bad_labels = json!({"selector": {"matchLabels": {"app": "api"}}});
+        assert!(
+            !matches_selector(&bad_labels, &labels),
+            "matchLabels checked too"
+        );
+    }
+
+    /// # Panics
+    /// Panics when malformed expressions are treated as matching.
+    #[test]
+    fn pdb_selector_rejects_invalid_expressions() {
+        let labels = json!({"app": "web"});
+        for expression in [
+            json!({"key": "app", "operator": "NotIn"}),
+            json!({"key": "app", "operator": "In"}),
+            json!({"key": "app", "operator": "In", "values": []}),
+            json!({"key": "app", "operator": "In", "values": [1]}),
+            json!({"key": "app", "operator": "In", "values": "web"}),
+            json!({"key": "app", "operator": "Exists", "values": ["web"]}),
+            json!({"key": "app", "operator": "DoesNotExist", "values": ["web"]}),
+            json!({"key": "app", "operator": "Unknown"}),
+            json!({"key": "", "operator": "Exists"}),
+            json!("not-an-object"),
+        ] {
+            let selector = json!({"selector": {"matchExpressions": [expression.clone()]}});
+            assert!(
+                !matches_selector(&selector, &labels),
+                "invalid expression ignored: {expression}"
+            );
+        }
+        let not_in_missing = json!({"selector": {
+            "matchExpressions": [{"key": "missing", "operator": "NotIn"}]
+        }});
+        assert!(
+            !matches_selector(&not_in_missing, &labels),
+            "invalid NotIn never matches absent labels"
+        );
+        let non_array = json!({"selector": {"matchExpressions": {}}});
+        assert!(
+            !matches_selector(&non_array, &labels),
+            "non-array expressions never match"
+        );
+    }
+
+    /// # Panics
+    /// Panics when defensive expression helper edge cases drift.
+    #[test]
+    fn pdb_selector_private_helpers_cover_defensive_shapes() {
+        let not_array = json!("not-an-array");
+        assert!(
+            !expressions_match(&json!({}), &json!({})),
+            "non-array expressions matched"
+        );
+        assert!(
+            !expression_matches(&json!("bad"), &json!({})),
+            "non-object expression matched"
+        );
+        assert!(
+            !operator_matches("Unknown", Some("web"), None),
+            "unknown operator matched"
+        );
+        assert!(
+            !operator_matches("In", Some("web"), Some(&not_array)),
+            "non-array In values matched"
+        );
+        assert!(
+            operator_matches("NotIn", Some("web"), Some(&not_array)),
+            "non-array NotIn values complement In"
+        );
+        assert!(
+            !operator_matches("In", None, Some(&json!(["web"]))),
+            "In with absent label matched"
+        );
+        assert!(
+            !operator_matches("Exists", None, None),
+            "Exists with absent label matched"
+        );
+        assert!(
+            !operator_matches("DoesNotExist", Some("web"), None),
+            "DoesNotExist with present label matched"
+        );
+        let mixed = json!({"app": 1, "tier": "front"});
+        assert_eq!(label_value(&mixed, "app"), None, "non-string ignored");
+        assert_eq!(label_value(&mixed, "tier"), Some("front"), "string read");
+        assert_eq!(label_value(&mixed, "missing"), None, "missing label none");
+    }
+
+    /// # Panics
+    /// Panics when Pod terminal or deletion helpers drift.
+    #[test]
+    fn pdb_pod_terminal_and_deletion_classification() {
+        for phase in ["Succeeded", "Failed"] {
+            let pod = test_pod("p", json!({}), json!({"phase": phase}));
+            assert!(is_terminal_pod(&pod), "terminal phase {phase}");
+            assert!(!pod_needs_pdb_check(&pod), "terminal skips check {phase}");
+        }
+        for phase in ["Pending", "Running", "Unknown"] {
+            let pod = test_pod("p", json!({}), json!({"phase": phase}));
+            assert!(!is_terminal_pod(&pod), "non-terminal phase {phase}");
+            assert!(pod_needs_pdb_check(&pod), "non-terminal checks {phase}");
+        }
+        assert!(!is_terminal_pod(&json!({})), "missing phase not terminal");
+        assert!(
+            !is_terminal_pod(&json!({"status": {"phase": 1}})),
+            "non-string phase not terminal"
+        );
+        let mut deleting = test_pod("p", json!({}), running_ready());
+        set_path(
+            &mut deleting,
+            &["metadata", "deletionTimestamp"],
+            json!("2026-01-01T00:00:00Z"),
+        );
+        assert!(!pod_needs_pdb_check(&deleting), "deleting Pod skips check");
+        let mut empty_timestamp = test_pod("p", json!({}), running_ready());
+        set_path(
+            &mut empty_timestamp,
+            &["metadata", "deletionTimestamp"],
+            json!(""),
+        );
+        assert!(
+            pod_needs_pdb_check(&empty_timestamp),
+            "empty deletionTimestamp still checks"
+        );
+        assert!(
+            !is_deleting_pod(&json!({"metadata": {"deletionTimestamp": 1}})),
+            "non-string deletionTimestamp ignored"
+        );
+    }
+
+    /// # Panics
+    /// Panics when Pod readiness classification drifts.
+    #[test]
+    fn pdb_pod_readiness_classification() {
+        assert!(
+            is_pod_ready(&test_pod("p", json!({}), running_ready())),
+            "Ready=True is ready"
+        );
+        assert!(
+            !is_pod_ready(&test_pod("p", json!({}), running_unready())),
+            "Ready=False is not ready"
+        );
+        let no_conditions = json!({"status": {"phase": "Running"}});
+        assert!(
+            !is_pod_ready(&test_pod("p", json!({}), no_conditions)),
+            "missing conditions not ready"
+        );
+        let bad_conditions = json!({"status": {"conditions": "bad"}});
+        assert!(
+            !is_pod_ready(&test_pod("p", json!({}), bad_conditions)),
+            "non-array conditions not ready"
+        );
+        let other_type = json!({"status": {"conditions": [
+            {"type": "Initialized", "status": "True"},
+            {"type": "Ready", "status": "False"}
+        ]}});
+        assert!(
+            !is_pod_ready(&test_pod("p", json!({}), other_type)),
+            "only Ready brand counts"
+        );
+        let missing_status = json!({"status": {"conditions": [{"type": "Ready"}]}});
+        assert!(
+            !is_pod_ready(&test_pod("p", json!({}), missing_status)),
+            "missing Ready status not ready"
+        );
+    }
+
+    /// # Panics
+    /// Panics when default or minAvailable budget math drifts.
+    #[test]
+    fn pdb_desired_healthy_defaults_and_min_available() {
+        assert_eq!(
+            desired_healthy(&Value::Null, 3),
+            3,
+            "null spec protects all"
+        );
+        assert_eq!(desired_healthy(&json!({}), 3), 3, "nil budgets protect all");
+        assert_eq!(desired_healthy(&json!({}), 0), 0, "zero expected");
+        assert_eq!(
+            desired_healthy(&json!({}), -4),
+            0,
+            "negative expected clamped"
+        );
+        check_budget_cases(
+            "minAvailable",
+            &[
+                (json!(0), 3, 0),
+                (json!(2), 3, 2),
+                (json!(5), 3, 5),
+                (json!("0%"), 3, 0),
+                (json!("25%"), 5, 2),
+                (json!("50%"), 3, 2),
+                (json!("100%"), 3, 3),
+                (json!("50%"), 0, 0),
+            ],
+        );
+    }
+
+    /// # Panics
+    /// Panics when desired healthy budget math drifts.
+    fn check_budget_cases(field: &str, cases: &[(Value, i64, i64)]) {
+        for (value, expected, want) in cases {
+            let mut spec = serde_json::Map::new();
+            spec.insert(field.to_owned(), value.clone());
+            assert_eq!(
+                desired_healthy(&Value::Object(spec), *expected),
+                *want,
+                "{field} {value} expected {expected}"
+            );
+        }
+    }
+
+    /// # Panics
+    /// Panics when maxUnavailable budget math drifts from round-up rules.
+    #[test]
+    fn pdb_desired_healthy_max_unavailable() {
+        check_budget_cases(
+            "maxUnavailable",
+            &[
+                (json!(0), 3, 3),
+                (json!(1), 3, 2),
+                (json!(5), 3, 0),
+                (json!("0%"), 3, 3),
+                (json!("25%"), 5, 3),
+                (json!("50%"), 3, 1),
+                (json!("100%"), 3, 0),
+                (json!("50%"), 0, 0),
+            ],
+        );
+        let both = json!({"minAvailable": 1, "maxUnavailable": 1});
+        assert_eq!(desired_healthy(&both, 3), 2, "maxUnavailable precedence");
+    }
+
+    /// # Panics
+    /// Panics when invalid budget values weaken the default protection.
+    #[test]
+    fn pdb_desired_healthy_falls_back_to_full_protection() {
+        for value in [
+            json!(-1),
+            json!(1.5),
+            json!(true),
+            json!("50"),
+            json!("101%"),
+            json!("abc%"),
+            json!("%"),
+        ] {
+            let min_spec = json!({"minAvailable": value});
+            assert_eq!(
+                desired_healthy(&min_spec, 3),
+                3,
+                "invalid minAvailable {value}"
+            );
+            let max_spec = json!({"maxUnavailable": value});
+            assert_eq!(
+                desired_healthy(&max_spec, 3),
+                3,
+                "invalid maxUnavailable {value}"
+            );
+        }
+        let null_budgets = json!({"minAvailable": null, "maxUnavailable": null});
+        assert_eq!(
+            desired_healthy(&null_budgets, 4),
+            4,
+            "null budgets protect all"
+        );
+    }
+
+    /// # Panics
+    /// Panics when terminal or non-matching PDB eviction checks drift.
+    #[test]
+    fn pdb_check_eviction_bypasses_terminal_and_unmatched_pods() {
+        let pdb = test_pdb(
+            "guard",
+            json!({"selector": {"matchLabels": {"app": "web"}}}),
+            pdb_counters(1, 1, 0),
+        );
+        let healthy = test_pod("web", json!({"app": "web"}), running_ready());
+        let allowed = check_eviction(&[], &healthy, "2026-01-02T00:00:00Z");
+        assert!(allowed.is_allowed(), "no PDB allows eviction");
+        assert_eq!(allowed.denial(), None, "no denial without PDB");
+        assert_eq!(allowed.updated_pdb(), None, "no PDB update without PDB");
+        let other = test_pod("other", json!({"app": "api"}), running_ready());
+        assert!(
+            check_eviction(std::slice::from_ref(&pdb), &other, "now").is_allowed(),
+            "non-matching RDB ignored"
+        );
+        let terminal = test_pod("web", json!({"app": "web"}), json!({"phase": "Succeeded"}));
+        assert!(
+            check_eviction(std::slice::from_ref(&pdb), &terminal, "now").is_allowed(),
+            "terminal Pod skips PDB"
+        );
+        let mut deleting = healthy;
+        set_path(
+            &mut deleting,
+            &["metadata", "deletionTimestamp"],
+            json!("2026-01-01T00:00:00Z"),
+        );
+        assert!(
+            check_eviction(std::slice::from_ref(&pdb), &deleting, "now").is_allowed(),
+            "deleting Pod skips PDB"
+        );
+    }
+
+    /// # Panics
+    /// Panics when Pending Pods bypass PDB checks.
+    #[test]
+    fn pdb_check_eviction_checks_pending_pod() {
+        let pdb = test_pdb(
+            "guard",
+            json!({"selector": {"matchLabels": {"app": "web"}}}),
+            pdb_counters(2, 1, 0),
+        );
+        let pending = test_pod("web", json!({"app": "web"}), json!({"phase": "Pending"}));
+        let blocked = check_eviction(std::slice::from_ref(&pdb), &pending, "now");
+        assert!(!blocked.is_allowed(), "Pending Pod still checks PDB");
+        assert_eq!(
+            blocked.denial().map(EvictionDenial::code),
+            Some(429),
+            "Pending blocked code"
+        );
+    }
+
+    /// # Panics
+    /// Panics when multiple matching PDBs do not produce a failure denial.
+    #[test]
+    fn pdb_check_eviction_rejects_multiple_matching_pdbs() {
+        let spec = json!({"selector": {}});
+        let first = test_pdb("one", spec.clone(), pdb_counters(1, 1, 2));
+        let second = test_pdb("two", spec, pdb_counters(1, 1, 2));
+        let pod = test_pod("web", json!({}), running_ready());
+        let blocked = check_eviction(&[first.clone(), second], &pod, "now");
+        assert!(!blocked.is_allowed(), "multiple PDBs block");
+        let Some(denial) = blocked.denial() else {
+            return;
+        };
+        assert_eq!(denial.code(), 500, "multiple PDB code");
+        assert_eq!(denial.reason(), "InternalError", "multiple PDB reason");
+        assert_eq!(denial.message(), MULTIPLE_PDBS, "multiple PDB message");
+        assert_eq!(denial.cause(), None, "multiple PDB has no cause");
+        assert_eq!(blocked.updated_pdb(), None, "multiple PDB no update");
+        let unmatched = test_pdb(
+            "unmatched",
+            json!({"selector": {"matchLabels": {"app": "api"}}}),
+            pdb_counters(1, 1, 2),
+        );
+        let allowed = check_eviction(&[first, unmatched], &pod, "now");
+        assert!(allowed.is_allowed(), "only matching PDB counts");
+        assert!(allowed.updated_pdb().is_some(), "single PDB updates");
+    }
+
+    /// # Panics
+    /// Panics when a processing PDB does not return a 429 denial.
+    #[test]
+    fn pdb_check_eviction_rejects_processing_pdb() {
+        let pod = test_pod("web", json!({}), running_ready());
+        let mut processing = test_pdb("slow", json!({"selector": {}}), pdb_counters(1, 1, 2));
+        set_path(&mut processing, &["metadata", "generation"], json!(3));
+        set_path(&mut processing, &["status", "observedGeneration"], json!(2));
+        let blocked = check_eviction(&[processing], &pod, "now");
+        assert!(!blocked.is_allowed(), "processing PDB blocks eviction");
+        let Some(denial) = blocked.denial() else {
+            return;
+        };
+        assert_eq!(denial.code(), 429, "processing code");
+        assert_eq!(denial.reason(), "TooManyRequests", "processing reason");
+        assert!(
+            denial.message().contains("slow"),
+            "processing message names PDB"
+        );
+        assert!(
+            denial.message().contains("still being processed"),
+            "processing message explains state"
+        );
+        let Some(cause) = denial.cause() else {
+            return;
+        };
+        assert!(cause.contains("slow"), "processing cause names PDB");
+        assert_eq!(blocked.updated_pdb(), None, "processing no update");
+        let mut mismatch = test_pdb("short", json!({"selector": {}}), pdb_counters(1, 1, 2));
+        set_path(&mut mismatch, &["metadata", "generation"], json!(2));
+        set_path(&mut mismatch, &["status", "observedGeneration"], json!(1));
+        assert!(
+            !check_eviction(&[mismatch], &pod, "now").is_allowed(),
+            "observedGeneration below generation blocks"
+        );
+    }
+
+    /// # Panics
+    /// Panics when processing checks do not precede unhealthy policy allowed.
+    #[test]
+    fn pdb_check_eviction_processing_precedes_unhealthy_policy() {
+        let unready = test_pod("web", json!({}), running_unready());
+        let mut always = test_pdb(
+            "slow-always",
+            json!({"selector": {}, "unhealthyPodEvictionPolicy": "AlwaysAllow"}),
+            pdb_counters(1, 0, 2),
+        );
+        set_path(&mut always, &["metadata", "generation"], json!(2));
+        set_path(&mut always, &["status", "observedGeneration"], json!(1));
+        assert!(
+            !check_eviction(&[always], &unready, "now").is_allowed(),
+            "processing gate precedes unhealthy policy"
+        );
+    }
+
+    /// # Panics
+    /// Panics when unhealthy Pods are not allowed without budget consumption.
+    #[test]
+    fn pdb_check_eviction_unhealthy_allows_without_update() {
+        let pod = test_pod("web", json!({}), running_unready());
+        let allowed_spec = json!({
+            "selector": {},
+            "unhealthyPodEvictionPolicy": "AlwaysAllow"
+        });
+        let decision = check_eviction(
+            &[test_pdb("p", allowed_spec, pdb_counters(2, 0, 1))],
+            &pod,
+            "now",
+        );
+        assert!(decision.is_allowed(), "AlwaysAllow allows unhealthy");
+        assert_eq!(decision.updated_pdb(), None, "AlwaysAllow no update");
+        let default_spec = json!({"selector": {}});
+        let enough = check_eviction(
+            &[test_pdb("p", default_spec, pdb_counters(2, 2, 1))],
+            &pod,
+            "now",
+        );
+        assert!(
+            enough.is_allowed(),
+            "default policy allows when healthy enough"
+        );
+        assert_eq!(enough.updated_pdb(), None, "default allow no update");
+        let explicit = json!({"selector": {}, "unhealthyPodEvictionPolicy": "IfHealthyBudget"});
+        let healthy_budget = check_eviction(
+            &[test_pdb("p", explicit, pdb_counters(1, 1, 0))],
+            &pod,
+            "now",
+        );
+        assert!(
+            healthy_budget.is_allowed(),
+            "IfHealthyBudget allows healthy enough"
+        );
+        assert_eq!(
+            healthy_budget.updated_pdb(),
+            None,
+            "IfHealthyBudget no update"
+        );
+    }
+
+    /// # Panics
+    /// Panics when unhealthy Pods below desired healthy are not blocked.
+    #[test]
+    fn pdb_check_eviction_unhealthy_blocks_below_budget() {
+        let pod = test_pod("web", json!({}), running_unready());
+        let mut spec = json!({"selector": {}});
+        let blocked = check_eviction(
+            &[test_pdb("p", spec.clone(), pdb_counters(2, 1, 5))],
+            &pod,
+            "now",
+        );
+        assert!(!blocked.is_allowed(), "unhealthy below desired blocks");
+        let Some(denial) = blocked.denial() else {
+            return;
+        };
+        assert_eq!(denial.code(), 429, "unhealthy blocked code");
+        assert_eq!(
+            denial.message(),
+            EVICTION_DENIED,
+            "unhealthy blocked message"
+        );
+        assert!(
+            denial
+                .cause()
+                .is_some_and(|cause| cause.contains("needs 2 healthy pods and has 1 currently")),
+            "unhealthy cause counters"
+        );
+        let zero_desired = check_eviction(
+            &[test_pdb("p", spec.clone(), pdb_counters(0, 0, 5))],
+            &pod,
+            "now",
+        );
+        assert!(
+            !zero_desired.is_allowed(),
+            "requires positive desiredHealthy"
+        );
+        set_path(&mut spec, &["unhealthyPodEvictionPolicy"], json!("Unknown"));
+        let unknown = check_eviction(&[test_pdb("p", spec, pdb_counters(1, 0, 1))], &pod, "now");
+        assert!(!unknown.is_allowed(), "unknown policy defaults to budget");
+    }
+
+    /// # Panics
+    /// Panics when healthy eviction budget blocking drifts.
+    #[test]
+    fn pdb_check_eviction_healthy_blocked_when_zero() {
+        let pod = test_pod("web", json!({"app": "web"}), running_ready());
+        for allowed in [0_i64, -1] {
+            let pdb = test_pdb("p", json!({"selector": {}}), pdb_counters(2, 1, allowed));
+            let blocked = check_eviction(&[pdb], &pod, "2026-01-02T00:00:00Z");
+            assert!(!blocked.is_allowed(), "allowed {allowed} blocks");
+            let denial = blocked.denial();
+            assert_eq!(denial.map(EvictionDenial::code), Some(429), "blocked code");
+            assert_eq!(
+                denial.map(EvictionDenial::message),
+                Some(EVICTION_DENIED),
+                "message"
+            );
+            assert_eq!(
+                denial.and_then(EvictionDenial::cause),
+                Some("The disruption budget p needs 2 healthy pods and has 1 currently"),
+                "blocked cause"
+            );
+            assert_eq!(blocked.updated_pdb(), None, "blocked no update");
+        }
+        let missing_status = json!({
+            "apiVersion": "policy/v1",
+            "kind": "PodDisruptionBudget",
+            "metadata": {"name": "p", "generation": 0},
+            "spec": {"selector": {}}
+        });
+        assert!(
+            !check_eviction(&[missing_status], &pod, "now").is_allowed(),
+            "missing status means zero allowed"
+        );
+    }
+
+    /// # Panics
+    /// Panics when healthy eviction budget decrement or disruption record drifts.
+    #[test]
+    fn pdb_check_eviction_healthy_decrements_and_records_disruption() {
+        let pod = test_pod("web", json!({"app": "web"}), running_ready());
+        let now = "2026-01-02T00:00:00Z";
+        let mut status = pdb_counters(1, 2, 1);
+        set_path(
+            &mut status,
+            &["disruptedPods"],
+            json!({"older": "2026-01-01T00:00:00Z"}),
+        );
+        let pdb = test_pdb("web", json!({"selector": {}}), status);
+        let decision = check_eviction(std::slice::from_ref(&pdb), &pod, now);
+        assert!(decision.is_allowed(), "allowed eviction");
+        let Some(updated) = decision.updated_pdb() else {
+            return;
+        };
+        assert_eq!(original_allowed(&pdb), Some(1), "source PDB untouched");
+        assert_eq!(
+            updated.pointer("/status/disruptionsAllowed"),
+            Some(&json!(0)),
+            "budget decremented"
+        );
+        assert_eq!(
+            updated.pointer("/status/disruptedPods/older"),
+            Some(&json!("2026-01-01T00:00:00Z")),
+            "prior disrupted pod preserved"
+        );
+        assert_eq!(
+            updated.pointer("/status/disruptedPods/web"),
+            Some(&json!(now)),
+            "pod recorded"
+        );
+    }
+
+    /// # Panics
+    /// Panics when the DisruptionAllowed condition update drifts.
+    #[test]
+    fn pdb_check_eviction_healthy_updates_disruption_condition() {
+        let pod = test_pod("web", json!({"app": "web"}), running_ready());
+        let now = "2026-01-02T00:00:00Z";
+        let mut status = pdb_counters(1, 2, 1);
+        set_path(
+            &mut status,
+            &["conditions"],
+            json!([
+                {"type": "Other", "status": "True", "observedGeneration": 1,
+                 "lastTransitionTime": "2025-01-01T00:00:00Z", "reason": "Stable", "message": "keep"},
+                {"type": "DisruptionAllowed", "status": "True", "observedGeneration": 1,
+                 "lastTransitionTime": "2025-01-01T00:00:00Z", "reason": "SufficientPods",
+                 "message": "enough"}
+            ]),
+        );
+        let pdb = test_pdb("web", json!({"selector": {}}), status);
+        let decision = check_eviction(&[pdb], &pod, now);
+        let Some(updated) = decision.updated_pdb() else {
+            return;
+        };
+        assert_eq!(
+            updated.pointer("/status/conditions/0/message"),
+            Some(&json!("keep")),
+            "other condition kept"
+        );
+        let expected = json!({
+            "type": "DisruptionAllowed",
+            "status": "False",
+            "observedGeneration": 1,
+            "lastTransitionTime": now,
+            "reason": "InsufficientPods",
+            "message": ""
+        });
+        assert_eq!(
+            updated.pointer("/status/conditions/1"),
+            Some(&expected),
+            "DisruptionAllowed condition updated"
+        );
+    }
+
+    fn original_allowed(pdb: &Value) -> Option<i64> {
+        pdb.pointer("/status/disruptionsAllowed")
+            .and_then(Value::as_i64)
+    }
+
+    /// # Panics
+    /// Panics when healthy eviction leaves extra budget or conditions wrong.
+    #[test]
+    fn pdb_check_eviction_healthy_budget_preserves_conditions_above_zero() {
+        let pod = test_pod("web", json!({}), running_ready());
+        let now = "2026-01-02T00:00:00Z";
+        let mut status = pdb_counters(1, 3, 2);
+        set_path(
+            &mut status,
+            &["conditions"],
+            json!([
+                {"type": "DisruptionAllowed", "status": "True", "observedGeneration": 1,
+                 "lastTransitionTime": "2025-01-01T00:00:00Z", "reason": "SufficientPods",
+                 "message": "enough"}
+            ]),
+        );
+        let pdb = test_pdb("web", json!({"selector": {}}), status);
+        let decision = check_eviction(std::slice::from_ref(&pdb), &pod, now);
+        assert!(decision.is_allowed(), "allowed with spare budget");
+        let Some(updated) = decision.updated_pdb() else {
+            return;
+        };
+        assert_eq!(
+            updated.pointer("/status/disruptionsAllowed"),
+            Some(&json!(1)),
+            "budget decremented by one"
+        );
+        assert_eq!(
+            updated.pointer("/status/conditions/0/status"),
+            Some(&json!("True")),
+            "condition unchanged above zero"
+        );
+        assert_eq!(
+            updated.pointer("/status/conditions/0/lastTransitionTime"),
+            Some(&json!("2025-01-01T00:00:00Z")),
+            "condition timestamp preserved"
+        );
+        assert_eq!(
+            updated.pointer("/status/disruptedPods/web"),
+            Some(&json!(now)),
+            "disrupted pod recorded"
+        );
+    }
+
+    /// # Panics
+    /// Panics when same-status condition updates do not preserve transition time.
+    #[test]
+    fn pdb_check_eviction_preserves_same_status_transition_time() {
+        let pod = test_pod("web", json!({}), running_ready());
+        let now = "2026-03-01T00:00:00Z";
+        let mut status = pdb_counters(1, 2, 1);
+        set_path(
+            &mut status,
+            &["conditions"],
+            json!([
+                {"type": "DisruptionAllowed", "status": "False", "observedGeneration": 1,
+                 "lastTransitionTime": "2025-05-05T00:00:00Z", "reason": "OldReason",
+                 "message": "old"}
+            ]),
+        );
+        let pdb = test_pdb("web", json!({"selector": {}}), status);
+        let decision = check_eviction(&[pdb], &pod, now);
+        let Some(updated) = decision.updated_pdb() else {
+            return;
+        };
+        assert_eq!(
+            updated.pointer("/status/conditions/0/status"),
+            Some(&json!("False")),
+            "false"
+        );
+        assert_eq!(
+            updated.pointer("/status/conditions/0/lastTransitionTime"),
+            Some(&json!("2025-05-05T00:00:00Z")),
+            "same status keeps timestamp"
+        );
+        assert_eq!(
+            updated.pointer("/status/conditions/0/reason"),
+            Some(&json!("InsufficientPods")),
+            "reason"
+        );
+        assert_eq!(
+            updated
+                .pointer("/status/conditions")
+                .and_then(Value::as_array)
+                .map(Vec::len),
+            Some(1),
+            "no duplicate condition"
+        );
+    }
+
+    /// # Panics
+    /// Panics when a changed condition does not refresh transition time.
+    #[test]
+    fn pdb_check_eviction_updates_changed_condition_timestamp() {
+        let pod = test_pod("web", json!({}), running_ready());
+        let now = "2026-03-01T00:00:00Z";
+        let mut status = pdb_counters(1, 2, 1);
+        set_path(
+            &mut status,
+            &["conditions"],
+            json!([
+                {"type": "DisruptionAllowed", "status": "True", "observedGeneration": 1,
+                 "lastTransitionTime": "2025-05-05T00:00:00Z", "reason": "SufficientPods",
+                 "message": "old"}
+            ]),
+        );
+        let pdb = test_pdb("web", json!({"selector": {}}), status);
+        let decision = check_eviction(&[pdb], &pod, now);
+        let Some(updated) = decision.updated_pdb() else {
+            return;
+        };
+        assert_eq!(
+            updated.pointer("/status/conditions/0/lastTransitionTime"),
+            Some(&json!(now)),
+            "changed status updates timestamp"
+        );
+    }
+
+    /// # Panics
+    /// Panics when an empty condition timestamp is not replaced.
+    #[test]
+    fn pdb_check_eviction_replaces_empty_condition_timestamp() {
+        let pod = test_pod("web", json!({}), running_ready());
+        let now = "2026-03-01T00:00:00Z";
+        let mut status = pdb_counters(1, 2, 1);
+        set_path(
+            &mut status,
+            &["conditions"],
+            json!([
+                {"type": "DisruptionAllowed", "status": "False", "observedGeneration": 1,
+                 "lastTransitionTime": "", "reason": "OldReason", "message": "old"}
+            ]),
+        );
+        let pdb = test_pdb("web", json!({"selector": {}}), status);
+        let decision = check_eviction(&[pdb], &pod, now);
+        let Some(updated) = decision.updated_pdb() else {
+            return;
+        };
+        assert_eq!(
+            updated.pointer("/status/conditions/0/lastTransitionTime"),
+            Some(&json!(now)),
+            "empty transition time replaced"
+        );
     }
 }

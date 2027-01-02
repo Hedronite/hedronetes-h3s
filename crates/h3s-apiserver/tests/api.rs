@@ -6976,3 +6976,503 @@ async fn eviction_route_decodes_policy_v1_protobuf() {
         .await;
     assert_eq!(code, 404, "{gone}");
 }
+
+async fn pdb_eviction_pod(s: &Server, name: &str, labels: Value) -> Value {
+    create_ok(
+        s,
+        "/api/v1/namespaces/pdb-ns/pods",
+        restricted_pod(name, &labels),
+    )
+    .await
+}
+
+/// # Panics
+/// Panics when the Pod cannot be fetched or its status update is rejected.
+async fn set_pdb_pod_status(s: &Server, name: &str, phase: &str, ready: Option<&str>) {
+    let path = format!("/api/v1/namespaces/pdb-ns/pods/{name}");
+    let (code, mut pod) = admin(s, "GET", &path, json!({})).await;
+    assert_eq!(code, 200, "fetch Pod {name}: {pod}");
+    let conditions = ready.map_or_else(
+        || json!([]),
+        |state| {
+            json!([{"type": "Ready", "status": state,
+                    "lastTransitionTime": "2026-01-01T00:00:00Z"}])
+        },
+    );
+    if let Some(object) = pod.as_object_mut() {
+        object.insert(
+            "status".into(),
+            json!({"phase": phase, "conditions": conditions}),
+        );
+    }
+    let (code, updated) = admin(s, "PUT", &format!("{path}/status"), pod).await;
+    assert_eq!(code, 200, "update Pod status {name}: {updated}");
+}
+
+/// # Panics
+/// Panics when the PDB fixture cannot be created or its status update fails.
+async fn seed_pdb(s: &Server, name: &str, spec: Value, status: Value) -> Value {
+    let created = create_pdb(s, pdb(name, spec)).await;
+    let (code, updated) = put_status(s, name, status_body(name, &rv(&created), status)).await;
+    assert_eq!(code, 200, "seed PDB {name} status: {updated}");
+    updated
+}
+
+/// # Panics
+/// Panics when the PDB cannot be fetched.
+async fn get_pdb(s: &Server, name: &str) -> Value {
+    let path = format!("{COLLECTION}/{name}");
+    let (code, pdb) = admin(s, "GET", &path, json!({})).await;
+    assert_eq!(code, 200, "get PDB {name}: {pdb}");
+    pdb
+}
+
+fn observed_status(observed: i64, desired: i64, current: i64, allowed: i64) -> Value {
+    json!({
+        "observedGeneration": observed,
+        "desiredHealthy": desired,
+        "currentHealthy": current,
+        "disruptionsAllowed": allowed,
+        "expectedPods": current
+    })
+}
+
+async fn evict_pdb_pod(s: &Server, name: &str, query: &str) -> (u16, Value) {
+    let path = format!("/api/v1/namespaces/pdb-ns/pods/{name}/eviction{query}");
+    let body = eviction_body(
+        "policy/v1",
+        name,
+        "pdb-ns",
+        json!({"gracePeriodSeconds": 0}),
+    );
+    admin(s, "POST", &path, body).await
+}
+
+fn matching_pdb_spec() -> Value {
+    json!({
+        "minAvailable": 1,
+        "selector": {"matchLabels": {"app": "web"}}
+    })
+}
+
+/// # Panics
+/// Panics when seeding the running PDB Pod fixture fails.
+async fn seed_pdb_running_pod(s: &Server, spec: Value, status: Value) {
+    seed_pdb(s, "guard", spec, status).await;
+    pdb_eviction_pod(s, "web", json!({"app": "web"})).await;
+    set_pdb_pod_status(s, "web", "Running", Some("True")).await;
+}
+
+fn status_with_allowed_condition(allowed: i64) -> Value {
+    let mut status = observed_status(1, 1, 1, allowed);
+    if let Some(object) = status.as_object_mut() {
+        object.insert(
+            "conditions".into(),
+            json!([{
+                "type": "DisruptionAllowed",
+                "status": "True",
+                "observedGeneration": 1,
+                "lastTransitionTime": "2026-01-01T00:00:00Z",
+                "reason": "SufficientPods",
+                "message": "enough"
+            }]),
+        );
+    }
+    status
+}
+
+/// # Panics
+/// Panics when the 429 disruption-budget denial shape drifts.
+fn assert_disruption_denial(body: &Value, cause_fragment: &str) {
+    assert_eq!(
+        body.pointer("/reason"),
+        Some(&json!("TooManyRequests")),
+        "reason"
+    );
+    assert_eq!(
+        body.pointer("/message"),
+        Some(&json!(
+            "Cannot evict pod as it would violate the pod's disruption budget."
+        )),
+        "message"
+    );
+    assert_eq!(
+        body.pointer("/details/causes/0/reason"),
+        Some(&json!("DisruptionBudget")),
+        "cause type"
+    );
+    assert!(
+        body.pointer("/details/causes/0/message")
+            .and_then(Value::as_str)
+            .is_some_and(|message| message.contains(cause_fragment)),
+        "cause message: {body}"
+    );
+}
+
+/// # Panics
+/// Panics when the decremented PDB status fields drift.
+fn assert_pdb_budget_consumed(pdb: &Value) {
+    assert_eq!(
+        pdb.pointer("/status/disruptionsAllowed"),
+        Some(&json!(0)),
+        "budget"
+    );
+    assert_eq!(
+        pdb.pointer("/status/disruptedPods/old"),
+        Some(&json!("2026-01-01T00:00:00Z")),
+        "old disrupted pod preserved"
+    );
+    assert!(
+        pdb.pointer("/status/disruptedPods/web")
+            .and_then(Value::as_str)
+            .is_some(),
+        "evicted pod recorded: {pdb}"
+    );
+    assert_eq!(
+        pdb.pointer("/status/conditions/0/status"),
+        Some(&json!("False")),
+        "condition"
+    );
+    assert_eq!(
+        pdb.pointer("/status/conditions/0/reason"),
+        Some(&json!("InsufficientPods")),
+        "reason"
+    );
+    assert_eq!(
+        pdb.pointer("/status/conditions/0/observedGeneration"),
+        Some(&json!(1)),
+        "generation"
+    );
+}
+
+/// # Panics
+/// Panics when dry-run eviction does not return 201 Status Success.
+async fn assert_dry_run_variants(s: &Server) {
+    let (code, dry) = evict_pdb_pod(s, "web", "?dryRun=All").await;
+    assert_eq!(code, 201, "{dry}");
+    assert_eviction_success(&dry, 201, "query dry-run eviction");
+    let path = "/api/v1/namespaces/pdb-ns/pods/web/eviction";
+    let body = eviction_body(
+        "policy/v1",
+        "web",
+        "pdb-ns",
+        json!({"gracePeriodSeconds": 0, "dryRun": ["All"]}),
+    );
+    let (code, dry) = admin(s, "POST", path, body).await;
+    assert_eq!(code, 201, "{dry}");
+    assert_eviction_success(&dry, 201, "body dry-run eviction");
+}
+
+/// # Panics
+/// Panics when an eviction with no allowed disruptions mutates Pod or PDB.
+#[tokio::test]
+async fn pdb_eviction_returns_429_when_budget_exhausted() {
+    let Ok(dir) = tempfile::tempdir() else {
+        return;
+    };
+    let s = Server::start(dir.path()).await;
+    s.namespace("pdb-ns").await;
+    let status = observed_status(1, 1, 1, 0);
+    seed_pdb(&s, "guard", matching_pdb_spec(), status).await;
+    pdb_eviction_pod(&s, "web", json!({"app": "web"})).await;
+    set_pdb_pod_status(&s, "web", "Running", Some("True")).await;
+    let (code, blocked) = evict_pdb_pod(&s, "web", "").await;
+    assert_eq!(code, 429, "{blocked}");
+    assert_disruption_denial(&blocked, "needs 1 healthy pods and has 1 currently");
+    assert!(pod_exists(&s, "pdb-ns", "web").await, "Pod remains");
+    let pdb = get_pdb(&s, "guard").await;
+    assert_eq!(
+        pdb.pointer("/status/disruptionsAllowed"),
+        Some(&json!(0)),
+        "unchanged"
+    );
+    assert_eq!(
+        pdb.pointer("/status/disruptedPods"),
+        None,
+        "no disruption recorded"
+    );
+}
+
+/// # Panics
+/// Panics when a stale PDB generation does not block eviction with 429.
+#[tokio::test]
+async fn pdb_eviction_returns_429_when_observed_generation_is_stale() {
+    let Ok(dir) = tempfile::tempdir() else {
+        return;
+    };
+    let s = Server::start(dir.path()).await;
+    s.namespace("pdb-ns").await;
+    let status = observed_status(0, 1, 1, 1);
+    let created = seed_pdb(&s, "guard", matching_pdb_spec(), status).await;
+    assert_eq!(
+        created.pointer("/metadata/generation"),
+        Some(&json!(1)),
+        "PDB generation"
+    );
+    pdb_eviction_pod(&s, "web", json!({"app": "web"})).await;
+    set_pdb_pod_status(&s, "web", "Running", Some("True")).await;
+    let (code, blocked) = evict_pdb_pod(&s, "web", "").await;
+    assert_eq!(code, 429, "{blocked}");
+    assert!(
+        blocked
+            .pointer("/message")
+            .and_then(Value::as_str)
+            .is_some_and(|message| {
+                message.contains("guard") && message.contains("still being processed")
+            }),
+        "message: {blocked}"
+    );
+    assert_eq!(
+        blocked.pointer("/details/causes/0/reason"),
+        Some(&json!("DisruptionBudget")),
+        "generation cause"
+    );
+    assert!(pod_exists(&s, "pdb-ns", "web").await, "Pod remains");
+    let pdb = get_pdb(&s, "guard").await;
+    assert_eq!(
+        pdb.pointer("/status/disruptionsAllowed"),
+        Some(&json!(1)),
+        "PDB budget remains"
+    );
+}
+
+/// # Panics
+/// Panics when two matching PDBs do not fail eviction without mutation.
+#[tokio::test]
+async fn pdb_eviction_rejects_multiple_matching_pdbs() {
+    let Ok(dir) = tempfile::tempdir() else {
+        return;
+    };
+    let s = Server::start(dir.path()).await;
+    s.namespace("pdb-ns").await;
+    let status = observed_status(1, 1, 1, 2);
+    seed_pdb(&s, "one", matching_pdb_spec(), status.clone()).await;
+    seed_pdb(&s, "two", matching_pdb_spec(), status).await;
+    pdb_eviction_pod(&s, "web", json!({"app": "web"})).await;
+    set_pdb_pod_status(&s, "web", "Running", Some("True")).await;
+    let (code, blocked) = evict_pdb_pod(&s, "web", "").await;
+    assert_eq!(code, 500, "{blocked}");
+    assert_eq!(
+        blocked.pointer("/message"),
+        Some(&json!(
+            "This pod has more than one PodDisruptionBudget, which the eviction subresource does not support."
+        )),
+        "multiple PDB message"
+    );
+    assert!(pod_exists(&s, "pdb-ns", "web").await, "Pod remains");
+    for name in ["one", "two"] {
+        let pdb = get_pdb(&s, name).await;
+        assert_eq!(
+            pdb.pointer("/status/disruptionsAllowed"),
+            Some(&json!(2)),
+            "{name} budget unchanged"
+        );
+        assert_eq!(
+            pdb.pointer("/status/disruptedPods"),
+            None,
+            "{name} no disrupted pod"
+        );
+    }
+}
+
+/// # Panics
+/// Panics when allowed eviction fails to decrement PDB and delete Pod.
+#[tokio::test]
+async fn pdb_eviction_decrements_budget_records_disruption_and_deletes_pod() {
+    let Ok(dir) = tempfile::tempdir() else {
+        return;
+    };
+    let s = Server::start(dir.path()).await;
+    s.namespace("pdb-ns").await;
+    let mut status = status_with_allowed_condition(1);
+    if let Some(object) = status.as_object_mut() {
+        object.insert(
+            "disruptedPods".into(),
+            json!({"old": "2026-01-01T00:00:00Z"}),
+        );
+    }
+    seed_pdb_running_pod(&s, matching_pdb_spec(), status).await;
+    let (code, deleted) = evict_pdb_pod(&s, "web", "").await;
+    assert_eq!(code, 200, "{deleted}");
+    assert_eviction_success(&deleted, 200, "PDB allowed eviction");
+    assert!(!pod_exists(&s, "pdb-ns", "web").await, "Pod deleted");
+    let pdb = get_pdb(&s, "guard").await;
+    assert_pdb_budget_consumed(&pdb);
+}
+
+/// # Panics
+/// Panics when dry-run eviction mutates PDB status or deletes the Pod.
+#[tokio::test]
+async fn pdb_eviction_dry_run_leaves_pdb_and_pod_untouched() {
+    let Ok(dir) = tempfile::tempdir() else {
+        return;
+    };
+    let s = Server::start(dir.path()).await;
+    s.namespace("pdb-ns").await;
+    seed_pdb_running_pod(&s, matching_pdb_spec(), status_with_allowed_condition(1)).await;
+    assert_dry_run_variants(&s).await;
+    assert!(pod_exists(&s, "pdb-ns", "web").await, "Pod untouched");
+    let pdb = get_pdb(&s, "guard").await;
+    assert_eq!(
+        pdb.pointer("/status/disruptionsAllowed"),
+        Some(&json!(1)),
+        "budget untouched"
+    );
+    assert_eq!(
+        pdb.pointer("/status/disruptedPods"),
+        None,
+        "no disruption recorded"
+    );
+    assert_eq!(
+        pdb.pointer("/status/conditions/0/status"),
+        Some(&json!("True")),
+        "condition kept"
+    );
+}
+
+/// # Panics
+/// Panics when IfHealthyBudget unhealthy Pod eviction policy is not enforced.
+#[tokio::test]
+async fn pdb_eviction_if_healthy_budget_unhealthy_policy() {
+    let Ok(dir) = tempfile::tempdir() else {
+        return;
+    };
+    let s = Server::start(dir.path()).await;
+    s.namespace("pdb-ns").await;
+    let mut spec = matching_pdb_spec();
+    if let Some(object) = spec.as_object_mut() {
+        object.insert(
+            "unhealthyPodEvictionPolicy".into(),
+            json!("IfHealthyBudget"),
+        );
+    }
+    seed_pdb(&s, "guard", spec, observed_status(1, 1, 0, 1)).await;
+    pdb_eviction_pod(&s, "web", json!({"app": "web"})).await;
+    set_pdb_pod_status(&s, "web", "Running", Some("False")).await;
+    let (code, blocked) = evict_pdb_pod(&s, "web", "").await;
+    assert_eq!(code, 429, "{blocked}");
+    assert!(pod_exists(&s, "pdb-ns", "web").await, "unhealthy blocked");
+    let current = get_pdb(&s, "guard").await;
+    let body = status_body("guard", &rv(&current), observed_status(1, 1, 1, 1));
+    assert_eq!(
+        put_status(&s, "guard", body).await.0,
+        200,
+        "raise healthy count"
+    );
+    let (code, allowed) = evict_pdb_pod(&s, "web", "").await;
+    assert_eq!(code, 200, "{allowed}");
+    assert_eviction_success(&allowed, 200, "healthy-budget unhealthy eviction");
+    let pdb = get_pdb(&s, "guard").await;
+    assert_eq!(
+        pdb.pointer("/status/disruptionsAllowed"),
+        Some(&json!(1)),
+        "budget kept"
+    );
+    assert_eq!(pdb.pointer("/status/disruptedPods"), None, "no disruption");
+}
+
+/// # Panics
+/// Panics when AlwaysAllow unhealthy Pod eviction policy is not enforced.
+#[tokio::test]
+async fn pdb_eviction_always_allow_unhealthy_policy() {
+    let Ok(dir) = tempfile::tempdir() else {
+        return;
+    };
+    let s = Server::start(dir.path()).await;
+    s.namespace("pdb-ns").await;
+    let always = json!({
+        "minAvailable": 1,
+        "selector": {"matchLabels": {"app": "slow"}},
+        "unhealthyPodEvictionPolicy": "AlwaysAllow"
+    });
+    seed_pdb(&s, "always", always, observed_status(1, 1, 0, 1)).await;
+    pdb_eviction_pod(&s, "slow", json!({"app": "slow"})).await;
+    set_pdb_pod_status(&s, "slow", "Running", Some("False")).await;
+    let (code, allowed) = evict_pdb_pod(&s, "slow", "").await;
+    assert_eq!(code, 200, "{allowed}");
+    assert_eviction_success(&allowed, 200, "always-allow eviction");
+    assert!(!pod_exists(&s, "pdb-ns", "slow").await, "slow Pod deleted");
+    let pdb = get_pdb(&s, "always").await;
+    assert_eq!(
+        pdb.pointer("/status/disruptionsAllowed"),
+        Some(&json!(1)),
+        "budget kept"
+    );
+    assert_eq!(pdb.pointer("/status/disruptedPods"), None, "no disruption");
+}
+
+/// # Panics
+/// Panics when terminal Pods consume PDB budget.
+#[tokio::test]
+async fn pdb_eviction_bypasses_terminal_pod() {
+    let Ok(dir) = tempfile::tempdir() else {
+        return;
+    };
+    let s = Server::start(dir.path()).await;
+    s.namespace("pdb-ns").await;
+    seed_pdb(
+        &s,
+        "guard",
+        matching_pdb_spec(),
+        observed_status(1, 1, 1, 0),
+    )
+    .await;
+    pdb_eviction_pod(&s, "done", json!({"app": "web"})).await;
+    set_pdb_pod_status(&s, "done", "Succeeded", None).await;
+    let (code, done) = evict_pdb_pod(&s, "done", "").await;
+    assert_eq!(code, 200, "{done}");
+    assert_eviction_success(&done, 200, "terminal Pod eviction");
+    assert!(!pod_exists(&s, "pdb-ns", "done").await, "terminal deleted");
+    let pdb = get_pdb(&s, "guard").await;
+    assert_eq!(
+        pdb.pointer("/status/disruptionsAllowed"),
+        Some(&json!(0)),
+        "budget kept"
+    );
+    assert_eq!(pdb.pointer("/status/disruptedPods"), None, "no disruption");
+}
+
+/// # Panics
+/// Panics when already-deleting Pods consume PDB budget.
+#[tokio::test]
+async fn pdb_eviction_bypasses_deleting_pod() {
+    let Ok(dir) = tempfile::tempdir() else {
+        return;
+    };
+    let s = Server::start(dir.path()).await;
+    s.namespace("pdb-ns").await;
+    seed_pdb(
+        &s,
+        "guard",
+        matching_pdb_spec(),
+        observed_status(1, 1, 1, 0),
+    )
+    .await;
+    let mut body = restricted_pod("dying", &json!({"app": "web"}));
+    if let Some(meta) = body.pointer_mut("/metadata").and_then(Value::as_object_mut) {
+        meta.insert("finalizers".into(), json!(["test.io/hold"]));
+    }
+    create_ok(&s, "/api/v1/namespaces/pdb-ns/pods", body).await;
+    set_pdb_pod_status(&s, "dying", "Running", Some("True")).await;
+    let path = "/api/v1/namespaces/pdb-ns/pods/dying";
+    let (code, deleting) = admin(&s, "DELETE", path, json!({"gracePeriodSeconds": 30})).await;
+    assert_eq!(code, 200, "mark deleting: {deleting}");
+    let (code, dying) = admin(&s, "GET", path, json!({})).await;
+    assert_eq!(code, 200, "dying Pod kept: {dying}");
+    assert!(
+        dying.pointer("/metadata/deletionTimestamp").is_some(),
+        "timestamp set"
+    );
+    assert_eq!(
+        evict_pdb_pod(&s, "dying", "").await.0,
+        200,
+        "deleting allowed"
+    );
+    let pdb = get_pdb(&s, "guard").await;
+    assert_eq!(
+        pdb.pointer("/status/disruptionsAllowed"),
+        Some(&json!(0)),
+        "budget kept"
+    );
+    assert_eq!(pdb.pointer("/status/disruptedPods"), None, "no disruption");
+}
