@@ -3556,7 +3556,10 @@ mod tests {
         let (root, sbx) = make_sbx(&f, &p, "u-cri");
         let mut bad_p = p;
         if let Some(spec) = bad_p.get_mut("spec").and_then(Value::as_object_mut) {
-            spec.insert("volumes".into(), json!([{"name": "e", "emptyDir": {}}]));
+            spec.insert(
+                "volumes".into(),
+                json!([{"name": "e", "emptyDir": {"medium": "Bogus"}}]),
+            );
         }
         let ctx = make_ctx(&cri, &f, &bad_p, "u-cri", &root, &sbx);
         assert!(
