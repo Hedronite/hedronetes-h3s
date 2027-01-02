@@ -5,6 +5,7 @@
 //! Native enrollment, Node/Lease lifecycle and assigned-Pod CRI reconciliation.
 mod capacity;
 mod dns;
+mod downward;
 mod emptydir;
 #[cfg(test)]
 mod fake_api;

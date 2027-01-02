@@ -460,6 +460,7 @@ impl Runtime {
             spec: c,
             config: &mut config,
             old_restart,
+            pod_ip: target.ip,
         };
         let observed = exec_container_effects(ctx, step, current, &actions).await?;
         self.record_seen(ctx.uid, &observed);
@@ -575,6 +576,7 @@ struct ContainerStep<'a> {
     spec: &'a Value,
     config: &'a mut ContainerConfig,
     old_restart: u32,
+    pod_ip: &'a str,
 }
 /// # Errors
 async fn exec_container_effects(
@@ -620,7 +622,7 @@ async fn prepare_container_env(
 ) -> Result<()> {
     let name = pod::text(step.spec, "name")?;
     let attempt = next_attempt(current, step.old_restart);
-    populate_container_env(ctx.agent, ctx.pod, step.spec, step.config, name, attempt).await
+    populate_container_env(ctx, step, name, attempt).await
 }
 /// # Errors
 async fn stop_previous(cri: &Cri, current: Option<&ContainerStatus>, pod: &Value) -> Result<()> {
@@ -1036,33 +1038,34 @@ fn decide_matching_container(
 }
 /// # Errors
 async fn populate_container_env(
-    agent: &Agent,
-    p: &Value,
-    c: &Value,
-    config: &mut ContainerConfig,
+    ctx: &PodSyncCtx<'_>,
+    step: &mut ContainerStep<'_>,
     name: &str,
     attempt: u32,
 ) -> Result<()> {
-    if let Some(meta) = config.metadata.as_mut() {
+    if let Some(meta) = step.config.metadata.as_mut() {
         meta.attempt = attempt;
     }
-    config.log_path = container_log_relpath(name, attempt);
-    let env = inputs::env(agent, p, c).await?;
+    step.config.log_path = container_log_relpath(name, attempt);
+    let host_ip = ctx.agent.ip.to_string();
+    let env = inputs::env(ctx.agent, ctx.pod, step.spec, step.pod_ip, &host_ip).await?;
     let vars: BTreeMap<_, _> = env
         .iter()
         .map(|e| (e.key.clone(), e.value.clone()))
         .collect();
-    config.command = config
+    step.config.command = step
+        .config
         .command
         .iter()
         .map(|s| inputs::expand(s, &vars))
         .collect();
-    config.args = config
+    step.config.args = step
+        .config
         .args
         .iter()
         .map(|s| inputs::expand(s, &vars))
         .collect();
-    config.envs = env;
+    step.config.envs = env;
     Ok(())
 }
 /// # Errors
@@ -2945,12 +2948,67 @@ mod tests {
         pod: &Value,
         container: &Value,
     ) -> std::collections::BTreeMap<String, String> {
-        crate::inputs::env(agent, pod, container)
+        crate::inputs::env(agent, pod, container, "10.42.0.10", "192.0.2.2")
             .await
             .expect("env")
             .into_iter()
             .map(|kv| (kv.key, kv.value))
             .collect()
+    }
+
+    fn status_ip_env_pod() -> Value {
+        let mut pod = test_pod("u-ip", None);
+        if let Some(container) = pod
+            .pointer_mut("/spec/containers/0")
+            .and_then(Value::as_object_mut)
+        {
+            container.insert(
+                "env".into(),
+                json!([
+                    {"name":"POD_IP","valueFrom":{"fieldRef":{"fieldPath":"status.podIP"}}},
+                    {"name":"POD_IPS","valueFrom":{"fieldRef":{"fieldPath":"status.podIPs"}}},
+                    {"name":"HOST_IP","valueFrom":{"fieldRef":{"fieldPath":"status.hostIP"}}},
+                    {"name":"HOST_IPS","valueFrom":{"fieldRef":{"fieldPath":"status.hostIPs"}}}
+                ]),
+            );
+        }
+        pod
+    }
+
+    /// # Panics
+    /// Panics when runtime env wiring does not use the sandbox and agent IPs.
+    #[tokio::test]
+    async fn container_env_uses_sandbox_and_agent_ips() {
+        let f = sweep_fixture().await;
+        let cri = f.runtime.cached_cri().await.expect("cri");
+        let base = test_pod("u-ip", None);
+        let (root, sbx) = make_sbx(&f, &base, "u-ip");
+        let pod = status_ip_env_pod();
+        let ctx = make_ctx(&cri, &f, &pod, "u-ip", &root, &sbx);
+        let spec = pod.pointer("/spec/containers/0").expect("container");
+        let mut config = build_container_config(&ctx, spec).expect("config");
+        let mut step = ContainerStep {
+            sandbox_id: "sandbox",
+            spec,
+            config: &mut config,
+            old_restart: 0,
+            pod_ip: "10.42.0.10",
+        };
+        prepare_container_env(&ctx, &mut step, None)
+            .await
+            .expect("env");
+        let envs: std::collections::BTreeMap<_, _> = step
+            .config
+            .envs
+            .iter()
+            .map(|kv| (kv.key.as_str(), kv.value.as_str()))
+            .collect();
+        for key in ["POD_IP", "POD_IPS"] {
+            assert_eq!(envs.get(key), Some(&"10.42.0.10"), "{key}");
+        }
+        for key in ["HOST_IP", "HOST_IPS"] {
+            assert_eq!(envs.get(key), Some(&"192.0.2.2"), "{key}");
+        }
     }
 
     #[tokio::test]
@@ -2982,7 +3040,7 @@ mod tests {
             assert!(!map.contains_key("OPT"));
         }
         let optional = json!({"envFrom":[{"configMapRef":{"name":"none","optional":true}}]});
-        assert!(crate::inputs::env(&fixture.agent, &pod, &optional)
+        assert!(crate::inputs::env(&fixture.agent, &pod, &optional, "", "")
             .await
             .unwrap()
             .is_empty());
@@ -3041,7 +3099,7 @@ mod tests {
             json!({"env":[{"name":"bad=name","value":"x"}]}),
         ];
         for container in cases {
-            assert!(crate::inputs::env(&fixture.agent, &pod, &container)
+            assert!(crate::inputs::env(&fixture.agent, &pod, &container, "", "")
                 .await
                 .is_err());
         }

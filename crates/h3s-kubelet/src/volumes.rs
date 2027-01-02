@@ -738,27 +738,113 @@ fn claim_host_path(ns: &str, claim: &str, sub_path: Option<&str>) -> PathBuf {
     }
     host
 }
-/// # Errors
-///
-/// Returns an error if required mount fields are missing or paths are non-UTF-8.
-fn mount_target(
+fn mount_readonly(m: &Value) -> bool {
+    m.get("readOnly") == Some(&Value::Bool(true))
+}
+/// Returns the volume root, whether it is writable, and its CRI readonly flag.
+fn volume_root(
     m: &Value,
     name: &str,
     claims: &[ClaimVolume],
     empty_dirs: &[EmptyDir],
     ns: &str,
     pod_root: &Path,
-) -> (PathBuf, bool) {
-    match claims.iter().find(|item| item.name == name) {
-        Some(item) => (
+) -> (PathBuf, bool, bool) {
+    if let Some(item) = claims.iter().find(|item| item.name == name) {
+        return (
             claim_host_path(ns, &item.claim, item.sub_path.as_deref()),
-            m.get("readOnly") == Some(&Value::Bool(true)),
-        ),
-        None if empty_dirs.iter().any(|item| item.name() == name) => (
-            emptydir::host_path(pod_root, name),
-            m.get("readOnly") == Some(&Value::Bool(true)),
-        ),
-        None => (pod_root.join("volumes").join(name), true),
+            true,
+            mount_readonly(m),
+        );
+    }
+    if empty_dirs.iter().any(|item| item.name() == name) {
+        return (emptydir::host_path(pod_root, name), true, mount_readonly(m));
+    }
+    (pod_root.join("volumes").join(name), false, true)
+}
+/// # Errors
+/// Returns an error when a present subPath is invalid or unsafe.
+fn mount_sub_path(m: &Value) -> Result<Option<&str>> {
+    match m.get("subPath") {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(path)) if relative(path) => Ok(Some(path)),
+        Some(_) => Err(invalid("invalid volumeMount subPath")),
+    }
+}
+/// # Errors
+/// Returns an error when the volume root is not a real directory.
+fn real_root(root: &Path) -> Result<PathBuf> {
+    let meta = fs::symlink_metadata(root)?;
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return Err(invalid("volume root must be a real directory"));
+    }
+    Ok(fs::canonicalize(root)?)
+}
+/// # Errors
+/// Returns an error when creating or validating the writable subPath fails.
+fn writable_sub_path(root: &Path, sub_path: &str) -> Result<PathBuf> {
+    let _ = real_root(root)?;
+    let mut current = root.to_path_buf();
+    let parts: Vec<_> = sub_path.split('/').collect();
+    for (index, part) in parts.iter().enumerate() {
+        current.push(part);
+        ensure_writable_component(&current, index + 1 == parts.len())?;
+    }
+    Ok(current)
+}
+/// # Errors
+/// Returns an error when a component cannot be inspected or created.
+fn ensure_writable_component(path: &Path, last: bool) -> Result<()> {
+    if path.try_exists()? {
+        let meta = fs::symlink_metadata(path)?;
+        existing_writable_component(&meta, last)
+    } else {
+        create_writable_dir(path)
+    }
+}
+/// # Errors
+/// Returns an error when the component is a symlink or a non-final non-directory.
+fn existing_writable_component(meta: &fs::Metadata, last: bool) -> Result<()> {
+    if meta.file_type().is_symlink() {
+        return Err(invalid("subPath must not traverse symlinks"));
+    }
+    if last || meta.is_dir() {
+        Ok(())
+    } else {
+        Err(invalid("subPath parent must be a directory"))
+    }
+}
+/// # Errors
+/// Returns an error when creating or chmodding the directory fails.
+fn create_writable_dir(path: &Path) -> Result<()> {
+    fs::create_dir(path)?;
+    fs::set_permissions(path, fs::Permissions::from_mode(0o777))?;
+    Ok(())
+}
+/// # Errors
+/// Returns an error when the readonly target is missing or escapes the volume root.
+fn readonly_sub_path(root: &Path, sub_path: &str) -> Result<PathBuf> {
+    let root_canon = real_root(root)?;
+    let mut probe = root.to_path_buf();
+    for part in sub_path.split('/') {
+        probe.push(part);
+        let resolved = fs::canonicalize(&probe)?;
+        if !resolved.starts_with(&root_canon) {
+            return Err(invalid("subPath escapes volume root"));
+        }
+    }
+    Ok(root.join(sub_path))
+}
+/// # Errors
+/// Returns an error when the volume root or subPath cannot be resolved safely.
+fn mount_host_path(m: &Value, root: PathBuf, writable: bool) -> Result<PathBuf> {
+    let Some(sub_path) = mount_sub_path(m)? else {
+        return Ok(root);
+    };
+    if writable {
+        writable_sub_path(&root, sub_path)
+    } else {
+        readonly_sub_path(&root, sub_path)
     }
 }
 /// # Errors
@@ -770,7 +856,8 @@ fn build_mount(
     pod_root: &Path,
 ) -> Result<Mount> {
     let name = pod::text(m, "name")?;
-    let (host, readonly) = mount_target(m, name, claims, empty_dirs, ns, pod_root);
+    let (root, writable, readonly) = volume_root(m, name, claims, empty_dirs, ns, pod_root);
+    let host = mount_host_path(m, root, writable)?;
     Ok(Mount {
         container_path: pod::text(m, "mountPath")?.into(),
         host_path: path_to_str(&host)?,
@@ -1904,6 +1991,200 @@ mod tests {
             ],
             "emptyDir writable unless readOnly, projections readonly"
         );
+    }
+
+    fn subpath_pod(volume: &Value, sub_path: &str, read_only: bool) -> Value {
+        let name = volume.get("name").and_then(Value::as_str).unwrap_or("vol");
+        json!({
+            "metadata": {"name": "web", "namespace": "team-a", "uid": "u1"},
+            "spec": {
+                "volumes": [volume],
+                "containers": [{"volumeMounts": [{
+                    "name": name,
+                    "mountPath": "/mnt",
+                    "subPath": sub_path,
+                    "readOnly": read_only
+                }]}]
+            }
+        })
+    }
+
+    /// # Panics
+    /// Panics when mount subPath syntax validation accepts unsafe paths.
+    #[test]
+    fn mount_sub_path_rejects_invalid_syntax() {
+        assert!(mount_sub_path(&json!({"subPath": "/etc/passwd"})).is_err());
+        assert!(mount_sub_path(&json!({"subPath": "../escape"})).is_err());
+        assert!(mount_sub_path(&json!({"subPath": "a/./b"})).is_err());
+        assert!(mount_sub_path(&json!({"subPath": ""})).is_err());
+        assert!(mount_sub_path(&json!({"subPath": "a\0b"})).is_err());
+        assert!(mount_sub_path(&json!({"subPath": 5})).is_err());
+        assert!(mount_sub_path(&json!({})).unwrap().is_none());
+        assert!(mount_sub_path(&json!({"subPath": null})).unwrap().is_none());
+        assert_eq!(
+            mount_sub_path(&json!({"subPath": "nested/file"})).unwrap(),
+            Some("nested/file")
+        );
+    }
+
+    /// # Panics
+    /// Panics when invalid subPaths reach volume mount generation.
+    #[test]
+    fn volume_mounts_reject_invalid_sub_paths() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let volume = json!({"name": "config", "configMap": {"name": "settings"}});
+        for bad in ["/etc/passwd", "../escape", "a/../b", "a/./b"] {
+            let pod = subpath_pod(&volume, bad, false);
+            let c = pod.pointer("/spec/containers/0").expect("container");
+            assert!(mounts(&pod, c, dir.path()).is_err(), "{bad}");
+        }
+    }
+
+    /// # Panics
+    /// Panics when projected subPaths do not follow generation links or readonly.
+    #[test]
+    fn projected_sub_paths_follow_generations_and_stay_readonly() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cm = dir.path().join("volumes").join("config");
+        fs::create_dir_all(&cm).expect("cm root");
+        project(&cm, &files(&[("nested/value", b"cm-data", 0o444)])).expect("project cm");
+        let sec = dir.path().join("volumes").join("secret");
+        fs::create_dir_all(&sec).expect("secret root");
+        project(&sec, &files(&[("token", b"token-data", 0o400)])).expect("project secret");
+        let pod = json!({
+            "metadata": {"name": "web", "namespace": "team-a", "uid": "u1"},
+            "spec": {
+                "volumes": [
+                    {"name": "config", "configMap": {"name": "settings"}},
+                    {"name": "secret", "secret": {"secretName": "creds"}}
+                ],
+                "containers": [{"volumeMounts": [
+                    {"name": "config", "mountPath": "/cfg", "subPath": "nested/value"},
+                    {"name": "secret", "mountPath": "/sec", "subPath": "token"}
+                ]}]
+            }
+        });
+        let c = pod.pointer("/spec/containers/0").expect("container");
+        let ms = mounts(&pod, c, dir.path()).expect("mounts");
+        let first = ms.first().expect("config mount");
+        assert_eq!(first.host_path, cm.join("nested/value").to_str().unwrap());
+        assert_eq!(fs::read(&first.host_path).expect("read cm"), b"cm-data");
+        assert!(first.readonly);
+        let second = ms.get(1).expect("secret mount");
+        assert_eq!(second.host_path, sec.join("token").to_str().unwrap());
+        assert_eq!(
+            fs::read(&second.host_path).expect("read token"),
+            b"token-data"
+        );
+        assert!(second.readonly);
+    }
+
+    /// # Panics
+    /// Panics when projected subPaths accept missing files or escaping symlinks.
+    #[test]
+    fn projected_sub_paths_reject_missing_files_and_escape_links() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let outside = tempfile::tempdir().expect("outside");
+        let cm = dir.path().join("volumes").join("config");
+        fs::create_dir_all(&cm).expect("cm root");
+        project(&cm, &files(&[("nested/value", b"ok", 0o444)])).expect("project");
+        fs::write(outside.path().join("secret"), b"outside").expect("outside file");
+        symlink(outside.path(), cm.join("escape")).expect("symlink escape");
+        let volume = json!({"name": "config", "configMap": {"name": "settings"}});
+        for sub in ["missing", "escape/secret", "nested/missing"] {
+            let pod = subpath_pod(&volume, sub, false);
+            let c = pod.pointer("/spec/containers/0").expect("container");
+            assert!(mounts(&pod, c, dir.path()).is_err(), "{sub}");
+        }
+    }
+
+    /// # Panics
+    /// Panics when emptyDir subPaths are not created writable or follow symlinks.
+    #[test]
+    fn empty_dir_sub_path_creates_writable_directory() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let volume = json!({"name": "scratch", "emptyDir": {}});
+        let pod = subpath_pod(&volume, "cache/data", false);
+        let dirs = emptydir::parse(&pod).expect("parse emptyDir");
+        emptydir::stage(dir.path(), &dirs).expect("stage");
+        let c = pod.pointer("/spec/containers/0").expect("container");
+        let ms = mounts(&pod, c, dir.path()).expect("mounts");
+        let mount = ms.first().expect("mount");
+        let target = emptydir::host_path(dir.path(), "scratch").join("cache/data");
+        assert_eq!(mount.host_path, target.to_str().unwrap());
+        assert!(!mount.readonly);
+        assert_eq!(
+            fs::metadata(&target).expect("dir").permissions().mode() & 0o777,
+            0o777
+        );
+        assert_eq!(
+            fs::metadata(target.parent().expect("parent"))
+                .expect("parent")
+                .permissions()
+                .mode()
+                & 0o777,
+            0o777
+        );
+    }
+
+    /// # Panics
+    /// Panics when emptyDir subPaths follow symlinks outside the Pod root.
+    #[test]
+    fn empty_dir_sub_path_rejects_symlink_escape() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let outside = tempfile::tempdir().expect("outside");
+        let volume = json!({"name": "scratch", "emptyDir": {}});
+        let pod = subpath_pod(&volume, "escape/child", false);
+        let dirs = emptydir::parse(&pod).expect("parse emptyDir");
+        emptydir::stage(dir.path(), &dirs).expect("stage");
+        let root = emptydir::host_path(dir.path(), "scratch");
+        symlink(outside.path(), root.join("escape")).expect("symlink");
+        let c = pod.pointer("/spec/containers/0").expect("container");
+        assert!(mounts(&pod, c, dir.path()).is_err());
+        assert!(!outside.path().join("child").exists());
+        symlink(outside.path(), root.join("final")).expect("final link");
+        let mut link_pod = pod.clone();
+        if let Some(slot) = link_pod.pointer_mut("/spec/containers/0/volumeMounts/0/subPath") {
+            *slot = json!("final");
+        }
+        let c = link_pod.pointer("/spec/containers/0").expect("container");
+        assert!(mounts(&link_pod, c, dir.path()).is_err());
+    }
+
+    /// # Panics
+    /// Panics when PVC subPath creation misses modes or traverses symlinks.
+    #[test]
+    fn pvc_sub_path_creation_and_symlink_refusal() {
+        let root = tempfile::tempdir().expect("root");
+        let outside = tempfile::tempdir().expect("outside");
+        let created = writable_sub_path(root.path(), "data/nested").expect("create");
+        assert!(created.is_dir());
+        assert_eq!(
+            fs::metadata(&created).expect("dir").permissions().mode() & 0o777,
+            0o777
+        );
+        assert_eq!(
+            fs::metadata(root.path().join("data"))
+                .expect("dir")
+                .permissions()
+                .mode()
+                & 0o777,
+            0o777
+        );
+        let file = root.path().join("file");
+        fs::write(&file, b"x").expect("file");
+        assert!(real_root(&file).is_err());
+        assert!(writable_sub_path(root.path(), "file").is_ok());
+        assert!(writable_sub_path(root.path(), "file/child").is_err());
+        symlink(outside.path(), root.path().join("escape")).expect("symlink");
+        assert!(writable_sub_path(root.path(), "escape/child").is_err());
+        assert!(!outside.path().join("child").exists());
+        symlink(outside.path(), root.path().join("final")).expect("final symlink");
+        assert!(writable_sub_path(root.path(), "final").is_err());
+        let link_parent = tempfile::tempdir().expect("link parent");
+        let link_root = link_parent.path().join("root-link");
+        symlink(root.path(), &link_root).expect("root symlink");
+        assert!(writable_sub_path(&link_root, "x").is_err());
     }
 
     /// # Panics
