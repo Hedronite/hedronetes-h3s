@@ -10,12 +10,15 @@ const COLLECTION: &str = "/apis/policy/v1/namespaces/pdb-ns/poddisruptionbudgets
 const TABLE_V1: &str = "application/json;as=Table;v=v1;g=meta.k8s.io";
 
 fn pdb(name: &str, spec: Value) -> Value {
-    json!({
+    let mut body = json!({
         "apiVersion": "policy/v1",
         "kind": "PodDisruptionBudget",
-        "metadata": {"name": name, "namespace": "pdb-ns"},
-        "spec": spec
-    })
+        "metadata": {"name": name, "namespace": "pdb-ns"}
+    });
+    if let Some(object) = body.as_object_mut() {
+        object.insert("spec".into(), spec);
+    }
+    body
 }
 
 fn labeled_pdb(name: &str, app: &str) -> Value {
@@ -27,21 +30,27 @@ fn labeled_pdb(name: &str, app: &str) -> Value {
 }
 
 fn pdb_update(name: &str, rv: &Value, spec: Value) -> Value {
-    json!({
+    let mut body = json!({
         "apiVersion": "policy/v1",
         "kind": "PodDisruptionBudget",
-        "metadata": {"name": name, "namespace": "pdb-ns", "resourceVersion": rv},
-        "spec": spec
-    })
+        "metadata": {"name": name, "namespace": "pdb-ns", "resourceVersion": rv}
+    });
+    if let Some(object) = body.as_object_mut() {
+        object.insert("spec".into(), spec);
+    }
+    body
 }
 
 fn status_body(name: &str, rv: &Value, status: Value) -> Value {
-    json!({
+    let mut body = json!({
         "apiVersion": "policy/v1",
         "kind": "PodDisruptionBudget",
-        "metadata": {"name": name, "namespace": "pdb-ns", "resourceVersion": rv},
-        "status": status
-    })
+        "metadata": {"name": name, "namespace": "pdb-ns", "resourceVersion": rv}
+    });
+    if let Some(object) = body.as_object_mut() {
+        object.insert("status".into(), status);
+    }
+    body
 }
 
 fn status(healthy: i64, allowed: i64) -> Value {

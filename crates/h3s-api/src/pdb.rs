@@ -48,7 +48,7 @@ pub fn validate_status(status: &Value) -> Result<(), Invalid> {
     validate_conditions(status.get("conditions"))
 }
 
-const STATUS_COUNTS: [(&str, &'static str); 5] = [
+const STATUS_COUNTS: [(&str, &str); 5] = [
     (
         "observedGeneration",
         "invalid PodDisruptionBudget status.observedGeneration",
@@ -432,6 +432,13 @@ mod tests {
             validate_spec(&json!({"minAvailable": 1, "maxUnavailable": 1})).is_err(),
             "both budgets rejected"
         );
+        assert!(validate_spec(&json!([])).is_err(), "array spec rejected");
+    }
+
+    /// # Panics
+    /// Panics when invalid PodDisruptionBudget budget values are accepted.
+    #[test]
+    fn pdb_spec_budget_rejects_invalid_values() {
         for (field, message) in [
             (
                 "minAvailable",
@@ -462,7 +469,6 @@ mod tests {
                 );
             }
         }
-        assert!(validate_spec(&json!([])).is_err(), "array spec rejected");
     }
 
     /// # Panics
