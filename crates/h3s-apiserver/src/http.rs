@@ -338,6 +338,7 @@ fn resource_entries(resources: &[&crate::resources::Resource]) -> Vec<Value> {
         entries.push(entry);
         if resource.kind == "Pod" {
             entries.push(json!({"name":"pods/binding","singularName":"","namespaced":true,"kind":"Binding","verbs":["create"]}));
+            entries.push(json!({"name":"pods/eviction","singularName":"","namespaced":true,"group":"policy","version":"v1","kind":"Eviction","verbs":["create"]}));
             entries.push(json!({"name":"pods/log","singularName":"","namespaced":true,"kind":"Pod","verbs":["get"]}));
             entries.push(json!({"name":"pods/exec","singularName":"","namespaced":true,"kind":"Pod","verbs":["create"]}));
         }

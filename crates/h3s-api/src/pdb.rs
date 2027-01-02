@@ -3,7 +3,7 @@
 use serde_json::Value;
 use std::collections::BTreeSet;
 
-/// A PodDisruptionBudget field that violates policy validation.
+/// A PodDisruptionBudget or Eviction field that violates validation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Invalid(&'static str);
 impl Invalid {
@@ -415,10 +415,305 @@ fn valid_label_key(key: &str) -> bool {
     }
 }
 
+/// A normalized `policy/v1` or `policy/v1beta1` Eviction request.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Eviction {
+    name: String,
+    namespace: String,
+    grace_period_seconds: Option<i64>,
+    dry_run: bool,
+    precondition_uid: Option<String>,
+    precondition_resource_version: Option<String>,
+    propagation_policy: Option<String>,
+}
+
+impl Eviction {
+    /// Returns the normalized Pod name.
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// Returns the normalized Pod namespace.
+    pub fn namespace(&self) -> &str {
+        &self.namespace
+    }
+
+    /// Returns an explicit deletion grace period in seconds.
+    pub fn grace_period_seconds(&self) -> Option<i64> {
+        self.grace_period_seconds
+    }
+
+    /// Returns whether the eviction is a dry run from the query or body.
+    pub fn dry_run(&self) -> bool {
+        self.dry_run
+    }
+
+    /// Returns the optional Pod UID precondition.
+    pub fn precondition_uid(&self) -> Option<&str> {
+        self.precondition_uid.as_deref()
+    }
+
+    /// Returns the optional Pod resourceVersion precondition.
+    pub fn precondition_resource_version(&self) -> Option<&str> {
+        self.precondition_resource_version.as_deref()
+    }
+
+    /// Returns the optional deletion propagation policy.
+    pub fn propagation_policy(&self) -> Option<&str> {
+        self.propagation_policy.as_deref()
+    }
+}
+
+#[derive(Default)]
+struct EvictionOptions {
+    grace_period_seconds: Option<i64>,
+    dry_run: bool,
+    precondition_uid: Option<String>,
+    precondition_resource_version: Option<String>,
+    propagation_policy: Option<String>,
+}
+
+/// Parses and normalizes a `policy/v1` or `policy/v1beta1` Eviction payload.
+///
+/// # Errors
+/// Rejects non-Eviction payloads, mismatched metadata, invalid deleteOptions,
+/// and conflicting query/body dry-run settings.
+pub fn parse_eviction(
+    value: &Value,
+    url_name: &str,
+    url_namespace: &str,
+    query_dry_run: bool,
+) -> Result<Eviction, Invalid> {
+    let object = value
+        .as_object()
+        .ok_or(Invalid("Eviction body must be an object"))?;
+    validate_eviction_type(object)?;
+    validate_eviction_metadata(object.get("metadata"), url_name, url_namespace)?;
+    let options = eviction_options(object.get("deleteOptions"), query_dry_run)?;
+    Ok(Eviction {
+        name: url_name.to_owned(),
+        namespace: url_namespace.to_owned(),
+        grace_period_seconds: options.grace_period_seconds,
+        dry_run: options.dry_run,
+        precondition_uid: options.precondition_uid,
+        precondition_resource_version: options.precondition_resource_version,
+        propagation_policy: options.propagation_policy,
+    })
+}
+
+/// # Errors
+/// Returns `Invalid` when apiVersion or kind is not an accepted Eviction.
+fn validate_eviction_type(object: &serde_json::Map<String, Value>) -> Result<(), Invalid> {
+    let version = object.get("apiVersion").and_then(Value::as_str);
+    if !matches!(version, Some("policy/v1" | "policy/v1beta1")) {
+        return Err(Invalid(
+            "Eviction apiVersion must be policy/v1 or policy/v1beta1",
+        ));
+    }
+    if object.get("kind").and_then(Value::as_str) != Some("Eviction") {
+        return Err(Invalid("Eviction kind must be Eviction"));
+    }
+    Ok(())
+}
+
+/// # Errors
+/// Returns `Invalid` when Eviction metadata is malformed or mismatches the URL.
+fn validate_eviction_metadata(
+    metadata: Option<&Value>,
+    url_name: &str,
+    url_namespace: &str,
+) -> Result<(), Invalid> {
+    let Some(metadata) = metadata.filter(|value| !value.is_null()) else {
+        return Ok(());
+    };
+    let object = metadata
+        .as_object()
+        .ok_or(Invalid("Eviction metadata must be an object"))?;
+    validate_eviction_metadata_field(
+        object.get("name"),
+        url_name,
+        "Eviction metadata.name must match Pod name",
+    )?;
+    validate_eviction_metadata_field(
+        object.get("namespace"),
+        url_namespace,
+        "Eviction metadata.namespace must match namespace",
+    )
+}
+
+/// # Errors
+/// Returns `Invalid` when an optional metadata string is not a string or mismatches.
+fn validate_eviction_metadata_field(
+    value: Option<&Value>,
+    expected: &str,
+    message: &'static str,
+) -> Result<(), Invalid> {
+    let Some(value) = value.filter(|entry| !entry.is_null()) else {
+        return Ok(());
+    };
+    let text = value.as_str().ok_or(Invalid(message))?;
+    if !text.is_empty() && text != expected {
+        return Err(Invalid(message));
+    }
+    Ok(())
+}
+
+/// # Errors
+/// Returns `Invalid` when deleteOptions has invalid fields or dry-run settings.
+fn eviction_options(
+    options: Option<&Value>,
+    query_dry_run: bool,
+) -> Result<EvictionOptions, Invalid> {
+    let Some(map) = eviction_options_map(options)? else {
+        return Ok(EvictionOptions {
+            dry_run: query_dry_run,
+            ..EvictionOptions::default()
+        });
+    };
+    let mut parsed = EvictionOptions::default();
+    let (grace_period_seconds, dry_run) = eviction_limits(map, query_dry_run)?;
+    parsed.grace_period_seconds = grace_period_seconds;
+    parsed.dry_run = dry_run;
+    eviction_preconditions(map.get("preconditions"), &mut parsed)?;
+    parsed.propagation_policy = eviction_propagation_policy(map.get("propagationPolicy"))?;
+    Ok(parsed)
+}
+
+/// # Errors
+/// Returns `Invalid` when deleteOptions is present but not an object.
+fn eviction_options_map(
+    options: Option<&Value>,
+) -> Result<Option<&serde_json::Map<String, Value>>, Invalid> {
+    match options {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Object(map)) => Ok(Some(map)),
+        Some(_) => Err(Invalid("Eviction deleteOptions must be an object")),
+    }
+}
+
+/// # Errors
+/// Returns `Invalid` when gracePeriodSeconds or dryRun is invalid.
+fn eviction_limits(
+    map: &serde_json::Map<String, Value>,
+    query_dry_run: bool,
+) -> Result<(Option<i64>, bool), Invalid> {
+    let grace = eviction_grace(map.get("gracePeriodSeconds"))?;
+    let dry_run = eviction_dry_run(map.get("dryRun"), query_dry_run)?;
+    Ok((grace, dry_run))
+}
+
+/// # Errors
+/// Returns `Invalid` when gracePeriodSeconds is not a non-negative integer.
+fn eviction_grace(value: Option<&Value>) -> Result<Option<i64>, Invalid> {
+    let Some(value) = value.filter(|entry| !entry.is_null()) else {
+        return Ok(None);
+    };
+    match value.as_i64() {
+        Some(seconds) if seconds >= 0 => Ok(Some(seconds)),
+        _ => Err(Invalid(
+            "Eviction deleteOptions.gracePeriodSeconds must be a non-negative integer",
+        )),
+    }
+}
+
+/// # Errors
+/// Returns `Invalid` when dryRun is not an array of All or conflicts with query.
+fn eviction_dry_run(value: Option<&Value>, query_dry_run: bool) -> Result<bool, Invalid> {
+    let Some(value) = value.filter(|entry| !entry.is_null()) else {
+        return Ok(query_dry_run);
+    };
+    let items = value
+        .as_array()
+        .ok_or(Invalid("Eviction deleteOptions.dryRun must be an array"))?;
+    validate_dry_run(items, query_dry_run)?;
+    Ok(query_dry_run || !items.is_empty())
+}
+
+/// # Errors
+/// Returns `Invalid` when dryRun items or query/body reconciliation is invalid.
+fn validate_dry_run(items: &[Value], query_dry_run: bool) -> Result<(), Invalid> {
+    if !items.iter().all(|item| item.as_str() == Some("All")) {
+        return Err(Invalid(
+            "Eviction deleteOptions.dryRun must contain only All",
+        ));
+    }
+    if query_dry_run && items.len() > 1 {
+        return Err(Invalid(
+            "non-matching dryRun options in request and content",
+        ));
+    }
+    Ok(())
+}
+
+/// # Errors
+/// Returns `Invalid` when preconditions is not an object or has invalid fields.
+fn eviction_preconditions(
+    value: Option<&Value>,
+    options: &mut EvictionOptions,
+) -> Result<(), Invalid> {
+    let Some(value) = value.filter(|entry| !entry.is_null()) else {
+        return Ok(());
+    };
+    let object = value.as_object().ok_or(Invalid(
+        "Eviction deleteOptions.preconditions must be an object",
+    ))?;
+    options.precondition_uid = eviction_optional_string(
+        object.get("uid"),
+        "Eviction deleteOptions.preconditions.uid must be a string",
+    )?;
+    options.precondition_resource_version = eviction_optional_string(
+        object.get("resourceVersion"),
+        "Eviction deleteOptions.preconditions.resourceVersion must be a string",
+    )?;
+    Ok(())
+}
+
+/// # Errors
+/// Returns `Invalid` when an optional string field is present with a non-string.
+fn eviction_optional_string(
+    value: Option<&Value>,
+    message: &'static str,
+) -> Result<Option<String>, Invalid> {
+    match value.filter(|entry| !entry.is_null()) {
+        None => Ok(None),
+        Some(value) => {
+            let text = value.as_str().ok_or(Invalid(message))?;
+            Ok((!text.is_empty()).then(|| text.to_owned()))
+        }
+    }
+}
+
+/// # Errors
+/// Returns `Invalid` when propagationPolicy is present but not a string.
+fn eviction_propagation_policy(value: Option<&Value>) -> Result<Option<String>, Invalid> {
+    match value.filter(|entry| !entry.is_null()) {
+        None => Ok(None),
+        Some(value) => value
+            .as_str()
+            .map(|text| text.to_owned())
+            .map(Some)
+            .ok_or(Invalid(
+                "Eviction deleteOptions.propagationPolicy must be a string",
+            )),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+
+    /// # Panics
+    /// Panics when `parse_eviction` rejects a valid fixture.
+    fn require_eviction(result: Result<Eviction, Invalid>) -> Option<Eviction> {
+        let ok = result.is_ok();
+        assert!(
+            ok,
+            "eviction parse failed: {:?}",
+            result.as_ref().err().map(|invalid| invalid.message())
+        );
+        result.ok()
+    }
 
     /// # Panics
     /// Panics when PodDisruptionBudget budget validation drifts.
@@ -698,5 +993,249 @@ mod tests {
         assert!(!valid_condition_reason(""), "empty reason");
         assert!(!valid_condition_reason("1bad"), "leading digit reason");
         assert!(!valid_condition_reason("bad-reason"), "hyphen reason");
+    }
+
+    /// # Panics
+    /// Panics when Eviction parsing or accessors drift.
+    #[test]
+    fn eviction_parses_v1_with_accessors() {
+        let body = json!({
+            "apiVersion": "policy/v1",
+            "kind": "Eviction",
+            "metadata": {"name": "web", "namespace": "team-a"},
+            "deleteOptions": {
+                "gracePeriodSeconds": 30,
+                "dryRun": ["All"],
+                "preconditions": {"uid": "uid-1", "resourceVersion": "7"},
+                "propagationPolicy": "Background"
+            }
+        });
+        let Some(eviction) = require_eviction(parse_eviction(&body, "web", "team-a", false)) else {
+            return;
+        };
+        assert_eq!(eviction.name(), "web", "name");
+        assert_eq!(eviction.namespace(), "team-a", "namespace");
+        assert_eq!(eviction.grace_period_seconds(), Some(30), "grace period");
+        assert!(eviction.dry_run(), "body dryRun enabled");
+        assert_eq!(eviction.precondition_uid(), Some("uid-1"), "uid");
+        assert_eq!(
+            eviction.precondition_resource_version(),
+            Some("7"),
+            "resourceVersion"
+        );
+        assert_eq!(
+            eviction.propagation_policy(),
+            Some("Background"),
+            "propagationPolicy"
+        );
+    }
+
+    /// # Panics
+    /// Panics when Eviction defaults or null fields are handled incorrectly.
+    #[test]
+    fn eviction_normalizes_defaults_and_null_options() {
+        let beta = json!({
+            "apiVersion": "policy/v1beta1",
+            "kind": "Eviction",
+            "metadata": {"name": "", "namespace": ""},
+            "deleteOptions": {}
+        });
+        let Some(eviction) = require_eviction(parse_eviction(&beta, "pod-a", "ns-a", false)) else {
+            return;
+        };
+        assert_eq!(eviction.name(), "pod-a", "normalized name");
+        assert_eq!(eviction.namespace(), "ns-a", "normalized namespace");
+        assert_eq!(eviction.grace_period_seconds(), None, "default grace");
+        assert!(!eviction.dry_run(), "default dry run");
+        assert_eq!(eviction.precondition_uid(), None, "default uid");
+        assert_eq!(
+            eviction.precondition_resource_version(),
+            None,
+            "default resourceVersion"
+        );
+        assert_eq!(eviction.propagation_policy(), None, "default policy");
+        let minimal = json!({"apiVersion": "policy/v1", "kind": "Eviction"});
+        let Some(eviction) = require_eviction(parse_eviction(&minimal, "pod-a", "ns-a", true))
+        else {
+            return;
+        };
+        assert!(eviction.dry_run(), "query dry run");
+        let nulls = json!({
+            "apiVersion": "policy/v1",
+            "kind": "Eviction",
+            "metadata": null,
+            "deleteOptions": null
+        });
+        assert!(
+            parse_eviction(&nulls, "pod-a", "ns-a", false).is_ok(),
+            "null metadata and options allowed"
+        );
+    }
+
+    /// # Panics
+    /// Panics when invalid Eviction type or metadata is accepted.
+    #[test]
+    fn eviction_rejects_invalid_type_and_metadata() {
+        let base = json!({"apiVersion": "policy/v1", "kind": "Eviction"});
+        let cases = [
+            json!([]),
+            json!({"apiVersion": "apps/v1", "kind": "Eviction"}),
+            json!({"kind": "Eviction"}),
+            json!({"apiVersion": "policy/v1", "kind": "Pod"}),
+            json!({"apiVersion": "policy/v1"}),
+            json!({"apiVersion": "policy/v1", "kind": "Eviction", "metadata": "bad"}),
+            json!({"apiVersion": "policy/v1", "kind": "Eviction", "metadata": {"name": "other"}}),
+            json!({"apiVersion": "policy/v1", "kind": "Eviction", "metadata": {"namespace": "other"}}),
+            json!({"apiVersion": "policy/v1", "kind": "Eviction", "metadata": {"name": 7}}),
+            json!({"apiVersion": "policy/v1", "kind": "Eviction", "metadata": {"namespace": 7}}),
+        ];
+        assert!(
+            parse_eviction(&base, "pod-a", "ns-a", false).is_ok(),
+            "base fixture valid"
+        );
+        for case in cases {
+            assert!(
+                parse_eviction(&case, "pod-a", "ns-a", false).is_err(),
+                "invalid eviction accepted: {case}"
+            );
+        }
+    }
+
+    /// # Panics
+    /// Panics when Eviction gracePeriodSeconds validation drifts.
+    #[test]
+    fn eviction_validates_grace_period() {
+        for (value, expected) in [
+            (json!(null), Some(None)),
+            (json!(0), Some(Some(0))),
+            (json!(30), Some(Some(30))),
+            (json!(-1), None),
+            (json!("30"), None),
+            (json!(1.5), None),
+            (json!(true), None),
+        ] {
+            let body = json!({
+                "apiVersion": "policy/v1",
+                "kind": "Eviction",
+                "deleteOptions": {"gracePeriodSeconds": value}
+            });
+            let parsed = parse_eviction(&body, "pod-a", "ns-a", false);
+            assert_eq!(
+                parsed.ok().map(|eviction| eviction.grace_period_seconds()),
+                expected,
+                "gracePeriodSeconds {value}"
+            );
+        }
+    }
+
+    /// # Panics
+    /// Panics when Eviction dryRun validation or reconciliation drifts.
+    #[test]
+    fn eviction_reconciles_dry_run() {
+        let cases = [
+            (json!(null), false, Some(false)),
+            (json!(null), true, Some(true)),
+            (json!([]), true, Some(true)),
+            (json!(["All"]), false, Some(true)),
+            (json!(["All"]), true, Some(true)),
+            (json!(["All", "All"]), false, Some(true)),
+            (json!(["All", "All"]), true, None),
+            (json!("All"), false, None),
+            (json!(["None"]), false, None),
+            (json!([1]), false, None),
+        ];
+        for (dry_run, query_dry_run, expected) in cases {
+            let body = json!({
+                "apiVersion": "policy/v1",
+                "kind": "Eviction",
+                "deleteOptions": {"dryRun": dry_run}
+            });
+            let parsed = parse_eviction(&body, "pod-a", "ns-a", query_dry_run);
+            assert_eq!(
+                parsed.ok().map(|eviction| eviction.dry_run()),
+                expected,
+                "dryRun {dry_run} query {query_dry_run}"
+            );
+        }
+        let bad_options = json!({
+            "apiVersion": "policy/v1",
+            "kind": "Eviction",
+            "deleteOptions": "bad"
+        });
+        assert!(
+            parse_eviction(&bad_options, "pod-a", "ns-a", false).is_err(),
+            "non-object deleteOptions rejected"
+        );
+    }
+
+    /// # Panics
+    /// Panics when Eviction preconditions validation drifts.
+    #[test]
+    fn eviction_validates_preconditions() {
+        let parse = |preconditions: Value| {
+            let body = json!({
+                "apiVersion": "policy/v1",
+                "kind": "Eviction",
+                "deleteOptions": {"preconditions": preconditions}
+            });
+            parse_eviction(&body, "pod-a", "ns-a", false)
+        };
+        let Some(both) = require_eviction(parse(json!({"uid": "u", "resourceVersion": "7"})))
+        else {
+            return;
+        };
+        assert_eq!(both.precondition_uid(), Some("u"), "uid");
+        assert_eq!(both.precondition_resource_version(), Some("7"), "rv");
+        let Some(empty) = require_eviction(parse(json!({"uid": "", "resourceVersion": ""}))) else {
+            return;
+        };
+        assert_eq!(empty.precondition_uid(), None, "empty uid ignored");
+        assert_eq!(
+            empty.precondition_resource_version(),
+            None,
+            "empty rv ignored"
+        );
+        let Some(none) = require_eviction(parse(Value::Null)) else {
+            return;
+        };
+        assert_eq!(none.precondition_uid(), None, "null uid");
+        for invalid in [
+            json!("bad"),
+            json!({"uid": 1}),
+            json!({"resourceVersion": 2}),
+        ] {
+            assert!(parse(invalid.clone()).is_err(), "invalid {invalid}");
+        }
+    }
+
+    /// # Panics
+    /// Panics when Eviction propagationPolicy validation drifts.
+    #[test]
+    fn eviction_validates_propagation_policy() {
+        let parse = |policy: Value| {
+            let body = json!({
+                "apiVersion": "policy/v1",
+                "kind": "Eviction",
+                "deleteOptions": {"propagationPolicy": policy}
+            });
+            parse_eviction(&body, "pod-a", "ns-a", false)
+        };
+        let Some(background) = require_eviction(parse(json!("Background"))) else {
+            return;
+        };
+        assert_eq!(
+            background.propagation_policy(),
+            Some("Background"),
+            "policy accessor"
+        );
+        let Some(empty) = require_eviction(parse(json!(""))) else {
+            return;
+        };
+        assert_eq!(empty.propagation_policy(), Some(""), "empty policy kept");
+        let Some(none) = require_eviction(parse(Value::Null)) else {
+            return;
+        };
+        assert_eq!(none.propagation_policy(), None, "null policy");
+        assert!(parse(json!(7)).is_err(), "numeric policy rejected");
     }
 }

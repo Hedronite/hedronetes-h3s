@@ -421,6 +421,7 @@ impl Target {
             .or_else(|| Self::parse_resource(path.strip_suffix("/status")?, Some("status")))
             .or_else(|| Self::parse_resource(path.strip_suffix("/approval")?, Some("approval")))
             .or_else(|| Self::parse_resource(path.strip_suffix("/binding")?, Some("binding")))
+            .or_else(|| Self::parse_resource(path.strip_suffix("/eviction")?, Some("eviction")))
             .or_else(|| Self::parse_resource(path.strip_suffix("/log")?, Some("log")))
             .or_else(|| Self::parse_resource(path.strip_suffix("/exec")?, Some("exec")))
             .or_else(|| Self::parse_resource(path.strip_suffix("/token")?, Some("token")))
@@ -507,7 +508,7 @@ fn valid_target_names(resource: &Resource, namespace: Option<&str>, name: Option
 }
 
 fn is_pod_subresource(sub: &str) -> bool {
-    matches!(sub, "binding" | "log" | "exec")
+    matches!(sub, "binding" | "log" | "exec" | "eviction")
 }
 
 fn lifecycle_subresource_allowed(resource: &Resource, sub: &str) -> Option<bool> {
@@ -746,6 +747,16 @@ mod tests {
         assert!(subresource_matches_kind(sa, "token"));
         assert!(!subresource_matches_kind(sa, "other"));
         assert!(!subresource_matches_kind(pod, "token"));
+        assert!(subresource_matches_kind(pod, "eviction"));
+        assert_eq!(
+            Target::parse("/api/v1/namespaces/default/pods/web/eviction")
+                .and_then(|target| target.subresource),
+            Some("eviction")
+        );
+        assert!(
+            Target::parse("/api/v1/namespaces/default/configmaps/foo/eviction").is_none(),
+            "eviction only applies to Pods"
+        );
     }
 
     /// # Panics

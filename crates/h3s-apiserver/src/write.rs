@@ -236,7 +236,37 @@ async fn delete_write(write: &Write<'_>, content_type: &str, bytes: &[u8]) -> Re
 }
 
 /// # Errors
-/// Propagates errors from `/binding` or `/scale` subresource write handlers.
+/// Returns 400, 404, 409, or 422 when an Eviction payload or Pod deletion fails.
+///
+/// # Panics
+/// Panics when the resolved eviction target lacks a Pod name or namespace.
+async fn eviction_write(write: &Write<'_>, content_type: &str, bytes: &[u8]) -> Result<Response> {
+    let value = wire::decode(bytes, content_type)?;
+    let name = write.target.name.as_deref().expect("eviction target name");
+    let namespace = write
+        .target
+        .namespace
+        .as_deref()
+        .expect("eviction namespace");
+    let eviction = h3s_api::pdb::parse_eviction(&value, name, namespace, write.dry_run)
+        .map_err(|error| bad(error.message()))?;
+    let options = json!({
+        "gracePeriodSeconds": eviction.grace_period_seconds(),
+        "preconditions": {
+            "uid": eviction.precondition_uid(),
+            "resourceVersion": eviction.precondition_resource_version()
+        },
+        "propagationPolicy": eviction.propagation_policy()
+    });
+    if eviction.dry_run() {
+        write.prepare_delete(&options).await?;
+        return Ok(success(201));
+    }
+    write.delete(options).await
+}
+
+/// # Errors
+/// Propagates errors from `/binding`, `/eviction`, or `/scale` subresource write handlers.
 async fn dispatch_subresource_write(
     write: &Write<'_>,
     content_type: &str,
@@ -244,6 +274,7 @@ async fn dispatch_subresource_write(
 ) -> Result<Option<Response>> {
     match write.target.subresource {
         Some("binding") => binding_write(write, content_type, bytes).await.map(Some),
+        Some("eviction") => eviction_write(write, content_type, bytes).await.map(Some),
         Some("scale") => scale_write(write, content_type, bytes).await.map(Some),
         _ if write.verb == "delete" => delete_write(write, content_type, bytes).await.map(Some),
         _ => Ok(None),
