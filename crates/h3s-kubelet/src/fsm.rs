@@ -339,7 +339,7 @@ fn on_pending(event: &PodEvent) -> (PodRuntimeState, Vec<PodEffect>) {
     match event {
         PodEvent::EnsureSandbox => (
             PodRuntimeState::SandboxCreating,
-            vec![PodEffect::PrepareVolumes, PodEffect::CreateSandbox],
+            vec![PodEffect::CreateSandbox, PodEffect::PrepareVolumes],
         ),
         PodEvent::SandboxObserved { sandbox_id } => (
             PodRuntimeState::SandboxReady,
@@ -417,7 +417,7 @@ fn on_error_state(reason: String, event: &PodEvent) -> (PodRuntimeState, Vec<Pod
     match event {
         PodEvent::EnsureSandbox => (
             PodRuntimeState::SandboxCreating,
-            vec![PodEffect::PrepareVolumes, PodEffect::CreateSandbox],
+            vec![PodEffect::CreateSandbox, PodEffect::PrepareVolumes],
         ),
         PodEvent::SandboxObserved { sandbox_id } => (
             PodRuntimeState::SandboxReady,
@@ -700,7 +700,7 @@ mod tests {
         assert_eq!(s1, PodRuntimeState::SandboxCreating);
         assert_eq!(
             e1,
-            vec![PodEffect::PrepareVolumes, PodEffect::CreateSandbox]
+            vec![PodEffect::CreateSandbox, PodEffect::PrepareVolumes]
         );
         let ev = PodEvent::SandboxCreated {
             sandbox_id: "s1".into(),

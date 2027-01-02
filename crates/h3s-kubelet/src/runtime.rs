@@ -371,6 +371,7 @@ impl Runtime {
             probes,
         };
         let (sandbox_id, ip) = self.ensure_sandbox(&ctx, prep.existing).await?;
+        refresh_projected_volumes(&ctx, &ip).await?;
         let (statuses, rollup) = self.reconcile_containers(&ctx, &sandbox_id, &ip).await?;
         Ok(finish_pod_status(agent, p, &ip, &statuses, &rollup))
     }
@@ -536,13 +537,23 @@ async fn apply_sandbox_effect(
     sandbox_id: &mut Option<String>,
 ) -> Result<()> {
     match effect {
-        fsm::PodEffect::PrepareVolumes => volumes::prepare(ctx.agent, ctx.pod, ctx.root).await,
+        fsm::PodEffect::PrepareVolumes => prepare_volumes_effect(ctx, sandbox_id).await,
         fsm::PodEffect::CreateSandbox => create_sandbox_effect(ctx, sandbox_id).await,
         fsm::PodEffect::ReconcileContainers { sandbox_id: id } => {
             reconcile_sandbox_effect(ctx, id, sandbox_id).await
         }
         _ => Ok(()),
     }
+}
+/// # Errors
+/// Returns an error when sandbox IP lookup or volume preparation fails.
+async fn prepare_volumes_effect(ctx: &PodSyncCtx<'_>, sandbox_id: &Option<String>) -> Result<()> {
+    let pod_ip = match sandbox_id.as_deref() {
+        Some(id) => sandbox_ip(ctx.cri, id).await?,
+        None => String::new(),
+    };
+    let host_ip = ctx.agent.ip.to_string();
+    volumes::prepare(ctx.agent, ctx.pod, ctx.root, &pod_ip, &host_ip).await
 }
 /// # Errors
 async fn create_sandbox_effect(
@@ -553,14 +564,19 @@ async fn create_sandbox_effect(
     Ok(())
 }
 /// # Errors
+/// Returns an error when post-sandbox projected volume refresh fails.
+async fn refresh_projected_volumes(ctx: &PodSyncCtx<'_>, pod_ip: &str) -> Result<()> {
+    let host_ip = ctx.agent.ip.to_string();
+    volumes::refresh(ctx.agent, ctx.pod, ctx.root, pod_ip, &host_ip).await
+}
+/// # Errors
 async fn reconcile_sandbox_effect(
     ctx: &PodSyncCtx<'_>,
     id: &str,
     sandbox_id: &mut Option<String>,
 ) -> Result<()> {
-    volumes::prepare(ctx.agent, ctx.pod, ctx.root).await?;
     *sandbox_id = Some(id.to_owned());
-    Ok(())
+    prepare_volumes_effect(ctx, sandbox_id).await
 }
 fn hash_matches(matches: &[&Container], config: &ContainerConfig) -> bool {
     matches
@@ -1870,6 +1886,7 @@ mod tests {
         sandbox_configs: Vec<v1::PodSandboxConfig>,
         container_configs: Vec<v1::ContainerConfig>,
         status_conditions: Option<Vec<v1::RuntimeCondition>>,
+        pod_ip: String,
     }
 
     impl FakeState {
@@ -1988,6 +2005,11 @@ mod tests {
                 .iter()
                 .find(|sandbox| sandbox.id == id)
                 .ok_or_else(|| tonic::Status::not_found("sandbox missing"))?;
+            let ip = if state.pod_ip.is_empty() {
+                "10.42.0.10".to_owned()
+            } else {
+                state.pod_ip.clone()
+            };
             Ok(tonic::Response::new(v1::PodSandboxStatusResponse {
                 status: Some(v1::PodSandboxStatus {
                     id: sandbox.id.clone(),
@@ -1995,7 +2017,7 @@ mod tests {
                     state: sandbox.state,
                     created_at: sandbox.created_at,
                     network: Some(v1::PodSandboxNetworkStatus {
-                        ip: "10.42.0.10".into(),
+                        ip,
                         ..Default::default()
                     }),
                     labels: sandbox.labels.clone(),
@@ -3571,6 +3593,81 @@ mod tests {
         assert_eq!(
             format_container_log(raw, false, None, None, None),
             b"hi\nraw\n"
+        );
+    }
+
+    fn downward_pod(uid: &str) -> Value {
+        let mut pod = test_pod(uid, None);
+        if let Some(meta) = pod.get_mut("metadata").and_then(Value::as_object_mut) {
+            meta.insert("labels".into(), json!({"z": "last", "a": "first"}));
+            meta.insert("annotations".into(), json!({"b": "two", "a": "one"}));
+        }
+        if let Some(spec) = pod.get_mut("spec").and_then(Value::as_object_mut) {
+            spec.insert(
+                "volumes".into(),
+                json!([{"name": "down", "downwardAPI": {"defaultMode": 416, "items": [
+                    {"path": "labels", "fieldRef": {"fieldPath": "metadata.labels"}},
+                    {"path": "ip", "fieldRef": {"fieldPath": "status.podIP"}, "mode": 384}
+                ]}}]),
+            );
+            if let Some(container) = spec
+                .get_mut("containers")
+                .and_then(Value::as_array_mut)
+                .and_then(|list| list.first_mut())
+                .and_then(Value::as_object_mut)
+            {
+                container.insert(
+                    "volumeMounts".into(),
+                    json!([{"name": "down", "mountPath": "/down"}]),
+                );
+            }
+        }
+        pod
+    }
+
+    /// # Panics
+    /// Panics when the real sandbox IP is not written before container creation.
+    #[tokio::test]
+    async fn downward_volume_uses_real_sandbox_ip_before_container_creation() {
+        let f = sweep_fixture().await;
+        f.state.lock().expect("fake cri state").pod_ip = "10.42.0.77".into();
+        let cri = f.runtime.cached_cri().await.expect("cri");
+        let base = test_pod("u-down", None);
+        let (root, sbx) = make_sbx(&f, &base, "u-down");
+        let pod = downward_pod("u-down");
+        let ctx = make_ctx(&cri, &f, &pod, "u-down", &root, &sbx);
+        let sbx_id = run_sandbox(&cri, &sbx, "youki").await.expect("sandbox");
+        let ip = sandbox_ip(&cri, &sbx_id).await.expect("ip");
+        assert_eq!(ip, "10.42.0.77");
+        refresh_projected_volumes(&ctx, &ip)
+            .await
+            .expect("refresh volumes");
+        let volume = root.join("volumes").join("down");
+        assert_eq!(
+            std::fs::read_to_string(volume.join("ip")).expect("ip file"),
+            "10.42.0.77"
+        );
+        assert_eq!(
+            std::fs::read_to_string(volume.join("labels")).expect("labels file"),
+            "a=\"first\"\nz=\"last\"\n"
+        );
+        assert!(
+            f.state
+                .lock()
+                .expect("fake cri state")
+                .containers
+                .is_empty(),
+            "no container before disk write"
+        );
+        let (statuses, _) = f
+            .runtime
+            .reconcile_containers(&ctx, &sbx_id, &ip)
+            .await
+            .expect("containers");
+        assert_eq!(statuses.len(), 1);
+        assert_eq!(
+            std::fs::read_to_string(volume.join("ip")).expect("ip file"),
+            "10.42.0.77"
         );
     }
 
