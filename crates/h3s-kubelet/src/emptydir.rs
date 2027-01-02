@@ -789,6 +789,9 @@ mod tests {
         );
         assert!(memory_mounted(&nonutf8).is_err(), "non UTF-8 path rejected");
         let dir = tempfile::tempdir().expect("dir");
+        if mount_tmpfs(dir.path(), 64).is_ok() {
+            unmount_tmpfs(dir.path()).expect("unmount test tmpfs");
+        }
         let result = memory_mounted(&dir.path().join("missing"));
         if cfg!(target_os = "linux") {
             assert!(
@@ -803,6 +806,19 @@ mod tests {
             "unmount hook validates real directory"
         );
         unmount_if_mounted(dir.path()).expect("real dir no-op");
+    }
+
+    /// # Panics
+    /// Panics when mountinfo does not match the platform's expected source.
+    #[test]
+    fn mountinfo_returns_platform_source() {
+        if cfg!(target_os = "linux") {
+            let info = mountinfo().expect("Linux mountinfo");
+            assert!(!info.is_empty(), "mountinfo non-empty");
+            assert!(info.contains(" - "), "mountinfo has separators");
+        } else {
+            assert!(mountinfo().is_err(), "non-Linux mountinfo unsupported");
+        }
     }
 
     /// # Panics

@@ -1947,6 +1947,25 @@ mod tests {
     }
 
     /// # Panics
+    /// Panics when projection staging swallows a blocked root error.
+    #[test]
+    fn stage_projections_rejects_blocked_root() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let blocked = dir.path().join("pod");
+        fs::write(&blocked, b"x").expect("blocked file");
+        let data = PreparedPod {
+            prepared: vec![],
+            account: None,
+            claim_paths: vec![],
+            empty_dirs: vec![],
+        };
+        assert!(
+            stage_projections(&blocked, &data).is_err(),
+            "blocked projection root rejected"
+        );
+    }
+
+    /// # Panics
     /// Panics when emptyDir-only detection requires extra mounted inputs.
     #[test]
     fn empty_dir_only_accepts_pure_empty_dir() {
