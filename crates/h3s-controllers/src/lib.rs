@@ -30,14 +30,14 @@ pub use servicelb::{run_servicelb, servicelb_once, SERVICELB_CONTROLLER_ID};
 use std::{collections::BTreeMap, sync::Arc, time::Duration};
 pub use traefik::{run_traefik, Gateway as TraefikGateway, TRAEFIK_CONTROLLER_ID};
 pub use workload::{
-    cronjob_once, cronjob_once_at_epoch, daemonset_once, deployment_once, endpoint_gc_once,
-    endpoints_once, gc_once, job_once, mirror_endpoints_once, replicaset_once,
+    cronjob_once, cronjob_once_at_epoch, daemonset_once, deployment_once, disruption_once,
+    endpoint_gc_once, endpoints_once, gc_once, job_once, mirror_endpoints_once, replicaset_once,
     run_cronjob_controller, run_daemonset_controller, run_deployment_controller,
-    run_endpoint_controller, run_job_controller, run_replicaset_controller,
-    run_statefulset_controller, run_workload_gc, statefulset_once, CronSchedule,
-    CRONJOB_CONTROLLER_ID, DAEMONSET_CONTROLLER_ID, DEPLOYMENT_CONTROLLER_ID,
-    ENDPOINT_CONTROLLER_ID, JOB_CONTROLLER_ID, REPLICASET_CONTROLLER_ID, STATEFULSET_CONTROLLER_ID,
-    WORKLOAD_GC_ID,
+    run_disruption_controller, run_endpoint_controller, run_job_controller,
+    run_replicaset_controller, run_statefulset_controller, run_workload_gc, statefulset_once,
+    CronSchedule, CRONJOB_CONTROLLER_ID, DAEMONSET_CONTROLLER_ID, DEPLOYMENT_CONTROLLER_ID,
+    DISRUPTION_CONTROLLER_ID, ENDPOINT_CONTROLLER_ID, JOB_CONTROLLER_ID, REPLICASET_CONTROLLER_ID,
+    STATEFULSET_CONTROLLER_ID, WORKLOAD_GC_ID,
 };
 
 pub const CRATE_NAME: &str = env!("CARGO_PKG_NAME");

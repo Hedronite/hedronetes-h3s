@@ -314,6 +314,22 @@ async fn scheduler_and_network_roles(api: &Api) -> Result {
 }
 
 /// # Errors
+/// Returns the storage error when the disruption controller role cannot be created.
+async fn disruption_controller_role(api: &Api) -> Result {
+    cluster_role(
+        api,
+        "h3s-disruption-controller",
+        json!([
+            {"apiGroups":["policy"],"resources":["poddisruptionbudgets"],"verbs":["get","list","watch"]},
+            {"apiGroups":["policy"],"resources":["poddisruptionbudgets/status"],"verbs":["update","patch"]},
+            {"apiGroups":[""],"resources":["pods"],"verbs":["get","list","watch"]}
+        ]),
+        user("system:h3s:disruption-controller"),
+    )
+    .await
+}
+
+/// # Errors
 /// Returns the storage error when a workload controller role cannot be created.
 async fn workload_controller_roles(api: &Api) -> Result {
     for (name, identity, rules) in [
@@ -478,7 +494,8 @@ async fn rbac_core(api: &Api) -> Result {
 async fn rbac_workloads(api: &Api) -> Result {
     workload_controller_roles(api).await?;
     workload_state_roles(api).await?;
-    batch_and_addon_roles(api).await
+    batch_and_addon_roles(api).await?;
+    disruption_controller_role(api).await
 }
 
 /// # Errors

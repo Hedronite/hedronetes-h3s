@@ -3,6 +3,7 @@ mod cron;
 mod cronjob;
 mod daemonset;
 mod deployment;
+mod disruption;
 mod endpoints;
 mod job;
 mod replicaset;
@@ -15,6 +16,7 @@ pub use cronjob::{
 };
 pub use daemonset::{daemonset_once, run_daemonset_controller, DAEMONSET_CONTROLLER_ID};
 pub use deployment::{deployment_once, run_deployment_controller};
+pub use disruption::{disruption_once, run_disruption_controller, DISRUPTION_CONTROLLER_ID};
 pub use endpoints::{
     endpoint_gc_once, endpoints_once, mirror_endpoints_once, run_endpoint_controller,
     ENDPOINT_CONTROLLER_ID,

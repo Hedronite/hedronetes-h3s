@@ -1087,6 +1087,284 @@ fn update_disruption_condition(status: &mut serde_json::Map<String, Value>, now:
     status.insert("conditions".to_owned(), Value::Array(conditions));
 }
 
+/// A computed `PodDisruptionBudgetStatus` for a PDB and its matching Pods.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PdbStatus {
+    value: Value,
+}
+
+impl PdbStatus {
+    /// Returns the Kubernetes `PodDisruptionBudgetStatus` JSON object.
+    pub fn value(&self) -> &Value {
+        &self.value
+    }
+
+    /// Consumes the status and returns its JSON object.
+    pub fn into_value(self) -> Value {
+        self.value
+    }
+
+    /// Returns the number of expected non-terminal matching Pods.
+    pub fn expected_pods(&self) -> i64 {
+        status_i64(&self.value, "expectedPods")
+    }
+
+    /// Returns the number of currently healthy matching Pods.
+    pub fn current_healthy(&self) -> i64 {
+        status_i64(&self.value, "currentHealthy")
+    }
+
+    /// Returns the desired number of healthy Pods.
+    pub fn desired_healthy(&self) -> i64 {
+        status_i64(&self.value, "desiredHealthy")
+    }
+
+    /// Returns the number of disruptions currently allowed.
+    pub fn disruptions_allowed(&self) -> i64 {
+        status_i64(&self.value, "disruptionsAllowed")
+    }
+
+    /// Returns the PDB generation observed by this status.
+    pub fn observed_generation(&self) -> i64 {
+        status_i64(&self.value, "observedGeneration")
+    }
+
+    /// Returns the pruned map of disrupted Pod timestamps.
+    pub fn disrupted_pods(&self) -> Option<&serde_json::Map<String, Value>> {
+        self.value.get("disruptedPods").and_then(Value::as_object)
+    }
+
+    fn new(
+        counts: (i64, i64, i64, i64),
+        observed_generation: i64,
+        disrupted_pods: serde_json::Map<String, Value>,
+        conditions: Vec<Value>,
+    ) -> Self {
+        let (expected_pods, current_healthy, desired_healthy, disruptions_allowed) = counts;
+        let mut status = serde_json::Map::new();
+        status.insert("expectedPods".to_owned(), Value::from(expected_pods));
+        status.insert("currentHealthy".to_owned(), Value::from(current_healthy));
+        status.insert("desiredHealthy".to_owned(), Value::from(desired_healthy));
+        status.insert(
+            "disruptionsAllowed".to_owned(),
+            Value::from(disruptions_allowed),
+        );
+        status.insert(
+            "observedGeneration".to_owned(),
+            Value::from(observed_generation),
+        );
+        if !disrupted_pods.is_empty() {
+            status.insert("disruptedPods".to_owned(), Value::Object(disrupted_pods));
+        }
+        status.insert("conditions".to_owned(), Value::Array(conditions));
+        Self {
+            value: Value::Object(status),
+        }
+    }
+}
+
+/// Computes a PDB status from the PDB object, candidate Pods, and RFC 3339 time.
+pub fn compute_pdb_status(pdb: &Value, pods: &[Value], now: &str) -> PdbStatus {
+    let matching = matching_pods(pdb, pods);
+    let expected_pods = count_i64(matching.iter().filter(|pod| !is_terminal_pod(pod)).count());
+    let disrupted = pruned_disrupted_pods(pdb, &matching, now);
+    let current_healthy = count_current_healthy(&matching, &disrupted);
+    let desired_healthy = desired_healthy(pdb.get("spec").unwrap_or(&Value::Null), expected_pods);
+    let disruptions_allowed = current_healthy.saturating_sub(desired_healthy).max(0);
+    let generation = pdb
+        .pointer("/metadata/generation")
+        .and_then(Value::as_i64)
+        .unwrap_or(0);
+    let status = pdb.get("status").unwrap_or(&Value::Null);
+    let conditions =
+        computed_conditions(status, disruptions_allowed, expected_pods, generation, now);
+    PdbStatus::new(
+        (
+            expected_pods,
+            current_healthy,
+            desired_healthy,
+            disruptions_allowed,
+        ),
+        generation,
+        disrupted,
+        conditions,
+    )
+}
+
+fn matching_pods<'a>(pdb: &Value, pods: &'a [Value]) -> Vec<&'a Value> {
+    let spec = pdb.get("spec").unwrap_or(&Value::Null);
+    pods.iter()
+        .filter(|pod| same_namespace(pdb, pod) && matches_selector(spec, pod_labels(pod)))
+        .collect()
+}
+
+fn pod_labels(pod: &Value) -> &Value {
+    pod.get("metadata")
+        .and_then(|metadata| metadata.get("labels"))
+        .unwrap_or(&Value::Null)
+}
+
+fn same_namespace(pdb: &Value, pod: &Value) -> bool {
+    let namespace = pdb
+        .pointer("/metadata/namespace")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    namespace.is_empty()
+        || pod.pointer("/metadata/namespace").and_then(Value::as_str) == Some(namespace)
+}
+
+fn count_i64(count: usize) -> i64 {
+    i64::try_from(count).unwrap_or(i64::MAX)
+}
+
+fn pod_name(pod: &Value) -> &str {
+    pod.pointer("/metadata/name")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+}
+
+fn pruned_disrupted_pods(
+    pdb: &Value,
+    matching: &[&Value],
+    now: &str,
+) -> serde_json::Map<String, Value> {
+    pdb.pointer("/status/disruptedPods")
+        .and_then(Value::as_object)
+        .map(|existing| {
+            existing
+                .iter()
+                .filter(|(name, timestamp)| keep_disrupted(name, timestamp, matching, now))
+                .map(|(name, timestamp)| (name.clone(), timestamp.clone()))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn keep_disrupted(name: &str, timestamp: &Value, matching: &[&Value], now: &str) -> bool {
+    let Some(pod) = matching.iter().find(|pod| pod_name(pod) == name) else {
+        return false;
+    };
+    if is_terminal_pod(pod) {
+        return false;
+    }
+    timestamp
+        .as_str()
+        .is_some_and(|stamp| within_deletion_timeout(stamp, now))
+}
+
+fn within_deletion_timeout(stamp: &str, now: &str) -> bool {
+    let Some(stamp) = parse_timestamp(stamp) else {
+        return false;
+    };
+    let Some(now) = parse_timestamp(now) else {
+        return true;
+    };
+    now - stamp <= time::Duration::minutes(2)
+}
+
+fn parse_timestamp(text: &str) -> Option<time::OffsetDateTime> {
+    time::OffsetDateTime::parse(text, &time::format_description::well_known::Rfc3339).ok()
+}
+
+fn count_current_healthy(matching: &[&Value], disrupted: &serde_json::Map<String, Value>) -> i64 {
+    count_i64(
+        matching
+            .iter()
+            .filter(|pod| is_current_healthy(pod, disrupted))
+            .count(),
+    )
+}
+
+fn is_current_healthy(pod: &Value, disrupted: &serde_json::Map<String, Value>) -> bool {
+    !is_terminal_pod(pod)
+        && !is_deleting_pod(pod)
+        && is_running_ready(pod)
+        && !disrupted.contains_key(pod_name(pod))
+}
+
+fn is_running_ready(pod: &Value) -> bool {
+    pod.pointer("/status/phase").and_then(Value::as_str) == Some("Running") && is_pod_ready(pod)
+}
+
+fn computed_conditions(
+    status: &Value,
+    allowed: i64,
+    expected: i64,
+    generation: i64,
+    now: &str,
+) -> Vec<Value> {
+    let mut conditions = status
+        .get("conditions")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let index = conditions.iter().position(|condition| {
+        condition.get("type").and_then(Value::as_str) == Some("DisruptionAllowed")
+    });
+    let condition = disruption_allowed_condition(
+        index.and_then(|index| conditions.get(index)),
+        allowed,
+        expected,
+        generation,
+        now,
+    );
+    if let Some(index) = index {
+        if let Some(slot) = conditions.get_mut(index) {
+            *slot = condition;
+        }
+    } else {
+        conditions.push(condition);
+    }
+    conditions
+}
+
+fn disruption_allowed_condition(
+    previous: Option<&Value>,
+    allowed: i64,
+    expected: i64,
+    generation: i64,
+    now: &str,
+) -> Value {
+    let (status, reason) = condition_state(allowed, expected);
+    let same_status = previous
+        .is_some_and(|condition| condition.get("status").and_then(Value::as_str) == Some(status));
+    let last_transition = if same_status {
+        previous
+            .and_then(|condition| condition.get("lastTransitionTime"))
+            .and_then(Value::as_str)
+            .filter(|value| !value.is_empty())
+            .unwrap_or(now)
+    } else {
+        now
+    };
+    let message = if same_status {
+        previous
+            .and_then(|condition| condition.get("message"))
+            .and_then(Value::as_str)
+            .unwrap_or("")
+    } else {
+        ""
+    };
+    serde_json::json!({
+        "type": "DisruptionAllowed",
+        "status": status,
+        "observedGeneration": generation,
+        "lastTransitionTime": last_transition,
+        "reason": reason,
+        "message": message
+    })
+}
+
+fn condition_state(allowed: i64, expected: i64) -> (&'static str, &'static str) {
+    if allowed > 0 {
+        ("True", "SufficientPods")
+    } else if expected == 0 {
+        ("False", "NoPods")
+    } else {
+        ("False", "InsufficientPods")
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2610,6 +2888,372 @@ mod tests {
             updated.pointer("/status/conditions/0/lastTransitionTime"),
             Some(&json!(now)),
             "empty transition time replaced"
+        );
+    }
+
+    fn ready_pod(name: &str, app: &str) -> Value {
+        test_pod(name, json!({"app": app}), running_ready())
+    }
+
+    fn unready_pod(name: &str, app: &str) -> Value {
+        test_pod(name, json!({"app": app}), running_unready())
+    }
+
+    fn status_pdb(spec: Value, status: Value) -> Value {
+        test_pdb("web", spec, status)
+    }
+
+    /// # Panics
+    /// Panics when minAvailable counts, accessors, or True conditions drift.
+    #[test]
+    fn pdb_status_compute_counts_and_min_available() {
+        let pdb = status_pdb(
+            json!({"minAvailable": 1, "selector": {"matchLabels": {"app": "web"}}}),
+            json!({}),
+        );
+        let mut other_ns = ready_pod("other-ns", "web");
+        set_path(&mut other_ns, &["metadata", "namespace"], json!("other"));
+        let pods = vec![
+            ready_pod("one", "web"),
+            ready_pod("two", "web"),
+            unready_pod("three", "web"),
+            test_pod("done", json!({"app": "web"}), json!({"phase": "Succeeded"})),
+            ready_pod("other-app", "api"),
+            other_ns,
+        ];
+        let now = "2026-01-02T00:00:00Z";
+        let status = compute_pdb_status(&pdb, &pods, now);
+        assert_eq!(
+            status.expected_pods(),
+            3,
+            "expected excludes terminal/other"
+        );
+        assert_eq!(status.current_healthy(), 2, "current healthy ready running");
+        assert_eq!(status.desired_healthy(), 1, "minAvailable desired");
+        assert_eq!(status.disruptions_allowed(), 1, "disruptions allowed");
+        assert_eq!(status.observed_generation(), 1, "generation observed");
+        assert_eq!(status.disrupted_pods(), None, "no disrupted pods");
+        let value = status.into_value();
+        assert_eq!(
+            value.pointer("/desiredHealthy"),
+            Some(&json!(1)),
+            "into_value"
+        );
+        assert_eq!(
+            value.pointer("/conditions/0/status"),
+            Some(&json!("True")),
+            "condition status"
+        );
+    }
+
+    /// # Panics
+    /// Panics when status ignores the PDB metadata generation.
+    #[test]
+    fn pdb_status_compute_uses_pdb_generation() {
+        let mut pdb = status_pdb(
+            json!({"minAvailable": 1, "selector": {"matchLabels": {"app": "web"}}}),
+            json!({}),
+        );
+        set_path(&mut pdb, &["metadata", "generation"], json!(3));
+        let status = compute_pdb_status(&pdb, &[], "2026-01-02T00:00:00Z");
+        assert_eq!(status.observed_generation(), 3, "generation accessor");
+        assert_eq!(
+            status.value().pointer("/observedGeneration"),
+            Some(&json!(3)),
+            "status generation"
+        );
+        assert_eq!(
+            status.value().pointer("/conditions/0/observedGeneration"),
+            Some(&json!(3)),
+            "condition generation"
+        );
+    }
+
+    /// # Panics
+    /// Panics when computed budgets for min/max/nil specs drift.
+    #[test]
+    fn pdb_status_compute_budget_variants() {
+        let pods = vec![
+            ready_pod("one", "web"),
+            ready_pod("two", "web"),
+            unready_pod("three", "web"),
+            unready_pod("four", "web"),
+        ];
+        let cases = [
+            (json!({"maxUnavailable": 1}), 4, 3, 0),
+            (json!({"maxUnavailable": "50%"}), 4, 2, 0),
+            (json!({"minAvailable": "50%"}), 4, 2, 0),
+            (json!({"minAvailable": 2}), 4, 2, 0),
+            (json!({}), 4, 4, 0),
+            (json!({"minAvailable": 1}), 4, 1, 1),
+        ];
+        for (budget, expected, desired, allowed) in cases {
+            let mut spec = serde_json::Map::new();
+            spec.insert("selector".into(), json!({"matchLabels": {"app": "web"}}));
+            if let Some(object) = budget.as_object() {
+                for (key, value) in object {
+                    spec.insert(key.clone(), value.clone());
+                }
+            }
+            let pdb = status_pdb(Value::Object(spec), json!({}));
+            let status = compute_pdb_status(&pdb, &pods, "2026-01-02T00:00:00Z");
+            assert_eq!(status.expected_pods(), expected, "expected {budget}");
+            assert_eq!(status.desired_healthy(), desired, "desired {budget}");
+            assert_eq!(status.disruptions_allowed(), allowed, "allowed {budget}");
+        }
+    }
+
+    /// # Panics
+    /// Panics when unhealthy, pending, deleting, or terminal Pods count wrongly.
+    #[test]
+    fn pdb_status_compute_pod_health_classes() {
+        let pdb = status_pdb(
+            json!({"minAvailable": 1, "selector": {"matchLabels": {"app": "web"}}}),
+            json!({}),
+        );
+        let mut deleting = ready_pod("deleting", "web");
+        set_path(
+            &mut deleting,
+            &["metadata", "deletionTimestamp"],
+            json!("2026-01-01T00:00:00Z"),
+        );
+        let pending_ready = test_pod("pending", json!({"app": "web"}), running_ready());
+        let mut pending = pending_ready;
+        set_path(&mut pending, &["status", "phase"], json!("Pending"));
+        let pods = vec![
+            ready_pod("healthy", "web"),
+            pending,
+            unready_pod("unready", "web"),
+            deleting,
+            test_pod(
+                "succeeded",
+                json!({"app": "web"}),
+                json!({"phase": "Succeeded"}),
+            ),
+            test_pod("failed", json!({"app": "web"}), json!({"phase": "Failed"})),
+        ];
+        let status = compute_pdb_status(&pdb, &pods, "2026-01-02T00:00:00Z");
+        assert_eq!(status.expected_pods(), 4, "non-terminal matching pods");
+        assert_eq!(
+            status.current_healthy(),
+            1,
+            "only running ready non-deleting"
+        );
+        assert_eq!(
+            status.disruptions_allowed(),
+            0,
+            "desired wins over one healthy"
+        );
+    }
+
+    /// # Panics
+    /// Panics when disruptedPods pruning or healthy exclusion drifts.
+    #[test]
+    fn pdb_status_compute_prunes_disrupted_pods() {
+        let mut pdb = status_pdb(
+            json!({"minAvailable": 1, "selector": {"matchLabels": {"app": "web"}}}),
+            json!({}),
+        );
+        set_path(
+            &mut pdb,
+            &["status", "disruptedPods"],
+            json!({
+                "active": "2026-01-10T11:59:00Z",
+                "boundary": "2026-01-10T11:58:00Z",
+                "expired": "2026-01-10T11:57:59Z",
+                "terminal": "2026-01-10T11:59:30Z",
+                "gone": "2026-01-10T11:59:00Z",
+                "bad": "not-a-time"
+            }),
+        );
+        let pods = vec![
+            ready_pod("active", "web"),
+            ready_pod("boundary", "web"),
+            ready_pod("expired", "web"),
+            test_pod(
+                "terminal",
+                json!({"app": "web"}),
+                json!({"phase": "Failed"}),
+            ),
+            ready_pod("bad", "web"),
+        ];
+        let status = compute_pdb_status(&pdb, &pods, "2026-01-10T12:00:00Z");
+        assert_eq!(status.expected_pods(), 4, "terminal excluded from expected");
+        assert_eq!(status.current_healthy(), 2, "active/boundary excluded");
+        assert_eq!(status.disruptions_allowed(), 1, "minAvailable one");
+        assert_eq!(
+            status
+                .disrupted_pods()
+                .map(|map| map.keys().cloned().collect::<Vec<_>>()),
+            Some(vec!["active".to_owned(), "boundary".to_owned()]),
+            "only live timestamps kept"
+        );
+    }
+
+    /// # Panics
+    /// Panics when an unparseable current time prunes timestamps.
+    #[test]
+    fn pdb_status_compute_invalid_now_keeps_timestamps() {
+        let mut pdb = status_pdb(
+            json!({"minAvailable": 1, "selector": {"matchLabels": {"app": "web"}}}),
+            json!({}),
+        );
+        set_path(
+            &mut pdb,
+            &["status", "disruptedPods"],
+            json!({"active": "2026-01-10T11:59:00Z"}),
+        );
+        let pods = vec![ready_pod("active", "web")];
+        let status = compute_pdb_status(&pdb, &pods, "not-a-time");
+        assert!(
+            status
+                .disrupted_pods()
+                .is_some_and(|map| map.contains_key("active")),
+            "unparseable now keeps active timestamps"
+        );
+    }
+
+    /// # Panics
+    /// Panics when non-owned PDB conditions are dropped or duplicated.
+    #[test]
+    fn pdb_status_compute_preserves_non_owned_conditions() {
+        let mut pdb = status_pdb(
+            json!({"minAvailable": 1, "selector": {"matchLabels": {"app": "web"}}}),
+            json!({}),
+        );
+        let condition = json!({
+            "type": "Other",
+            "status": "True",
+            "lastTransitionTime": "2020-01-01T00:00:00Z",
+            "reason": "Stable",
+            "message": "keep"
+        });
+        set_path(
+            &mut pdb,
+            &["status", "conditions"],
+            json!([
+                condition,
+                {"type": "DisruptionAllowed", "status": "True", "observedGeneration": 1,
+                 "lastTransitionTime": "2020-02-02T00:00:00Z", "reason": "Old",
+                 "message": "kept"}
+            ]),
+        );
+        let pods = vec![ready_pod("one", "web"), ready_pod("two", "web")];
+        let status = compute_pdb_status(&pdb, &pods, "2026-01-02T00:00:00Z");
+        assert_eq!(
+            status.value().pointer("/conditions/0"),
+            Some(&condition),
+            "non-owned condition preserved"
+        );
+        assert_eq!(
+            status
+                .value()
+                .pointer("/conditions")
+                .and_then(Value::as_array)
+                .map(Vec::len),
+            Some(2),
+            "no duplicate condition"
+        );
+    }
+
+    /// # Panics
+    /// Panics when same-status condition preservation drifts.
+    #[test]
+    fn pdb_status_compute_preserves_same_status_transition() {
+        let mut pdb = status_pdb(
+            json!({"minAvailable": 1, "selector": {"matchLabels": {"app": "web"}}}),
+            json!({}),
+        );
+        set_path(
+            &mut pdb,
+            &["status", "conditions"],
+            json!([{
+                "type": "DisruptionAllowed", "status": "True", "observedGeneration": 1,
+                "lastTransitionTime": "2020-02-02T00:00:00Z", "reason": "Old",
+                "message": "kept"
+            }]),
+        );
+        let pods = vec![ready_pod("one", "web"), ready_pod("two", "web")];
+        let status = compute_pdb_status(&pdb, &pods, "2026-01-02T00:00:00Z");
+        let updated = status.value().pointer("/conditions/0");
+        assert_eq!(
+            updated.and_then(|c| c.pointer("/lastTransitionTime")),
+            Some(&json!("2020-02-02T00:00:00Z")),
+            "unchanged status keeps timestamp"
+        );
+        assert_eq!(
+            updated.and_then(|c| c.pointer("/reason")),
+            Some(&json!("SufficientPods")),
+            "reason refreshed"
+        );
+        assert_eq!(
+            updated.and_then(|c| c.pointer("/message")),
+            Some(&json!("kept")),
+            "unchanged status keeps message"
+        );
+    }
+
+    /// # Panics
+    /// Panics when condition status changes drift.
+    #[test]
+    fn pdb_status_compute_updates_condition_changes() {
+        let mut pdb = status_pdb(
+            json!({"minAvailable": 1, "selector": {"matchLabels": {"app": "web"}}}),
+            json!({}),
+        );
+        set_path(
+            &mut pdb,
+            &["status", "conditions"],
+            json!([
+                {"type": "DisruptionAllowed", "status": "True", "observedGeneration": 1,
+                 "lastTransitionTime": "2020-02-02T00:00:00Z", "reason": "SufficientPods",
+                 "message": "old"}
+            ]),
+        );
+        let pods = vec![unready_pod("one", "web")];
+        let now = "2026-01-02T00:00:00Z";
+        let status = compute_pdb_status(&pdb, &pods, now);
+        let condition = status.value().pointer("/conditions/0");
+        assert_eq!(
+            condition.and_then(|c| c.pointer("/status")),
+            Some(&json!("False")),
+            "changed status"
+        );
+        assert_eq!(
+            condition.and_then(|c| c.pointer("/reason")),
+            Some(&json!("InsufficientPods")),
+            "changed reason"
+        );
+        assert_eq!(
+            condition.and_then(|c| c.pointer("/lastTransitionTime")),
+            Some(&json!(now)),
+            "changed status gets new timestamp"
+        );
+        assert_eq!(
+            condition.and_then(|c| c.pointer("/message")),
+            Some(&json!("")),
+            "changed status clears message"
+        );
+    }
+
+    /// # Panics
+    /// Panics when zero expected Pods do not use the NoPods reason.
+    #[test]
+    fn pdb_status_compute_reports_no_pods() {
+        let pdb = status_pdb(
+            json!({"minAvailable": 1, "selector": {"matchLabels": {"app": "web"}}}),
+            json!({}),
+        );
+        let empty = compute_pdb_status(&pdb, &[], "2026-01-02T00:00:00Z");
+        assert_eq!(
+            empty.value().pointer("/conditions/0/status"),
+            Some(&json!("False")),
+            "no pods condition false"
+        );
+        assert_eq!(
+            empty.value().pointer("/conditions/0/reason"),
+            Some(&json!("NoPods")),
+            "zero expected pods reason"
         );
     }
 }
